@@ -17,6 +17,7 @@ import {
   validatePortableArchiveEntries,
   validateUninstallManifestPath,
   verifyPortableReleaseArtifacts,
+  writePortableArchiveNode,
   windowsArtifactNames
 } from '../../scripts/package-win.mjs';
 import { isPackagedAppRoot } from '../../scripts/mcp.mjs';
@@ -261,6 +262,21 @@ describe('Windows packaging plan and ICO', () => {
       ).toMatchObject({ ok: true, fileCount: entries.length });
     } finally {
       fs.rmSync(staging, { recursive: true, force: true });
+    }
+  });
+
+  it('writes a readable portable ZIP with UTF-8 names using the Node writer', () => {
+    const staging = makeElectronStaging('sd-portable-node-zip-');
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-portable-node-zip-out-'));
+    const archive = path.join(tempRoot, 'portable.zip');
+    try {
+      const result = writePortableArchiveNode({ stagingDir: staging, archivePath: archive });
+      expect(result.entries).toEqual(expectedEntries(staging));
+      expect(readPortableArchiveEntryNames(archive)).toEqual(expectedEntries(staging));
+      expect(readPortableArchiveEntryNames(archive)).toContain('resources/app/docs/连接Agent.md');
+    } finally {
+      fs.rmSync(staging, { recursive: true, force: true });
+      fs.rmSync(tempRoot, { recursive: true, force: true });
     }
   });
 

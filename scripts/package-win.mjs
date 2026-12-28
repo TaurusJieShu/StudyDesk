@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { buildIcoBuffer, readPngDimensions } from './build-win-icon.mjs';
@@ -63,7 +64,9 @@ const ZIP_EOCD_SIGNATURE = 0x06054b50;
 const ZIP_ZIP64_EOCD_SIGNATURE = 0x06064b50;
 const ZIP_ZIP64_LOCATOR_SIGNATURE = 0x07064b50;
 const ZIP_CENTRAL_FILE_SIGNATURE = 0x02014b50;
+const ZIP_LOCAL_FILE_SIGNATURE = 0x04034b50;
 const ZIP_MAX_EOCD_SEARCH = 22 + 0xffff;
+const ZIP_UTF8_FLAG = 0x0800;
 
 export const WINDOWS_OUTPUT_DIR = output;
 
@@ -627,23 +630,92 @@ function npmCommand() {
   return process.platform === 'win32' ? 'npm.cmd' : 'npm';
 }
 
+function crc32(buffer) {
+  let crc = 0xffffffff;
+  for (const byte of buffer) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit += 1) {
+      crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/**
+ * Write the portable ZIP in Node so entry names are always UTF-8 and never
+ * depend on a host PowerShell/.NET ZIP API version.
+ */
+export function writePortableArchiveNode({ stagingDir, archivePath }) {
+  const rootDir = path.resolve(stagingDir);
+  const archive = path.resolve(archivePath);
+  const files = collectStagingFilePaths(rootDir);
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+  for (const rel of files) {
+    const nameBytes = Buffer.from(rel, 'utf8');
+    const data = fs.readFileSync(path.join(rootDir, rel));
+    const compressed = zlib.deflateRawSync(data);
+    const checksum = crc32(data);
+    const flags = ZIP_UTF8_FLAG;
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(ZIP_LOCAL_FILE_SIGNATURE, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(flags, 6);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt16LE(0, 10);
+    local.writeUInt16LE(0x21, 12);
+    local.writeUInt32LE(checksum, 14);
+    local.writeUInt32LE(compressed.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(nameBytes.length, 26);
+    local.writeUInt16LE(0, 28);
+    const localOffset = offset;
+    localParts.push(local, nameBytes, compressed);
+    offset += local.length + nameBytes.length + compressed.length;
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(ZIP_CENTRAL_FILE_SIGNATURE, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(flags, 8);
+    central.writeUInt16LE(8, 10);
+    central.writeUInt16LE(0, 12);
+    central.writeUInt16LE(0x21, 14);
+    central.writeUInt32LE(checksum, 16);
+    central.writeUInt32LE(compressed.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(nameBytes.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(localOffset, 42);
+    centralParts.push(central, nameBytes);
+  }
+  const centralOffset = offset;
+  const centralSize = centralParts.reduce((sum, part) => sum + part.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(ZIP_EOCD_SIGNATURE, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(files.length, 8);
+  eocd.writeUInt16LE(files.length, 10);
+  eocd.writeUInt32LE(centralSize, 12);
+  eocd.writeUInt32LE(centralOffset, 16);
+  eocd.writeUInt16LE(0, 20);
+  fs.writeFileSync(archive, Buffer.concat([...localParts, ...centralParts, eocd]));
+  return { archivePath: archive, entries: files };
+}
+
 function buildPortableZip(productVersion, stagingDir) {
   const names = windowsArtifactNames(productVersion);
   const archivePath = path.join(output, names.portableZip);
-  const scriptPath = path.join(output, 'make-portable-zip.ps1');
-  fs.writeFileSync(scriptPath, renderPortableZipScript({ stagingDir, archivePath }), 'utf8');
-  const result = spawnSync(
-    'powershell',
-    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
-    { stdio: 'inherit', timeout: 300_000, windowsHide: true }
-  );
-  if (result.error || result.status !== 0) {
-    throw new Error(`Portable ZIP creation failed: ${result.error?.message ?? result.status}`);
-  }
-  requireFile(archivePath);
-  const entries = readPortableArchiveEntryNames(archivePath);
+  const portable = writePortableArchiveNode({ stagingDir, archivePath });
+  const entries = readPortableArchiveEntryNames(portable.archivePath);
   validatePortableArchiveEntries(entries, stagingDir);
-  return { archivePath, entries };
+  return portable;
 }
 
 export function verifyPortableReleaseArtifacts(releaseDir = output) {
