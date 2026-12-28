@@ -1,0 +1,26 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import react from '@vitejs/plugin-react';
+import { defineConfig } from 'vite';
+
+const root = path.dirname(fileURLToPath(import.meta.url));
+
+export default defineConfig({
+  root: path.resolve(root, 'src/renderer'),
+  base: './',
+  plugins: [react()],
+  build: {
+    outDir: path.resolve(root, 'dist/renderer'),
+    emptyOutDir: true,
+    target: 'chrome140',
+    license: true,
+    // Keep formula fonts on the same local origin as the renderer under its CSP.
+    assetsInlineLimit: (file) => (/\.(woff2?|ttf)$/i.test(file) ? false : undefined),
+    rollupOptions: {
+      input: {
+        index: path.resolve(root, 'src/renderer/index.html'),
+        selector: path.resolve(root, 'src/renderer/selector.html')
+      }
+    }
+  }
+});

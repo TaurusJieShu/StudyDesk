@@ -1,0 +1,16 @@
+node_modules/
+dist/
+dist-app/
+out/
+.DS_Store
+*.log
+.vault/
+.demo/
+.npm-cache/
+.build/
+resources/transcribe-macos
+resources/ocr-macos
+test-results/
+playwright-report/
+tests/fixtures/tmp/
+.npm-cache/

@@ -1,0 +1,10 @@
+export const TOPBAR_HEIGHT = 44;
+export const SIDEBAR_WIDTH = 216;
+export const SIDEBAR_COLLAPSED_WIDTH = 0;
+export const COURSE_RATIO = 0.58;
+export const MIN_PANE_WIDTH = 320;
+export const AUDIO_WINDOW_SECONDS = 30;
+export const AUDIO_BUFFER_SECONDS = 34;
+export const SELECTION_MIN_SIDE = 8;
+export const MAX_COURSE_TITLE_LENGTH = 90;
+export const DEFAULT_AUTO_CAPTURE_INTERVAL_S = 10;

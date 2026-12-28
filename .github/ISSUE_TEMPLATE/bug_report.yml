@@ -1,0 +1,146 @@
+name: Bug report
+description: Report a reproducible problem with StudyDesk.
+title: '[Bug] '
+labels: ['bug']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve StudyDesk. Please fill in the environment
+        details and a **redacted** reproduction. Never paste pairing tokens,
+        API keys, personal absolute paths, hostnames, or real course content.
+        For security vulnerabilities, use private reporting instead (see
+        SECURITY.md).
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS
+        - Windows
+        - Linux
+        - Other (please describe)
+    validations:
+      required: true
+
+  - type: input
+    id: os-version
+    attributes:
+      label: OS version
+      description: e.g. macOS 15.5 (24F74) or Windows 11 24H2 (26100)
+      placeholder: macOS 15.5 / Windows 11 24H2
+    validations:
+      required: true
+
+  - type: dropdown
+    id: architecture
+    attributes:
+      label: CPU architecture
+      options:
+        - Apple Silicon (arm64)
+        - Intel / AMD x64
+        - Windows on ARM (arm64)
+        - Other (please describe)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: StudyDesk version
+      description: Shown in package.json, the installer filename, or About.
+      placeholder: '0.7.8'
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install-method
+    attributes:
+      label: How did you install or run StudyDesk?
+      options:
+        - macOS DMG / .app
+        - Source checkout (npm install && npm start)
+        - Source checkout, packaged build (npm run package:mac / package:mac:dmg)
+        - Other (please describe)
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: optional-tools
+    attributes:
+      label: Optional external tools configured
+      description: Select any tools you installed or configured (they are not bundled).
+      options:
+        - label: FFmpeg / ffprobe
+        - label: whisper.cpp (whisper-cli) and/or a Whisper model
+        - label: Poppler (pdftoppm / pdftotext)
+        - label: LibreOffice (soffice)
+        - label: yt-dlp
+        - label: Chrome MV3 extension (unpacked)
+        - label: OpenAI-compatible LLM / ASR / embedding endpoint
+        - label: None of the above
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the problem and which capability it affects (capture, notes, distill, MCP, Chrome extension, PDF/PPT, etc.).
+      placeholder: A clear and concise description.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce (redacted)
+      description: Use synthetic or public content. Replace personal paths with placeholders such as /Users/<you>/... or C:\Users\<you>\....
+      placeholder: |
+        1. Start StudyDesk ...
+        2. Open a synthetic lesson ...
+        3. Capture a frame ...
+        4. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include exact error messages or codes if available.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted logs or diagnostics
+      description: Optional. Paste only redacted excerpts (no tokens, API keys, personal paths, hostnames, or real course material).
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots or recordings
+      description: Optional. Remove personal information, real course content, and account details before uploading.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: privacy-check
+    attributes:
+      label: Privacy check
+      options:
+        - label: I removed pairing tokens, API keys, personal paths, hostnames, and real course content from this report.
+          required: true
+        - label: I understand this is a public issue and security problems should be reported privately instead.
+          required: true

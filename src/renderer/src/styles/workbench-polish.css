@@ -1,0 +1,156 @@
+/* Paper surfaces for the media and notes workbench. */
+.video-module .browser-bar,
+.notes-panel .panel-toolbar {
+  background: #fffdf9;
+}
+.video-module .browser-address-form,
+.video-module .webops-bar.webops-browser-bar {
+  border-radius: 10px;
+  border-color: var(--color-border-soft);
+  background: #faf6ef;
+}
+.video-module .icon-button,
+.video-module .webops-bar button,
+.notes-panel .panel-toolbar button {
+  border-radius: 8px;
+}
+.video-module svg,
+.notes-panel svg {
+  stroke-width: 1.6px;
+}
+.video-module .speed-control {
+  border-radius: 8px;
+  border-color: var(--color-border-soft);
+  background: #faf6ef;
+}
+.video-module .speed-value-btn {
+  width: 46px;
+  flex: 0 0 46px;
+}
+.video-module .transient-zoom-chip,
+.notes-panel .scope-pill {
+  border-radius: 6px;
+}
+.notes-panel .panel-toolbar {
+  flex-wrap: nowrap;
+}
+.notes-panel .mode-seg {
+  border-radius: 8px;
+  background: #faf6ef;
+  border-color: var(--color-border-soft);
+}
+.notes-panel .mode-seg .seg-btn {
+  border-radius: 8px;
+}
+.notes-panel .mode-seg .seg-btn.is-active {
+  background: #fffdf9;
+}
+
+/* Keep the scrollport at the edge; constrain only the reading content. */
+.notes-panel.is-focused .cards-scroll,
+.notes-panel.is-detached .cards-scroll {
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 20px 24px;
+}
+.notes-panel.is-focused .cards-scroll > *,
+.notes-panel.is-detached .cards-scroll > * {
+  max-width: 1000px;
+}
+.notes-panel.notes-panel.is-focused > .md-notebook,
+.notes-panel.notes-panel.is-detached > .md-notebook {
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+}
+.notes-panel.is-focused .live-md-blocks,
+.notes-panel.is-detached .live-md-blocks {
+  width: min(100%, 1000px);
+  box-sizing: border-box;
+  margin-inline: auto;
+}
+.notes-panel.is-focused .live-md-editor.is-source,
+.notes-panel.is-detached .live-md-editor.is-source {
+  padding: 0;
+}
+.notes-panel.is-focused .live-md-source-area,
+.notes-panel.is-detached .live-md-source-area {
+  padding: 16px max(24px, calc((100% - 960px) / 2)) 24px;
+}
+
+.notes-panel .card {
+  border-radius: 10px;
+  border-color: var(--color-border-soft);
+  background: #fffdf9;
+}
+.notes-panel .card:hover,
+.notes-panel .card:focus-within {
+  border-color: var(--color-border-strong);
+}
+.notes-panel .card[data-current='true'] {
+  border-left-width: 1px;
+}
+.notes-panel .evidence {
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: #faf6ef;
+  gap: 4px;
+}
+.notes-panel .evidence-label {
+  color: var(--color-text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+}
+.notes-panel .footnote-time {
+  font-variant-numeric: tabular-nums;
+}
+.notes-panel .empty-state {
+  border-radius: 12px;
+  background: #fffdf9;
+  padding: 28px 24px;
+}
+.notes-modal-overlay .notes-modal,
+.notes-panel .notes-floating-notice {
+  border-radius: 12px;
+}
+.notes-modal .vault-save-grid {
+  gap: 12px;
+}
+.notes-modal .vault-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+}
+.notes-modal .vault-field input {
+  width: 100%;
+  min-width: 0;
+  border-radius: 8px;
+}
+
+/* Fit the full set of fixed-size actions in the standard split view. */
+.notes-panel .panel-toolbar {
+  gap: 3px;
+  padding-inline: 6px;
+}
+.notes-panel .panel-toolbar .toolbar-actions {
+  gap: 2px;
+}
+.notes-panel .panel-toolbar .paper-button.compact,
+.notes-panel .panel-toolbar .ghost-button.compact {
+  padding-inline: 5px;
+}
+.notes-panel .panel-toolbar .mode-seg .seg-btn {
+  min-width: 0;
+  padding-inline: 7px;
+}
+.notes-panel .panel-toolbar .icon-button {
+  width: 26px;
+  min-width: 26px;
+}

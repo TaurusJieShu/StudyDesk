@@ -1,0 +1,52 @@
+{
+  "manifest_version": 3,
+  "name": "学习台 · StudyDesk 捕获助手",
+  "short_name": "StudyDesk 捕获助手",
+  "version": "0.7.8",
+  "description": "在日常已登录的 Chrome 里框选截图、标签页长录音、自动定时截图蒸馏，并把网页高亮/批注与当前站点登录态同步到本机 StudyDesk（127.0.0.1:47821）。",
+  "minimum_chrome_version": "116",
+  "permissions": ["activeTab", "scripting", "tabCapture", "offscreen", "storage"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "optional_permissions": ["cookies"],
+  "optional_host_permissions": ["https://*/*", "http://*/*"],
+  "commands": {
+    "capture-region": {
+      "suggested_key": {
+        "default": "Alt+Shift+S"
+      },
+      "description": "框选当前视频画面到 StudyDesk"
+    },
+    "toggle-audio-record": {
+      "suggested_key": {
+        "default": "Alt+Shift+R"
+      },
+      "description": "开始/停止录制当前标签页声音"
+    },
+    "toggle-auto-distill": {
+      "suggested_key": {
+        "default": "Alt+Shift+D"
+      },
+      "description": "开启/停止自动截屏蒸馏"
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "学习台 · StudyDesk 捕获助手",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

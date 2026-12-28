@@ -1,0 +1,130 @@
+/* Standalone Paper layer for the existing settings module. */
+.settings-module {
+  color: #2a2318;
+}
+
+.settings-module .settings-tabs {
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid #e7ddcc;
+  border-radius: 12px;
+  background: #f6f0e6;
+}
+
+.settings-module .settings-tabs .pill-tab {
+  border: 0;
+  border-radius: 8px;
+  color: #554a3a;
+}
+
+.settings-module .settings-tabs .pill-tab.is-active {
+  background: #fffdf9;
+  color: #18594a;
+  box-shadow: 0 1px 4px rgb(58 43 20 / 10%);
+}
+
+.settings-module .paper-card {
+  min-width: 0;
+  padding: 20px;
+  border: 1px solid #e7ddcc;
+  border-radius: 12px;
+  background: #fffdf9;
+  box-shadow: 0 2px 12px rgb(58 43 20 / 5%);
+}
+
+.settings-module .has-top-rule::before {
+  display: none;
+}
+
+.settings-module .settings-section,
+.settings-module .settings-stack {
+  gap: 20px;
+}
+
+.settings-module .settings-block,
+.settings-module .settings-checks {
+  gap: 12px;
+}
+
+.settings-module .settings-hint,
+.settings-module .settings-field,
+.settings-module .radio-card span {
+  color: #5b503f;
+}
+
+.settings-module .endpoint-box,
+.settings-module .radio-card,
+.settings-module .stat-box,
+.settings-module .logo-option-card {
+  min-width: 0;
+  border: 1px solid #e7ddcc;
+  border-radius: 8px;
+  background: #faf6ef;
+}
+
+.settings-module .radio-card.is-selected,
+.settings-module .logo-option-card.is-selected {
+  border-color: #1f6f5c;
+  background: #e8f1ed;
+}
+
+.settings-module
+  :is(.paper-input, .paper-select, .paper-textarea, .paper-button, .ghost-button, .icon-button) {
+  max-width: 100%;
+  border-radius: 8px;
+}
+
+.settings-module :is(input, select, textarea, button):focus-visible {
+  outline: 2px solid #1f6f5c;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px rgb(31 111 92 / 16%);
+}
+
+.settings-module .settings-row-item,
+.settings-module .settings-footer-bar {
+  border-color: #f0e9de;
+}
+
+.settings-module .settings-switch {
+  border-color: #8b8171;
+  background: #8b8171;
+}
+
+.settings-module .settings-switch[aria-checked='true'] {
+  border-color: #1f6f5c;
+  background: #1f6f5c;
+}
+
+@media (max-width: 600px) {
+  .settings-module :is(.settings-form-grid, .radio-card-grid, .logo-picker-grid) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .settings-module .paper-card {
+    padding: 18px;
+  }
+}
+
+.settings-module button.settings-gitignore-button {
+  align-self: flex-start;
+  padding: 6px 12px;
+  border: 1px solid var(--color-border-soft);
+  border-radius: 8px;
+  background: #fffdf9;
+  color: var(--color-text);
+}
+
+.settings-module button.settings-gitignore-button:hover:not(:disabled) {
+  background: #faf6ef;
+  border-color: var(--color-border-strong);
+}
+
+.settings-module button.settings-advanced-trigger {
+  align-self: flex-start;
+  padding: 0;
+  text-align: left;
+}
+
+.settings-module button.settings-advanced-trigger > .stable-action-button__face {
+  justify-content: flex-start;
+}

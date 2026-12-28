@@ -1,0 +1,1078 @@
+/* ==========================================================================
+   StudyDesk v0.7.6 — Live Markdown Notes (Items #242 / #243 / #244 / #249)
+   Scoped to .notes-panel / .live-md-* so the shared Paper tokens stay intact.
+   ========================================================================== */
+
+/* ---------- 1. Strict height chain: NotesPanel -> .md-notebook -> .live-md-editor ---------- */
+
+.notes-panel.notes-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+}
+
+.notes-panel.notes-panel > .md-notebook {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  height: auto;
+  margin: 12px;
+  overflow: hidden;
+  flex-shrink: 1;
+}
+
+.notes-panel.is-bottom-dock > .md-notebook {
+  margin: 10px 14px;
+}
+
+.notes-panel.is-focused > .md-notebook,
+.notes-panel.is-detached > .md-notebook {
+  width: calc(100% - 48px);
+  max-width: 1120px;
+  margin: 20px auto;
+}
+
+.notes-panel > .md-notebook > .md-notebook-bar,
+.notes-panel > .md-notebook > .md-notebook-foot {
+  flex: 0 0 auto;
+}
+
+.notes-panel > .md-notebook > .live-md-editor {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  background: var(--color-surface);
+}
+
+.notes-panel .notes-cards-view {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+/* ---------- 2. Stable, in-place toolbar buttons (#242) ---------- */
+
+.notes-panel .panel-toolbar {
+  flex: 0 0 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.notes-panel .panel-toolbar::-webkit-scrollbar {
+  display: none;
+}
+
+.notes-panel .panel-toolbar .toolbar-left,
+.notes-panel .panel-toolbar .toolbar-actions {
+  flex: none;
+  min-width: max-content;
+}
+
+.notes-panel .panel-toolbar button {
+  flex: none;
+  white-space: nowrap;
+}
+
+.notes-panel .panel-toolbar .paper-button.compact,
+.notes-panel .panel-toolbar .ghost-button.compact {
+  height: 27px;
+  min-height: 27px;
+}
+
+.notes-panel .mode-seg .seg-btn {
+  justify-content: center;
+  min-width: 78px;
+}
+
+.notes-panel .mode-seg .seg-btn .note-count {
+  display: inline-block;
+  min-width: 2ch;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.notes-panel .note-lock-btn {
+  display: inline-grid;
+  grid-template-columns: minmax(0, max-content);
+  grid-template-areas: 'stack';
+  align-items: center;
+  justify-items: center;
+  gap: 0;
+}
+
+.notes-panel .note-lock-btn > .note-lock-layer {
+  grid-area: stack;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.notes-panel .note-lock-btn > .note-lock-layer.is-alt {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.notes-panel .note-lock-btn.is-alt-state > .note-lock-layer:not(.is-alt) {
+  visibility: hidden;
+}
+
+.notes-panel .note-lock-btn.is-alt-state > .note-lock-layer.is-alt {
+  visibility: visible;
+  pointer-events: auto;
+}
+
+.notes-panel .audio-grab-btn .note-lock-status {
+  display: inline-grid;
+  grid-template-areas: 'stack';
+  align-items: center;
+}
+
+.notes-panel .audio-grab-btn .note-lock-status > span {
+  grid-area: stack;
+  white-space: nowrap;
+}
+
+.notes-panel .audio-grab-btn .note-lock-status-sizer {
+  visibility: hidden;
+}
+
+.notes-panel .notes-hidden-file-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* ---------- 3. Notebook bar & footer ---------- */
+
+.notes-panel > .md-notebook > .md-notebook-bar {
+  overflow: hidden;
+}
+
+.notes-panel .md-notebook-tools {
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.notes-panel .md-notebook-tools::-webkit-scrollbar {
+  display: none;
+}
+
+.notes-panel .md-notebook-tools .footnote-link {
+  height: 22px;
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  flex: none;
+}
+
+.notes-panel .md-notebook-tools .footnote-link.is-active {
+  color: var(--color-brand-text);
+  background: var(--color-brand-soft);
+}
+
+.notes-panel .md-notebook-foot {
+  flex: 0 0 auto;
+}
+
+/* ---------- 4. Live Preview Markdown editor ---------- */
+
+.live-md-editor {
+  position: relative;
+  font-family: var(--font-sans);
+  color: var(--color-text);
+}
+
+.live-md-blocks {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 16px 20px 4px;
+  flex: 0 0 auto;
+}
+
+.live-md-blank {
+  flex: 1 1 auto;
+  min-height: 140px;
+  cursor: text;
+}
+
+.live-md-empty-placeholder {
+  display: flex;
+  align-items: flex-start;
+  min-height: 120px;
+  padding: 6px 6px;
+  color: var(--input-placeholder);
+  font-size: var(--text-sm);
+  line-height: 1.72;
+  white-space: nowrap;
+  overflow: hidden;
+  cursor: text;
+}
+
+.live-md-empty-placeholder > span {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.live-md-block {
+  margin: 0;
+  border-radius: var(--radius-xs);
+  cursor: text;
+  transition: background var(--motion-fast) var(--ease-standard);
+}
+
+.live-md-block:hover {
+  background: var(--color-surface-inset);
+}
+
+.live-md-paragraph {
+  padding: 3px 6px;
+  font-size: 13.5px;
+  line-height: 1.75;
+  color: var(--color-text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.live-md-heading {
+  padding: 8px 6px 4px;
+  font-family: var(--font-serif);
+  font-weight: 700;
+  line-height: 1.35;
+  letter-spacing: 0.01em;
+  color: var(--color-text);
+}
+
+.live-md-h1 {
+  font-size: 22px;
+}
+
+.live-md-h2 {
+  font-size: 18px;
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--color-border-soft);
+}
+
+.live-md-h3 {
+  font-size: 15.5px;
+}
+
+.live-md-h4 {
+  font-size: 14px;
+}
+
+.live-md-h5,
+.live-md-h6 {
+  font-size: 13px;
+  color: var(--color-text-secondary);
+}
+
+.live-md-list-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 2px 6px;
+  font-size: 13.5px;
+  line-height: 1.7;
+}
+
+.live-md-bullet {
+  flex: none;
+  width: 10px;
+  text-align: center;
+  color: var(--color-accent-warm);
+  font-weight: 700;
+  line-height: 1.7;
+}
+
+.live-md-ordinal {
+  flex: none;
+  min-width: 1.4em;
+  text-align: right;
+  color: var(--color-brand-text);
+  font-size: 12px;
+  line-height: 1.9;
+}
+
+.live-md-list-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.live-md-list-text.is-done {
+  color: var(--color-text-muted);
+  text-decoration: line-through;
+}
+
+.live-md-task-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 2px 6px;
+  font-size: 13.5px;
+  line-height: 1.7;
+}
+
+.live-md-checkbox {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin-top: 3px;
+  padding: 0;
+  border: 1.5px solid var(--color-border-strong);
+  border-radius: 4px;
+  background: var(--color-surface);
+  color: var(--color-accent-contrast);
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.live-md-checkbox.is-checked {
+  border-color: var(--color-brand);
+  background: var(--color-brand);
+}
+
+.live-md-quote {
+  margin: 4px 6px;
+  padding: 7px 12px;
+  border-left: 3px solid var(--color-accent-warm);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  background: var(--color-surface-inset);
+  color: var(--color-text-secondary);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.live-md-hr {
+  margin: 10px 6px;
+  border: 0;
+  border-top: 1px dashed var(--color-border-strong);
+}
+
+.live-md-code-wrap {
+  position: relative;
+  margin: 6px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-inset);
+  overflow: hidden;
+  cursor: text;
+}
+
+.live-md-code-lang {
+  display: inline-block;
+  padding: 4px 10px 0;
+  color: var(--color-text-muted);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.live-md-code {
+  margin: 0;
+  padding: 8px 12px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.62;
+  white-space: pre;
+  overflow-x: auto;
+}
+
+.live-md-empty {
+  min-height: 14px;
+}
+
+.live-md-active-block {
+  position: relative;
+  margin: 0;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  box-shadow: none;
+}
+
+.live-md-active-code {
+  margin: 6px;
+  padding: 4px 8px;
+  background: var(--color-surface-inset);
+}
+
+.live-md-input {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  margin: 0;
+  padding: 4px 2px;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: transparent;
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  line-height: 1.72;
+  overflow: hidden;
+  white-space: pre-wrap;
+  word-break: break-word;
+  caret-color: var(--color-text);
+}
+
+.live-md-editor .live-md-input:focus,
+.live-md-editor .live-md-input:focus-visible {
+  outline: none;
+}
+
+.live-md-input-heading {
+  font-family: var(--font-serif);
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.live-md-input-heading.live-md-h1 {
+  font-size: 22px;
+}
+
+.live-md-input-heading.live-md-h2 {
+  font-size: 18px;
+}
+
+.live-md-input-heading.live-md-h3 {
+  font-size: 15.5px;
+}
+
+.live-md-input-heading.live-md-h4 {
+  font-size: 14px;
+}
+
+.live-md-input-code {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.62;
+  white-space: pre;
+  overflow-x: auto;
+}
+
+.live-md-input::placeholder {
+  color: var(--input-placeholder);
+}
+
+.notes-panel .live-md-input.is-placeholder-only {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.notes-panel .live-md-source-area.is-placeholder-only {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Narrow split columns: wrap toolbar onto a second row instead of clipping
+   「原话」「课后整理」 beyond the panel's right edge. Button sizes stay fixed (#242). */
+@media (max-width: 1080px) {
+  .notes-panel .panel-toolbar {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  .notes-panel .panel-toolbar .toolbar-actions {
+    flex-wrap: wrap;
+    min-width: 0;
+    flex-basis: 100%;
+    max-width: 100%;
+  }
+}
+
+.live-md-editor .md-time-anchor {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 6px;
+  margin: 0 2px;
+  border: 1px solid var(--color-brand-border);
+  border-radius: var(--radius-pill);
+  background: var(--color-brand-soft);
+  color: var(--color-brand-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.55;
+  cursor: pointer;
+  vertical-align: baseline;
+}
+
+.live-md-editor .md-time-anchor:hover {
+  border-color: var(--color-brand);
+  background: var(--color-brand);
+  color: var(--color-accent-contrast);
+  text-decoration: none;
+}
+
+.live-md-editor .md-time-anchor.is-static {
+  cursor: default;
+}
+
+/* ---------- 5. Inline image cards (card refs + data URL fallback) ---------- */
+
+.live-md-figure {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 480px;
+  margin: 8px 6px;
+  padding: 8px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-inset);
+  cursor: default;
+}
+
+.live-md-figure:hover {
+  background: var(--color-surface-inset);
+}
+
+.live-md-figure-media {
+  position: relative;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--card-thumb-bg);
+}
+
+.live-md-figure-img-btn {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.live-md-figure-img-btn img,
+.live-md-figure-static-img {
+  display: block;
+  width: 100%;
+  max-height: 260px;
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+}
+
+.live-md-figure-img-btn img {
+  transition: opacity var(--motion-fast) var(--ease-standard);
+}
+
+.live-md-figure-img-btn:hover img {
+  opacity: 0.94;
+}
+
+.live-md-figure-badge {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  padding: 2px 7px;
+  border: 1px solid var(--color-border-soft);
+  border-radius: var(--radius-pill);
+  background: rgb(255 253 249 / 92%);
+  color: var(--color-text-secondary);
+  font-size: 11px;
+  line-height: 1.5;
+  box-shadow: var(--shadow-xs);
+  pointer-events: none;
+}
+
+.live-md-figure-edit {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-xs);
+  background: rgb(255 253 249 / 94%);
+  color: var(--color-text-secondary);
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity var(--motion-fast) var(--ease-standard);
+}
+
+.live-md-figure-media:hover .live-md-figure-edit,
+.live-md-figure-media:focus-within .live-md-figure-edit,
+.live-md-figure:hover > .live-md-figure-edit,
+.live-md-figure:focus-within > .live-md-figure-edit {
+  opacity: 1;
+}
+
+.live-md-figure-edit:hover {
+  border-color: var(--color-brand-border);
+  background: var(--color-surface);
+  color: var(--color-brand-text);
+}
+
+.live-md-figure-caption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 2px;
+  color: var(--color-text-muted);
+  font-size: 11.5px;
+}
+
+.live-md-figure-alt {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.live-md-figure-meta {
+  flex: none;
+  color: var(--color-text-muted);
+}
+
+.live-md-figure.is-missing {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-style: dashed;
+  cursor: text;
+}
+
+.live-md-figure.is-missing .live-md-figure-edit {
+  position: static;
+  flex: none;
+  width: auto;
+  padding: 0 8px;
+  opacity: 1;
+}
+
+.live-md-figure-missing-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.live-md-figure-missing-hint {
+  color: var(--color-text-muted);
+  font-size: 11px;
+  opacity: 0.85;
+}
+
+/* ---------- 6. Whole-document source fallback ---------- */
+
+.notes-panel .live-md-editor.is-source {
+  padding: 12px 14px;
+  overflow: hidden;
+}
+
+.notes-panel .live-md-source-area {
+  display: block;
+  flex: 1 1 auto;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 0;
+  padding: 4px 4px 24px;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-y: auto;
+}
+
+.notes-panel .live-md-source-area::placeholder {
+  color: var(--input-placeholder);
+}
+
+/* ---------- 7. Fixed centered modal overlays (#249) ---------- */
+
+.notes-modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--overlay-veil-strong);
+}
+
+.notes-modal {
+  display: flex;
+  flex-direction: column;
+  width: min(620px, calc(100vw - 40px));
+  max-height: min(80vh, 780px);
+  overflow: hidden;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-md);
+}
+
+.notes-modal.is-wide {
+  width: min(760px, calc(100vw - 40px));
+}
+
+.notes-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: 0 0 auto;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--color-border-soft);
+  background: var(--color-surface-inset);
+}
+
+.notes-modal-title {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.notes-modal-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.notes-modal-close:hover {
+  background: var(--color-surface-hover);
+  color: var(--color-text);
+}
+
+.notes-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px 16px;
+  overflow-y: auto;
+}
+
+.notes-modal .vault-save-inline {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.notes-modal .recent-notes-drawer {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.notes-modal .recent-notes-list {
+  max-height: 52vh;
+}
+
+.notes-modal .afterclass {
+  margin-top: 0;
+  box-shadow: none;
+}
+
+.notes-afterclass-quick {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border-soft);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-inset);
+}
+
+.notes-modal-hint {
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+}
+
+/* ---------- 8. Non-destructive floating recovery/conflict notices ---------- */
+
+.notes-floating-notice {
+  position: fixed;
+  top: 64px;
+  left: 50%;
+  z-index: 110;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(580px, calc(100vw - 32px));
+  padding: 12px 14px;
+  transform: translateX(-50%);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-md);
+  color: var(--color-text);
+  font-size: var(--text-xs);
+}
+
+.notes-floating-notice-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.notes-floating-notice-body strong {
+  font-family: var(--font-serif);
+  font-size: 13px;
+  color: var(--color-text);
+}
+
+.notes-floating-notice-body p {
+  margin: 0;
+  color: var(--color-text-secondary);
+  line-height: 1.6;
+}
+
+.notes-floating-notice .vault-save-actions {
+  flex-wrap: wrap;
+}
+
+/* ---------- 9. Shared MarkdownRenderer task list polish ---------- */
+
+.md-task-item {
+  position: relative;
+  padding-inline-start: 20px;
+  list-style: none;
+}
+
+.md-task-check {
+  position: absolute;
+  inset-inline-start: 0;
+  inset-block-start: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-top: 3px;
+  border: 1.5px solid var(--color-border-strong);
+  border-radius: 3px;
+  color: var(--color-accent-contrast);
+  font-size: 10px;
+  line-height: 1;
+}
+
+.md-task-check.is-checked {
+  border-color: var(--color-brand);
+  background: var(--color-brand);
+}
+
+.md-list.md-ordered-list {
+  list-style: decimal;
+}
+
+.md-draft-preview {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--color-border-soft);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  white-space: normal;
+}
+
+.md-link {
+  color: var(--color-brand-text);
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+  overflow-wrap: anywhere;
+}
+
+.md-inline-image {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: middle;
+}
+
+.md-inline-image img {
+  display: block;
+  max-width: 100%;
+  max-height: 280px;
+  object-fit: contain;
+}
+
+.live-md-rich-block,
+.md-draft-preview > *,
+.md-table-scroll,
+.md-math-block {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.md-table-scroll,
+.md-math-block {
+  overflow-x: auto;
+  white-space: normal;
+}
+
+.md-table-scroll {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+}
+
+.md-table-scroll:focus-visible {
+  outline: 2px solid var(--color-brand);
+  outline-offset: -2px;
+}
+
+.md-table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.md-table th,
+.md-table td {
+  min-width: 8.5rem;
+  max-width: 22rem;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--color-border-soft);
+  border-inline-end: 1px solid var(--color-border-soft);
+  text-align: start;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.md-table th {
+  color: var(--color-text);
+  background: var(--color-surface-inset);
+  font-weight: 650;
+}
+
+.md-table th:last-child,
+.md-table td:last-child {
+  border-inline-end: 0;
+}
+
+.md-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.md-table tbody tr:nth-child(even) {
+  background: var(--color-surface-subtle);
+}
+
+.md-math-block .katex-display {
+  width: max-content;
+  min-width: 100%;
+  margin-block: 0.55em;
+  padding-inline: 0.2em;
+}
+
+.md-math-error {
+  color: var(--color-text-secondary);
+  font-family: var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.live-md-active-table .live-md-input,
+.live-md-active-math .live-md-input,
+.live-md-active-markdown .live-md-input {
+  font-family: var(--font-mono);
+}
+
+.vault-editor-host .live-md-editor {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  min-height: 0;
+  height: auto;
+  overflow: visible;
+}
+
+.vault-editor-host .live-md-source-area {
+  flex: none;
+  min-height: 240px;
+  height: auto;
+  width: 100%;
+  resize: none;
+  overflow: visible;
+  field-sizing: content;
+  border: none;
+  outline: none;
+  box-shadow: none;
+  background: transparent;
+  padding: 4px 0;
+  line-height: 1.75;
+}
+
+.vault-editor-host .live-md-source-area:focus,
+.vault-editor-host .live-md-source-area:focus-visible {
+  border: none;
+  outline: none;
+  box-shadow: none;
+}
+
+.vault-editor-host .live-md-editor.is-source {
+  border: none;
+  outline: none;
+  box-shadow: none;
+  background: transparent;
+  padding: 4px 0;
+}
+
+.md-wikilink {
+  color: #245a3e;
+  text-decoration: underline;
+  text-decoration-color: #578e6d;
+  text-underline-offset: 0.15em;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font: inherit;
+}
+button.md-wikilink {
+  cursor: pointer;
+}
+button.md-wikilink:hover {
+  background: #e4edda;
+}

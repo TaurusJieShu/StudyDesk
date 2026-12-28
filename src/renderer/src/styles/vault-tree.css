@@ -1,0 +1,493 @@
+/* ==========================================================================
+   StudyDesk Notes Vault — warm beige file tree
+   ========================================================================== */
+
+.vault-tree {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  height: 100%;
+  color: var(--color-text);
+  background: var(--color-surface-subtle);
+  border-right: 1px solid var(--color-border-soft);
+  font: var(--text-sm) / var(--leading-normal) var(--font-sans);
+}
+
+.vault-tree button,
+.vault-tree-menu button {
+  color: var(--color-text-secondary);
+  font: inherit;
+  cursor: pointer;
+}
+
+.vault-tree button:focus-visible,
+.vault-tree [role='treeitem']:focus-visible,
+.vault-tree-menu button:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.vault-tree-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 38px;
+  height: 38px;
+  min-width: 0;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--color-border-soft);
+}
+
+.vault-tree-search {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  padding: 0 3px 0 7px;
+  border: 1px solid var(--color-border-soft);
+  border-radius: 8px;
+  background: var(--color-surface);
+  transition:
+    border-color var(--motion-fast) var(--ease-standard),
+    box-shadow var(--motion-fast) var(--ease-standard);
+}
+
+.vault-tree-search:focus-within {
+  border-color: var(--color-focus);
+  box-shadow: inset 0 0 0 1px var(--color-focus);
+}
+
+.vault-tree-search-icon {
+  flex: none;
+  color: var(--color-text-muted);
+}
+
+.vault-tree-search input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  overflow: hidden;
+  color: var(--color-text);
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font: inherit;
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+}
+
+.vault-tree-search input::placeholder {
+  color: var(--input-placeholder);
+}
+
+.vault-tree-search button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 24px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  color: var(--color-text-muted);
+  background: transparent;
+  transition:
+    background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
+}
+
+.vault-tree-search button:hover {
+  color: var(--color-text);
+  background: var(--color-surface-hover);
+}
+
+.vault-tree-search button[aria-pressed='true'] {
+  color: var(--color-brand-text);
+  background: var(--color-brand-soft);
+}
+
+.vault-tree-search-clear {
+  flex-basis: 22px !important;
+  width: 22px !important;
+  height: 22px !important;
+}
+
+.vault-tree-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.vault-tree-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 28px;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  color: var(--color-text-secondary);
+  background: transparent;
+  transition:
+    background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
+}
+
+.vault-tree-actions button:hover {
+  color: var(--color-text);
+  background: var(--color-surface-hover);
+}
+
+.vault-tree-scroll {
+  flex: 1;
+  min-height: 0;
+  padding: 4px 0 12px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+
+.vault-tree-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  margin: 1px 6px;
+  padding-right: 8px;
+  overflow: hidden;
+  border: 0;
+  border-radius: 8px;
+  color: var(--color-text-secondary);
+  background: transparent;
+  box-shadow: inset 0 0 0 1px transparent;
+  cursor: pointer;
+  transition:
+    background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard),
+    box-shadow var(--motion-fast) var(--ease-standard);
+}
+
+.vault-tree-row:hover {
+  color: var(--color-text);
+  background: var(--color-surface-hover);
+}
+
+.vault-tree-row.is-active {
+  color: var(--color-brand-text);
+  background: var(--color-brand-soft);
+  box-shadow: inset 0 0 0 1px var(--color-brand-border);
+}
+
+.vault-tree-row.is-drop {
+  color: var(--color-brand-text);
+  background: var(--color-brand-soft);
+  box-shadow: inset 0 0 0 1px var(--color-brand);
+}
+
+.vault-tree-row.is-forbidden {
+  color: var(--color-danger);
+  background: var(--color-danger-soft);
+  box-shadow: inset 0 0 0 1px var(--color-danger);
+  cursor: not-allowed;
+}
+
+.vault-tree-guides {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 8px;
+  z-index: 0;
+  pointer-events: none;
+  background-image: linear-gradient(
+    to right,
+    transparent 0,
+    transparent 12px,
+    var(--color-border-strong) 12px,
+    var(--color-border-strong) 13px,
+    transparent 13px
+  );
+  background-repeat: repeat-x;
+  background-size: 14px 100%;
+  opacity: 0.5;
+}
+
+.vault-tree-row > :not(.vault-tree-guides) {
+  position: relative;
+  z-index: 1;
+}
+
+.vault-tree-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 14px;
+  width: 14px;
+  color: var(--color-text-muted);
+  transition: transform var(--motion-fast) var(--ease-standard);
+}
+
+.vault-tree-chevron.is-open {
+  transform: rotate(90deg);
+}
+
+.vault-tree-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--color-text-muted);
+}
+
+.vault-tree-icon.is-moc {
+  color: var(--color-accent-warm);
+}
+
+.vault-tree-row.is-active .vault-tree-chevron,
+.vault-tree-row.is-active .vault-tree-icon {
+  color: var(--color-brand-text);
+}
+
+.vault-tree-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vault-tree-badge {
+  flex: none;
+  margin-left: auto;
+  padding: 1px 5px;
+  border: 1px solid var(--color-border-soft);
+  border-radius: 6px;
+  color: var(--color-text-muted);
+  background: var(--color-surface);
+  font-size: var(--text-2xs);
+}
+
+.vault-tree-edit {
+  padding-top: 2px;
+  padding-right: 8px;
+  padding-bottom: 2px;
+}
+
+.vault-tree-edit input {
+  box-sizing: border-box;
+  width: 100%;
+  height: 28px;
+  padding: 3px 7px;
+  color: var(--color-text);
+  border: 1px solid var(--color-focus);
+  border-radius: 6px;
+  background: var(--input-bg);
+  font: inherit;
+  font-size: var(--text-xs);
+}
+
+.vault-tree-count,
+.vault-tree-notice,
+.vault-tree-results p {
+  margin: 8px 10px;
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+}
+
+.vault-tree-results {
+  padding: 0 4px;
+}
+
+.vault-tree-results button {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 8px;
+  color: var(--color-text-secondary);
+  text-align: left;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  transition: background var(--motion-fast) var(--ease-standard);
+}
+
+.vault-tree-results button:hover {
+  background: var(--color-surface-hover);
+}
+
+.vault-tree-result-icon {
+  display: inline-flex;
+  flex: none;
+  margin-top: 1px;
+  color: var(--color-text-muted);
+}
+
+.vault-tree-result-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.vault-tree-results strong {
+  overflow: hidden;
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vault-tree-results small {
+  overflow-wrap: anywhere;
+  color: var(--color-text-muted);
+  font-size: var(--text-2xs);
+}
+
+.vault-tree-results span:last-child {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.vault-tree-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  max-height: 104px;
+  overflow-y: auto;
+  padding: 8px 10px;
+  color: var(--color-warning);
+  background: var(--color-warning-soft);
+  border-radius: 8px;
+  overscroll-behavior: contain;
+}
+
+.vault-tree-notice span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+
+.vault-tree-notice button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  color: inherit;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+}
+
+.vault-tree-notice button:hover {
+  background: var(--color-surface);
+}
+
+.vault-tree-scroll.is-root-drop {
+  box-shadow: inset 0 0 0 1px var(--color-brand);
+}
+
+.vault-tree-scroll.is-root-forbidden {
+  cursor: not-allowed;
+}
+
+/* ---------- Context menu ---------- */
+
+.vault-tree-menu {
+  position: fixed;
+  z-index: 960;
+  display: flex;
+  flex-direction: column;
+  min-width: 188px;
+  padding: 6px;
+  border: 1px solid var(--color-border-strong);
+  border-radius: 10px;
+  background: var(--color-surface-raised);
+  box-shadow: var(--shadow-md);
+  animation: vault-tree-menu-in var(--motion-fast) var(--ease-standard);
+}
+
+.vault-tree-menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 8px;
+  color: var(--color-text-secondary);
+  text-align: left;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  transition: background var(--motion-fast) var(--ease-standard);
+}
+
+.vault-tree-menu button:hover:not(:disabled) {
+  color: var(--color-text);
+  background: var(--color-surface-hover);
+}
+
+.vault-tree-menu button:disabled {
+  color: var(--color-text-muted);
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.vault-tree-menu button.is-danger {
+  color: var(--color-danger);
+}
+
+.vault-tree-menu-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--color-text-muted);
+}
+
+.vault-tree-menu button.is-danger .vault-tree-menu-icon {
+  color: currentColor;
+}
+
+.vault-tree-menu-separator {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--color-border-soft);
+}
+
+@keyframes vault-tree-menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vault-tree *,
+  .vault-tree *::before,
+  .vault-tree *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

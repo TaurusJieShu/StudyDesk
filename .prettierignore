@@ -1,0 +1,11 @@
+dist
+dist-app
+node_modules
+.npm-cache
+.build
+package-lock.json
+tests/fixtures
+docs/evidence
+resources/transcribe-macos
+docs/产品定义.md
+docs/handoff/refs

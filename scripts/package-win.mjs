@@ -1,0 +1,751 @@
+// Windows x64 packaging. Requires a prebuilt app (dist/) and a Windows x64
+// Electron distribution; no downloads. Always emits a portable directory and
+// versioned ZIP; when makensis is available it also emits a versioned NSIS
+// installer and SHA256SUMS-win.txt.
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { buildIcoBuffer, readPngDimensions } from './build-win-icon.mjs';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const output = path.join(root, 'dist-app', 'win-x64');
+const electron = path.join(root, 'node_modules', 'electron', 'dist');
+const PAYLOAD_ENTRIES = [
+  'package.json',
+  'dist',
+  'resources',
+  'extension',
+  'scripts/mcp.mjs',
+  'scripts/mcp-guide.mjs',
+  'scripts/notes-mcp-server.mjs',
+  'scripts/practice-mcp-tools.mjs',
+  'scripts/vpm-pack-tools.mjs',
+  'scripts/demo-pack.mjs',
+  'docs/连接Agent.md',
+  'docs/笔记写回约定.md',
+  'docs/Chrome扩展使用指南.md'
+];
+const PAYLOAD_DEPENDENCIES = ['jpeg-js', 'pngjs', 'ws'];
+const BUNDLED_SKILLS = ['resources/skills/video-notes'];
+// Electron ships its own ffmpeg.dll; only that exact DLL is allowed.
+const ALLOWED_ELECTRON_NATIVE = new Set(['ffmpeg.dll']);
+const required = [
+  'LICENSE',
+  'THIRD_PARTY_NOTICES.md',
+  'dist/main/main.js',
+  'dist/renderer/index.html',
+  'dist/preload/app.js',
+  'resources/start.html',
+  'package.json'
+];
+const licenses = [
+  [path.join(root, 'node_modules', 'electron', 'LICENSE'), 'LICENSE'],
+  [path.join(electron, 'LICENSES.chromium.html'), 'LICENSES.chromium.html'],
+  [path.join(root, 'THIRD_PARTY_NOTICES.md'), 'THIRD_PARTY_NOTICES.md']
+];
+const FORBIDDEN_BINARY_PATTERN =
+  /^(?:ffmpeg|ffprobe|avcodec|avformat|avutil|swscale|swresample)(?:[._-].*)?(?:\.exe|\.dll)?$/i;
+const FORBIDDEN_MEDIA_DIR_PATTERN = /^(?:ffmpeg|ffprobe)(?:[._-].*)?$/i;
+const DENIED_EXTENSIONS = new Set([
+  '.swift',
+  '.pdb',
+  '.obj',
+  '.lib',
+  '.a',
+  '.so',
+  '.dylib',
+  '.gpl'
+]);
+
+export const WINDOWS_OUTPUT_DIR = output;
+
+export function readProductVersion(packageRoot = root) {
+  const version = JSON.parse(
+    fs.readFileSync(path.join(packageRoot, 'package.json'), 'utf8')
+  ).version;
+  if (typeof version !== 'string' || !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)) {
+    throw new Error(`Invalid package.json version: ${JSON.stringify(version)}`);
+  }
+  return version;
+}
+
+export function windowsArtifactNames(version) {
+  return {
+    portableDirName: `StudyDesk-${version}-win-x64-portable`,
+    portableZip: `StudyDesk-${version}-win-x64-portable.zip`,
+    installer: `StudyDesk-Setup-${version}-x64.exe`,
+    sums: 'SHA256SUMS-win.txt'
+  };
+}
+
+/** Normalize a ZIP entry to a POSIX repo-relative path; reject traversal/absolutes. */
+function normalizeArchiveEntry(raw) {
+  const original = String(raw ?? '');
+  if (!original || original.includes('\0')) {
+    throw new Error(`Invalid portable archive entry: ${JSON.stringify(original)}`);
+  }
+  const name = original.replace(/\\/g, '/').replace(/^\.\/+/, '');
+  if (name.startsWith('/') || /^[A-Za-z]:/.test(name)) {
+    throw new Error(`Absolute portable archive entry: ${original}`);
+  }
+  const isDirectory = name.endsWith('/');
+  const segments = (isDirectory ? name.slice(0, -1) : name).split('/');
+  if (segments.some((segment) => !segment || segment === '.' || segment === '..')) {
+    throw new Error(`Traversal or empty portable archive segment: ${original}`);
+  }
+  return { name: segments.join('/'), isDirectory };
+}
+
+/** Every regular file below stagingDir as a POSIX relative path (symlinks refused). */
+export function collectStagingFilePaths(stagingDir) {
+  const root = path.resolve(stagingDir);
+  const files = [];
+  const walk = (dir, relative = '') => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const rel = relative ? `${relative}/${entry.name}` : entry.name;
+      const abs = path.join(dir, entry.name);
+      if (entry.isSymbolicLink()) {
+        throw new Error(`Unexpected symbolic link in portable staging: ${rel}`);
+      }
+      if (entry.isDirectory()) walk(abs, rel);
+      else if (entry.isFile()) files.push(rel);
+      else throw new Error(`Unexpected special file in portable staging: ${rel}`);
+    }
+  };
+  walk(root);
+  return files.sort();
+}
+
+/**
+ * Exact ZIP manifest check for the verified portable staging directory.
+ * Every file in staging must be present once, directory entries may only
+ * describe real staging directories, and nothing outside staging may appear.
+ */
+export function validatePortableArchiveEntries(entryNames, stagingDir) {
+  if (typeof stagingDir !== 'string' || !stagingDir) {
+    throw new Error('validatePortableArchiveEntries requires a verified staging directory');
+  }
+  validatePortableStaging(stagingDir);
+  const expectedFiles = collectStagingFilePaths(stagingDir);
+  const expected = new Set(expectedFiles);
+  const expectedDirectories = new Set();
+  for (const rel of expectedFiles) {
+    const segments = rel.split('/');
+    for (let i = 1; i < segments.length; i += 1) {
+      expectedDirectories.add(segments.slice(0, i).join('/'));
+    }
+  }
+  const problems = [];
+  const seen = new Set();
+  for (const raw of entryNames) {
+    let entry;
+    try {
+      entry = normalizeArchiveEntry(raw);
+    } catch (error) {
+      problems.push(error instanceof Error ? error.message : String(error));
+      continue;
+    }
+    if (seen.has(entry.name)) {
+      problems.push(`duplicate portable archive entry: ${entry.name}`);
+      continue;
+    }
+    seen.add(entry.name);
+    if (entry.isDirectory) {
+      if (!expectedDirectories.has(entry.name)) {
+        problems.push(`unexpected portable archive directory: ${entry.name}`);
+      }
+      continue;
+    }
+    if (!expected.has(entry.name)) {
+      problems.push(`unexpected portable archive file: ${entry.name}`);
+    }
+  }
+  for (const rel of expectedFiles) {
+    if (!seen.has(rel)) problems.push(`missing portable archive file: ${rel}`);
+  }
+  if (problems.length > 0)
+    throw new Error(`Invalid portable archive entries:\n${problems.join('\n')}`);
+  return { ok: true, fileCount: expectedFiles.length };
+}
+
+function requireFile(file) {
+  if (!fs.existsSync(file)) throw new Error(`Missing required file: ${file}`);
+}
+
+function isForbiddenExecutableName(name) {
+  const extension = path.extname(name).toLowerCase();
+  const stem = extension ? name.slice(0, -extension.length) : name;
+  return FORBIDDEN_BINARY_PATTERN.test(name) || FORBIDDEN_MEDIA_DIR_PATTERN.test(stem);
+}
+
+export function assertAllowedPayloadPath(absPath, kind = 'filesystem') {
+  const base = /[\\/]/.test(absPath)
+    ? absPath.split(/[\\/]/).pop() || absPath
+    : path.basename(absPath);
+  const lower = absPath.toLowerCase();
+  if (lower.endsWith('.swift')) {
+    throw new Error(`Forbidden Swift source in ${kind} payload: ${absPath}`);
+  }
+  if (isForbiddenExecutableName(base) && !ALLOWED_ELECTRON_NATIVE.has(base.toLowerCase())) {
+    throw new Error(`Forbidden FFmpeg-derived binary in ${kind} payload: ${absPath}`);
+  }
+  if (DENIED_EXTENSIONS.has(path.extname(base).toLowerCase())) {
+    throw new Error(`Forbidden binary artifact in ${kind} payload: ${absPath}`);
+  }
+}
+
+export function validateTreeInventory(dir, kind, relative = '') {
+  const stat = fs.lstatSync(dir);
+  if (stat.isSymbolicLink()) {
+    throw new Error(`Unexpected symbolic link in ${kind} payload: ${relative || dir}`);
+  }
+  if (!stat.isDirectory()) {
+    if (!stat.isFile()) throw new Error(`Unexpected special file in ${kind} payload: ${dir}`);
+    // Swift sources are filtered out during packaging; they are never shipped.
+    if (dir.toLowerCase().endsWith('.swift')) return;
+    assertAllowedPayloadPath(dir, kind);
+    return;
+  }
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    const rel = relative ? `${relative}/${entry.name}` : entry.name;
+    if (entry.name.toLowerCase().endsWith('.swift')) continue;
+    if (entry.isSymbolicLink()) {
+      throw new Error(`Unexpected symbolic link in ${kind} payload: ${rel}`);
+    }
+    if (entry.isDirectory()) {
+      if (FORBIDDEN_MEDIA_DIR_PATTERN.test(entry.name)) {
+        throw new Error(`Forbidden FFmpeg directory in ${kind} payload: ${rel}`);
+      }
+      validateTreeInventory(full, kind, rel);
+    } else {
+      assertAllowedPayloadPath(full, kind);
+      if (!entry.isFile()) {
+        throw new Error(`Unexpected special file in ${kind} payload: ${rel}`);
+      }
+    }
+  }
+}
+
+export function validateIcons(packageRoot = root) {
+  for (const size of [16, 32, 48, 128]) {
+    const iconPath = path.join(packageRoot, 'extension', 'icons', `icon${size}.png`);
+    requireFile(iconPath);
+    const dims = readPngDimensions(fs.readFileSync(iconPath), { strict: true });
+    if (dims.width !== size || dims.height !== size) {
+      throw new Error(`Icon ${path.basename(iconPath)} must be ${size}x${size}`);
+    }
+  }
+}
+
+export function validatePayloadLicensePreflight(packageRoot = root) {
+  for (const entry of PAYLOAD_ENTRIES) {
+    const source = path.join(packageRoot, entry);
+    if (!fs.existsSync(source)) continue;
+    validateTreeInventory(source, entry);
+  }
+  for (const dependency of PAYLOAD_DEPENDENCIES) {
+    const source = path.join(packageRoot, 'node_modules', dependency);
+    requireFile(source);
+    validateTreeInventory(source, `node_modules/${dependency}`);
+    const license = fs
+      .readdirSync(source)
+      .find((name) => /^(?:licen[cs]e|copying)(?:\.|$)/i.test(name));
+    if (!license) {
+      throw new Error(`Missing license for bundled dependency: ${dependency}`);
+    }
+  }
+}
+
+export function assertElectronDistribution(requireBuiltArtifacts = true, packageRoot = root) {
+  if (requireBuiltArtifacts) {
+    for (const file of required) requireFile(path.join(packageRoot, file));
+  }
+  const packageLicenses = [
+    [path.join(packageRoot, 'node_modules', 'electron', 'LICENSE'), 'LICENSE'],
+    [
+      path.join(packageRoot, 'node_modules', 'electron', 'dist', 'LICENSES.chromium.html'),
+      'LICENSES.chromium.html'
+    ],
+    [path.join(packageRoot, 'THIRD_PARTY_NOTICES.md'), 'THIRD_PARTY_NOTICES.md']
+  ];
+  for (const [file] of packageLicenses) requireFile(file);
+  const executable = path.join(packageRoot, 'node_modules', 'electron', 'dist', 'electron.exe');
+  if (!fs.existsSync(executable)) {
+    if (requireBuiltArtifacts || process.platform === 'win32') requireFile(executable);
+    return;
+  }
+  const binary = fs.readFileSync(executable);
+  const peOffset = binary.length >= 64 ? binary.readUInt32LE(60) : 0;
+  if (
+    binary.toString('ascii', 0, 2) !== 'MZ' ||
+    peOffset + 6 > binary.length ||
+    binary.toString('binary', peOffset, peOffset + 4) !== 'PE\0\0' ||
+    binary.readUInt16LE(peOffset + 4) !== 0x8664
+  )
+    throw new Error('Electron distribution is not Windows x64');
+}
+
+/** Shared preflight used by --dry-run and real packaging: plan, whitelist, licenses, links, icons. */
+export function validateWindowsPackageAcceptance(packageRoot = root) {
+  assertElectronDistribution(false, packageRoot);
+  validateIcons(packageRoot);
+  validatePayloadLicensePreflight(packageRoot);
+  for (const link of ['media', 'ffmpeg.dll']) {
+    const candidate = path.join(packageRoot, 'resources', link);
+    if (fs.existsSync(candidate) && fs.lstatSync(candidate).isSymbolicLink()) {
+      throw new Error(`Unexpected symbolic link in packaging resources: ${link}`);
+    }
+  }
+}
+
+function invalidManifestPath(value) {
+  throw new Error(`Invalid uninstall manifest path: ${JSON.stringify(value)}`);
+}
+
+function hasControlCharacters(value) {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 32 || code === 127) return true;
+  }
+  return false;
+}
+
+/** Validate a relative install-manifest item before it can reach an NSIS command. */
+export function validateUninstallManifestPath(value) {
+  if (typeof value !== 'string' || !value || value.includes('\0')) invalidManifestPath(value);
+  if (value.startsWith('/') || value.startsWith('\\')) invalidManifestPath(value);
+  if (/^[A-Za-z]:/.test(value)) invalidManifestPath(value);
+  if (hasControlCharacters(value)) invalidManifestPath(value);
+  if (/[<>:"|?*]/.test(value)) invalidManifestPath(value);
+  // Forward and back slashes are both separators; replacing (not splitting)
+  // keeps a trailing separator visible as an illegal empty final segment.
+  const segments = value.replace(/\\/g, '/').split('/');
+  if (segments.some((segment) => !segment || segment === '.' || segment === '..')) {
+    invalidManifestPath(value);
+  }
+  for (const segment of segments) {
+    // Leading dots are legitimate (.vite, .github); trailing dots/spaces are not.
+    if (/[ .]$/.test(segment) || hasControlCharacters(segment)) {
+      invalidManifestPath(value);
+    }
+    const stem = segment
+      .split('.')[0]
+      .replace(/[ .]+$/g, '')
+      .toUpperCase();
+    if (/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/.test(stem)) {
+      invalidManifestPath(value);
+    }
+  }
+  return {
+    normalized: segments.join('/'),
+    windows: segments.join('\\'),
+    segments
+  };
+}
+
+function escapeNsisLiteral(value) {
+  return value.replace(/\$/g, () => '$$').replace(/"/g, () => '$\\"');
+}
+
+function anchoredInstallPath(windowsRelativePath) {
+  return `$INSTDIR\\${escapeNsisLiteral(windowsRelativePath)}`;
+}
+
+export function buildUninstallManifest(installedFiles) {
+  if (!Array.isArray(installedFiles)) invalidManifestPath(installedFiles);
+  const entries = installedFiles
+    .map((value) => validateUninstallManifestPath(value))
+    .sort((a, b) => a.normalized.localeCompare(b.normalized));
+  const files = entries.map((entry) => entry.normalized);
+  const fileLines = entries
+    .map((entry) => `Delete /REBOOTOK "${anchoredInstallPath(entry.windows)}"`)
+    .join('\n');
+  const directories = [
+    ...new Set(
+      entries.flatMap((entry) =>
+        entry.segments.slice(0, -1).map((_, index) => entry.segments.slice(0, index + 1).join('\\'))
+      )
+    )
+  ].sort((a, b) => b.split('\\').length - a.split('\\').length || a.localeCompare(b));
+  const directoryLines = directories.map((rel) => `RMDir "${anchoredInstallPath(rel)}"`).join('\n');
+  return { files, directories, fileLines, directoryLines };
+}
+
+/** Render the NSIS uninstall section: manifest files, then empty-only RMDir. */
+export function renderUninstallSection(installedFiles, installMarker = 'StudyDesk.installation') {
+  const { fileLines, directoryLines } = buildUninstallManifest(installedFiles);
+  return `Section "Uninstall"
+IfFileExists "$INSTDIR\\${installMarker}" marker_found
+  MessageBox MB_ICONSTOP "StudyDesk installation marker is missing; refusing to delete files."
+  Abort
+marker_found:
+${fileLines}
+Delete "$INSTDIR\\Uninstall.exe"
+Delete "$INSTDIR\\${installMarker}"
+${directoryLines}
+; Non-recursive only: the installer directory is removed solely when empty.
+RMDir "$INSTDIR"
+SectionEnd`;
+}
+
+/**
+ * Deterministically mirror the generated NSIS uninstall for tests: delete only
+ * manifest files, then remove directories bottom-up with non-recursive rmdir.
+ */
+export function simulateManifestUninstall(installRoot, installedFiles) {
+  const manifest = buildUninstallManifest(installedFiles);
+  const installAbs = path.resolve(installRoot);
+  const safeInstallTarget = (relativePath) => {
+    const target = path.resolve(installAbs, ...relativePath.split(/[\\/]/));
+    const relative = path.relative(installAbs, target);
+    if (
+      !relative ||
+      relative.startsWith(`..${path.sep}`) ||
+      relative === '..' ||
+      path.isAbsolute(relative)
+    ) {
+      throw new Error(`Refusing uninstall target outside install root: ${relativePath}`);
+    }
+    return target;
+  };
+  const marker = safeInstallTarget('StudyDesk.installation');
+  if (!fs.existsSync(marker)) return { ok: false, deleted: [], removedDirs: [] };
+  const deleted = [];
+  for (const rel of [...manifest.files, 'Uninstall.exe', 'StudyDesk.installation']) {
+    const target = safeInstallTarget(rel);
+    try {
+      if (fs.lstatSync(target).isFile()) {
+        fs.unlinkSync(target);
+        deleted.push(rel);
+      }
+    } catch {
+      // Missing files and directories are skipped exactly like NSIS Delete.
+    }
+  }
+  const removedDirs = [];
+  for (const rel of manifest.directories) {
+    try {
+      fs.rmdirSync(safeInstallTarget(rel));
+      removedDirs.push(rel);
+    } catch {
+      // Non-recursive: only empty directories are removed.
+    }
+  }
+  try {
+    fs.rmdirSync(installAbs);
+  } catch {
+    // The install root itself is only removed when it is empty.
+  }
+  return { ok: true, deleted, removedDirs };
+}
+
+/**
+ * Build the deterministic Windows-side ZIP script. PowerShell's Compress-Archive
+ * is used when present; -ZipDirectory semantics are emulated with the .NET
+ * ZipFile API so every platform can also test the entry inventory.
+ */
+export function renderPortableZipScript({ stagingDir, archivePath }) {
+  for (const value of [stagingDir, archivePath]) {
+    if (typeof value !== 'string' || !value || value.includes('\0')) {
+      throw new Error('Portable ZIP paths must be non-empty strings without NULs');
+    }
+    if (/["]/.test(value)) throw new Error('Portable ZIP paths must not contain double quotes');
+  }
+  return [
+    '$ErrorActionPreference = "Stop"',
+    'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+    '$source = ' + `'${stagingDir.replace(/'/g, "''")}'`,
+    '$archive = ' + `'${archivePath.replace(/'/g, "''")}'`,
+    'if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }',
+    '[System.IO.Compression.ZipFile]::CreateFromDirectory($source, $archive, [System.IO.Compression.CompressionLevel]::Optimal, $false)',
+    ''
+  ].join('\n');
+}
+
+function runDryRun() {
+  validateWindowsPackageAcceptance(root);
+  const version = readProductVersion(root);
+  const names = windowsArtifactNames(version);
+  console.log(`Windows x64 packaging plan (no files written):
+Licenses: LICENSE (Electron), LICENSES.chromium.html, THIRD_PARTY_NOTICES.md, LICENSE.StudyDesk
+Exclude: .swift source files and separately bundled GPLv3 FFmpeg/ffprobe executables
+Electron's ffmpeg.dll remains part of the Electron distribution
+Per-user install path: $LOCALAPPDATA\\Programs\\StudyDesk
+Portable: dist-app/win-x64/${names.portableZip} (contains StudyDesk.exe and resources/app/)
+Installer: dist-app/win-x64/${names.installer} (when makensis is available)
+${names.sums}: SHA-256 checksums of the portable ZIP and NSIS installer`);
+}
+
+function resetDir(dir) {
+  if (!fs.existsSync(dir)) return;
+  const stat = fs.lstatSync(dir);
+  if (stat.isSymbolicLink()) throw new Error(`Refusing to replace a symlinked directory: ${dir}`);
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+function sha256File(file) {
+  return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+}
+
+/** npm executable cross-platform: Windows needs npm.cmd for spawnSync. */
+function npmCommand() {
+  return process.platform === 'win32' ? 'npm.cmd' : 'npm';
+}
+
+function zipEntryNames(archivePath) {
+  const result = spawnSync(
+    'powershell',
+    [
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      '$ErrorActionPreference = "Stop"; Add-Type -AssemblyName System.IO.Compression.FileSystem; ' +
+        `$zip = [System.IO.Compression.ZipFile]::OpenRead('${archivePath.replace(/'/g, "''")}'); ` +
+        'try { $zip.Entries | ForEach-Object { $_.FullName } } finally { $zip.Dispose() }'
+    ],
+    { encoding: 'utf8', timeout: 60_000, windowsHide: true }
+  );
+  if (result.error || result.status !== 0) {
+    throw new Error(
+      `Portable ZIP inventory failed: ${result.error?.message ?? result.stderr ?? result.status}`
+    );
+  }
+  return result.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+function buildPortableZip(productVersion, stagingDir) {
+  const names = windowsArtifactNames(productVersion);
+  const archivePath = path.join(output, names.portableZip);
+  const scriptPath = path.join(output, 'make-portable-zip.ps1');
+  fs.writeFileSync(scriptPath, renderPortableZipScript({ stagingDir, archivePath }), 'utf8');
+  const result = spawnSync(
+    'powershell',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
+    { stdio: 'inherit', timeout: 300_000, windowsHide: true }
+  );
+  if (result.error || result.status !== 0) {
+    throw new Error(`Portable ZIP creation failed: ${result.error?.message ?? result.status}`);
+  }
+  requireFile(archivePath);
+  const entries = zipEntryNames(archivePath);
+  validatePortableArchiveEntries(entries, stagingDir);
+  return { archivePath, entries };
+}
+
+/**
+ * Portable staging: Electron distribution at the root with resources/app/
+ * nested, StudyDesk.exe renamed from electron.exe, and license notices beside it.
+ * The caller supplies an already-copied Electron dist; this function validates
+ * the layout before any archive is created.
+ */
+export function validatePortableStaging(stagingDir, options = {}) {
+  const required = [
+    'StudyDesk.exe',
+    'LICENSE',
+    'LICENSES.chromium.html',
+    'THIRD_PARTY_NOTICES.md',
+    'resources/app/package.json',
+    'resources/app/dist/main/main.js',
+    'resources/app/dist/preload/app.js',
+    'resources/app/dist/renderer/index.html',
+    'resources/app/node_modules/pngjs/package.json',
+    'resources/app/node_modules/jpeg-js/package.json',
+    'resources/app/node_modules/ws/package.json'
+  ];
+  if (options.requireStudyDeskLicense !== false) required.push('LICENSE.StudyDesk');
+  for (const rel of required) {
+    requireFile(path.join(stagingDir, rel));
+  }
+  const entry = fs.readFileSync(path.join(stagingDir, 'StudyDesk.exe'));
+  const peOffset = entry.length >= 64 ? entry.readUInt32LE(60) : 0;
+  if (
+    entry.toString('ascii', 0, 2) !== 'MZ' ||
+    peOffset + 6 > entry.length ||
+    entry.toString('binary', peOffset, peOffset + 4) !== 'PE\0\0' ||
+    entry.readUInt16LE(peOffset + 4) !== 0x8664
+  ) {
+    throw new Error('Portable StudyDesk.exe is not a Windows x64 PE executable');
+  }
+  return { ok: true };
+}
+
+function copyPayloadInto(appDir) {
+  const payload = path.join(appDir, 'resources', 'app');
+  fs.mkdirSync(payload, { recursive: true });
+  for (const entry of PAYLOAD_ENTRIES) {
+    const source = path.join(root, entry);
+    if (fs.existsSync(source)) {
+      fs.mkdirSync(path.dirname(path.join(payload, entry)), { recursive: true });
+      fs.cpSync(source, path.join(payload, entry), {
+        recursive: true,
+        filter: (p) =>
+          !/\.swift$/i.test(p) &&
+          !/(?:^|[\\/])(?:ffmpeg|ffprobe)(?:\.exe)?$/i.test(p) &&
+          !/(?:^|[\\/])(?:ocr|transcribe)-macos$/i.test(p)
+      });
+    }
+  }
+  for (const dep of PAYLOAD_DEPENDENCIES) {
+    fs.cpSync(path.join(root, 'node_modules', dep), path.join(payload, 'node_modules', dep), {
+      recursive: true
+    });
+  }
+  for (const skill of BUNDLED_SKILLS) {
+    const source = path.join(root, skill);
+    if (fs.existsSync(source)) {
+      fs.cpSync(source, path.join(payload, skill), { recursive: true });
+    }
+  }
+  return payload;
+}
+
+function writeLicenses(destinationDir) {
+  for (const [source, name] of licenses) fs.copyFileSync(source, path.join(destinationDir, name));
+  fs.copyFileSync(path.join(root, 'LICENSE'), path.join(destinationDir, 'LICENSE.StudyDesk'));
+}
+
+export function run() {
+  if (process.argv.includes('--dry-run')) {
+    runDryRun();
+    return;
+  }
+  // The full Windows package build is self-contained: compile helpers (skipped
+  // off macOS by design), main/preload, renderer, then the ICO before packing.
+  // This avoids POSIX-only `VAR=... npm run build` prefixes in npm scripts.
+  if (process.argv.includes('--build')) {
+    for (const command of [
+      ['run', 'build:helper'],
+      ['run', 'build:main'],
+      ['run', 'build:renderer'],
+      ['run', 'build:win-icon']
+    ]) {
+      const step = spawnSync(npmCommand(), command, {
+        cwd: root,
+        stdio: 'inherit',
+        env: { ...process.env, STUDYDESK_REQUIRE_HELPERS: '1' },
+        windowsHide: true
+      });
+      if (step.error || step.status !== 0) {
+        throw new Error(
+          `Windows build step npm ${command.join(' ')} failed: ${step.error?.message ?? step.status}`
+        );
+      }
+    }
+    return;
+  }
+
+  if (!process.env.STUDYDESK_WIN_PACKAGE_BUILD && !process.argv.includes('--skip-build')) {
+    const build = spawnSync(process.execPath, ['scripts/package-win.mjs', '--build'], {
+      cwd: root,
+      stdio: 'inherit',
+      env: { ...process.env, STUDYDESK_WIN_PACKAGE_BUILD: '1', STUDYDESK_REQUIRE_HELPERS: '1' },
+      windowsHide: true
+    });
+    if (build.error || build.status !== 0) {
+      throw new Error(`Windows build failed: ${build.error?.message ?? build.status}`);
+    }
+    const pack = spawnSync(process.execPath, ['scripts/package-win.mjs'], {
+      cwd: root,
+      stdio: 'inherit',
+      env: { ...process.env, STUDYDESK_WIN_PACKAGE_BUILD: '1' },
+      windowsHide: true
+    });
+    if (pack.error || pack.status !== 0) {
+      throw new Error(`Windows packaging failed: ${pack.error?.message ?? pack.status}`);
+    }
+    return;
+  }
+  assertElectronDistribution(true);
+  validateIcons();
+  validatePayloadLicensePreflight();
+  if (process.platform !== 'win32' || process.arch !== 'x64')
+    throw new Error('Requires Windows x64 and a matching Electron distribution');
+  const version = readProductVersion(root);
+  const names = windowsArtifactNames(version);
+  fs.mkdirSync(output, { recursive: true });
+  const staging = path.join(output, names.portableDirName);
+  resetDir(staging);
+  fs.cpSync(electron, staging, {
+    recursive: true,
+    filter: (source) => !/\.swift$/i.test(source)
+  });
+  fs.renameSync(path.join(staging, 'electron.exe'), path.join(staging, 'StudyDesk.exe'));
+  copyPayloadInto(staging);
+  writeLicenses(staging);
+  validateTreeInventory(staging, 'portable');
+  validatePortableStaging(staging);
+  const portable = buildPortableZip(version, staging);
+
+  const sums = [];
+  sums.push(`${sha256File(portable.archivePath)}  ${names.portableZip}`);
+  const makensis = spawnSync('makensis', ['-VERSION'], { encoding: 'utf8', windowsHide: true });
+  if (makensis.status === 0) {
+    buildInstaller({ staging, names, sums });
+  } else {
+    console.warn('makensis not found; skipping NSIS installer (portable ZIP is complete)');
+  }
+  fs.writeFileSync(path.join(output, names.sums), `${sums.join('\n')}\n`, 'utf8');
+  fs.rmSync(path.join(output, 'make-portable-zip.ps1'), { force: true });
+  console.log(`Windows x64 package complete: ${names.portableZip}`);
+}
+
+function buildInstaller({ staging, names, sums }) {
+  const installer = path.join(output, names.installer);
+  const app = staging;
+  const installManifest = [];
+  (function collectManifest(dir, relative = '') {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const rel = relative ? `${relative}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) collectManifest(path.join(dir, entry.name), rel);
+      else installManifest.push(rel);
+    }
+  })(app);
+  const icon = path.join(output, 'StudyDesk.ico');
+  fs.writeFileSync(
+    icon,
+    buildIcoBuffer(
+      [16, 32, 48, 128].map((size) =>
+        fs.readFileSync(path.join(root, 'extension', 'icons', `icon${size}.png`))
+      )
+    )
+  );
+  const nsis = path.join(output, 'installer.nsi');
+  const escape = (s) => s.replace(/\$/g, '$$').replace(/"/g, '$\\"');
+  const installMarker = 'StudyDesk.installation';
+  const markerContents = 'StudyDesk installation marker';
+  const uninstallSection = renderUninstallSection(installManifest, installMarker);
+  if (!uninstallSection.includes('IfFileExists "$INSTDIR\\StudyDesk.installation" marker_found')) {
+    throw new Error('Uninstall section lost its install-marker boundary check');
+  }
+  fs.writeFileSync(
+    nsis,
+    `Unicode true\nName "StudyDesk"\nIcon "${escape(icon)}"\nOutFile "${escape(installer)}"\nRequestExecutionLevel user\nInstallDir "$LOCALAPPDATA\\Programs\\StudyDesk"\nSection\nSetOutPath "$INSTDIR"\nFile /r "${escape(app)}\\*"\nFileOpen $0 "$INSTDIR\\${installMarker}" w\nFileWrite $0 "${markerContents}"\nFileClose $0\nWriteUninstaller "$INSTDIR\\Uninstall.exe"\nSectionEnd\n${uninstallSection}\n`
+  );
+  const result = spawnSync('makensis', [nsis], {
+    stdio: 'inherit',
+    windowsHide: true,
+    timeout: 55000
+  });
+  if (result.error || result.status !== 0)
+    throw new Error(`NSIS failed: ${result.error?.message ?? result.status}`);
+  sums.push(`${sha256File(installer)}  ${names.installer}`);
+}
+const isMain =
+  process.argv[1] &&
+  fs.existsSync(process.argv[1]) &&
+  fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+if (isMain) {
+  try {
+    run();
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
+}

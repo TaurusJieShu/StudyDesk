@@ -1,0 +1,921 @@
+import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
+import type { NoteSummary } from '../../../entities/notes/notesVault';
+import type { VaultNoteReadResult, VaultNoteRevealResult } from '../../../shared/ipc';
+import type { ModuleSurfaceMode } from '../../../shared/modules';
+import type {
+  VaultMovePreflightResult,
+  VaultSearchNoteHit,
+  VaultTreeNode,
+  VaultTreeResult
+} from '../../../shared/vaultWorkspace';
+import { FlashcardsReviewDrawer, type FlashcardsClientApi } from '../ui/FlashcardsReviewDrawer';
+import { StableActionButton } from '../ui/StableActionButton';
+import { VaultFileTree } from './vault/VaultFileTree';
+import {
+  loadRecentNotes,
+  recordRecentNote,
+  renameRecentNote,
+  removeRecentNote
+} from './vault/vaultRecentNotes';
+import { matchVaultWorkspaceShortcut } from './vault/vaultShortcuts';
+import { VaultEditorPane } from './vault/VaultEditorPane';
+import { VaultTabBar } from './vault/VaultTabBar';
+import { FlashcardIcon, PopoutWindowIcon } from './vault/VaultIcons';
+import { summarizeMoveBlockers } from './vault/vaultTreeState';
+import { useVaultWorkspaceHost, type VaultWorkspaceHost } from './vault/useVaultWorkspaceHost';
+import '../styles/vault-workspace.css';
+import '../styles/vault-tree.css';
+
+export interface VaultNotesModuleProps {
+  vaultPath: string;
+  active?: boolean;
+  notes: NoteSummary[];
+  surfaceMode: ModuleSurfaceMode;
+  openRelPath?: { relPath: string; nonce: number } | null;
+  flashcardsApi?: FlashcardsClientApi;
+  onRevealPath: (targetPath: string) => void;
+  onRevealNote: (relPath: string) => Promise<VaultNoteRevealResult>;
+  onReadNote?: (relPath: string) => Promise<VaultNoteReadResult>;
+  onCopyText?: (text: string) => Promise<boolean>;
+  onToast?: (tone: 'info' | 'success' | 'error', text: string) => void;
+  onDetachWindow?: () => void;
+  vaultHost?: VaultWorkspaceHost;
+}
+
+const TREE_WIDTH_STORAGE_KEY = 'studydesk.vaultTreeWidth';
+const TREE_COLLAPSED_STORAGE_KEY = 'studydesk.vaultTreeCollapsed';
+const EMPTY_TREE: Extract<VaultTreeResult, { ok: true }> = {
+  ok: true,
+  vaultRootName: 'Vault',
+  rootNodes: [],
+  assetVersion: 0
+};
+
+function clampTreeWidth(width: number): number {
+  return Math.max(240, Math.min(360, Math.round(width)));
+}
+
+function readStoredTreeWidth(): number {
+  try {
+    if (typeof window !== 'undefined') {
+      const raw = window.localStorage.getItem(TREE_WIDTH_STORAGE_KEY);
+      if (raw) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed)) return clampTreeWidth(parsed);
+      }
+    }
+  } catch {
+    // localStorage unavailable (SSR / private mode).
+  }
+  return 280;
+}
+
+function readStoredTreeCollapsed(): boolean {
+  try {
+    if (typeof window !== 'undefined') {
+      return window.localStorage.getItem(TREE_COLLAPSED_STORAGE_KEY) === '1';
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return false;
+}
+
+function vaultWorkspaceApi() {
+  if (typeof window === 'undefined') return undefined;
+  return window.studydesk?.vaultWorkspace;
+}
+
+function collectTreeFiles(nodes: VaultTreeNode[], out: VaultTreeNode[] = []): VaultTreeNode[] {
+  for (const node of nodes) {
+    if (node.kind === 'file') out.push(node);
+    else if (node.children) collectTreeFiles(node.children, out);
+  }
+  return out;
+}
+
+function parentRelPathOf(relPath: string): string {
+  const parts = relPath.split('/');
+  parts.pop();
+  return parts.join('/');
+}
+
+function baseNameStem(relPath: string): string {
+  const base = relPath.split('/').pop() ?? relPath;
+  return base.toLowerCase().endsWith('.md') ? base.slice(0, -3) : base;
+}
+
+function resolveRelativePosix(fromDir: string, relative: string): string {
+  const stack = fromDir ? fromDir.split('/').filter(Boolean) : [];
+  for (const part of relative.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') stack.pop();
+    else stack.push(part);
+  }
+  return stack.join('/');
+}
+
+export function VaultNotesModule({
+  vaultPath,
+  active = true,
+  notes,
+  surfaceMode,
+  openRelPath = null,
+  flashcardsApi,
+  onRevealPath,
+  onRevealNote,
+  onReadNote,
+  onCopyText,
+  onToast,
+  onDetachWindow,
+  vaultHost: externalVaultHost
+}: VaultNotesModuleProps): ReactElement {
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
+  const internalHost = useVaultWorkspaceHost({
+    vaultPath,
+    onToast,
+    enabled: !externalVaultHost
+  });
+  const host = externalVaultHost ?? internalHost;
+  const [outline, setOutline] = useState(false);
+  const [recent, setRecent] = useState(() =>
+    loadRecentNotes(typeof window === 'undefined' ? null : window.localStorage, vaultPath)
+  );
+  useEffect(() => {
+    setRecent(
+      loadRecentNotes(typeof window === 'undefined' ? null : window.localStorage, vaultPath)
+    );
+  }, [vaultPath]);
+  const [flashcardsOpen, setFlashcardsOpen] = useState(false);
+  const [flashcardDueCount, setFlashcardDueCount] = useState(0);
+  const [tree, setTree] = useState<Extract<VaultTreeResult, { ok: true }>>(EMPTY_TREE);
+  const [treeWidth, setTreeWidth] = useState<number>(readStoredTreeWidth);
+  const [treeCollapsed, setTreeCollapsed] = useState<boolean>(readStoredTreeCollapsed);
+  const [searchMode, setSearchMode] = useState<'tree' | 'content'>('tree');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [contentHits, setContentHits] = useState<VaultSearchNoteHit[]>([]);
+  const [contentLoading, setContentLoading] = useState(false);
+  const [refreshingTree, setRefreshingTree] = useState(false);
+  const lastOpenNonceRef = useRef<number | null>(null);
+  const treeMountedRef = useRef(true);
+  const activeTab =
+    host.state.tabs.find((tab) => tab.tabId === host.state.activeTabId) ?? undefined;
+  void onReadNote;
+
+  useEffect(() => {
+    if (!flashcardsApi || flashcardsOpen) return;
+    let alive = true;
+    void flashcardsApi
+      .summary()
+      .then((summary) => {
+        if (!alive) return;
+        const due = Number(summary?.dueToday ?? 0);
+        setFlashcardDueCount(Number.isFinite(due) ? Math.max(0, Math.floor(due)) : 0);
+      })
+      .catch(() => {
+        if (alive) setFlashcardDueCount(0);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [flashcardsApi, flashcardsOpen, vaultPath]);
+
+  useEffect(() => {
+    treeMountedRef.current = true;
+    return () => {
+      treeMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(TREE_WIDTH_STORAGE_KEY, String(treeWidth));
+    } catch {
+      // ignore storage errors
+    }
+  }, [treeWidth]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(TREE_COLLAPSED_STORAGE_KEY, treeCollapsed ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  }, [treeCollapsed]);
+
+  useEffect(() => {
+    const onBeforeUnload = () => {
+      void host.flushAll();
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [host]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (!active || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
+      if (event.key.toLowerCase() !== 's') return;
+      event.preventDefault();
+      if (host.state.activeTabId) void host.saveTab(host.state.activeTabId);
+      else void host.flushAll();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [host, active]);
+
+  const refreshTree = useCallback(async (): Promise<void> => {
+    const api = vaultWorkspaceApi();
+    if (!api) return;
+    if (treeMountedRef.current) setRefreshingTree(true);
+    try {
+      const result = await api.tree();
+      if (!treeMountedRef.current) return;
+      if (result.ok) {
+        setTree(result);
+      } else {
+        onToastRef.current?.('error', `读取目录失败：${result.error}`);
+      }
+    } catch (error) {
+      if (treeMountedRef.current) {
+        onToastRef.current?.(
+          'error',
+          `读取目录异常：${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+    } finally {
+      if (treeMountedRef.current) setRefreshingTree(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshTree();
+  }, [refreshTree, vaultPath]);
+
+  useEffect(() => {
+    const api = vaultWorkspaceApi();
+    if (!api) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const unsubscribe = api.onChanged((event) => {
+      if (event.kind === 'moved' && event.oldRelPath && event.newRelPath)
+        setRecent(
+          renameRecentNote(
+            window.localStorage,
+            vaultPath,
+            event.oldRelPath,
+            event.newRelPath,
+            !!event.isDirectory
+          )
+        );
+      if (event.kind === 'trashed')
+        for (const relPath of event.relPaths)
+          setRecent(removeRecentNote(window.localStorage, vaultPath, relPath, true));
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        void refreshTree();
+      }, 180);
+    });
+    return () => {
+      if (timer) clearTimeout(timer);
+      unsubscribe();
+    };
+  }, [refreshTree, vaultPath]);
+
+  // Keep notes/ full-text search working through vaultWorkspace.searchNotes (legacy fallback included).
+  useEffect(() => {
+    if (searchMode !== 'content') return;
+    const query = searchQuery.trim();
+    if (!query) {
+      setContentHits([]);
+      setContentLoading(false);
+      return;
+    }
+    let alive = true;
+    setContentLoading(true);
+    const timer = setTimeout(() => {
+      const api = vaultWorkspaceApi();
+      if (api) {
+        void api
+          .searchNotes({ query, limit: 80 })
+          .then((result) => {
+            if (!alive) return;
+            setContentLoading(false);
+            if (result.ok) setContentHits(result.hits);
+            else onToast?.('error', `正文搜索失败：${result.error}`);
+          })
+          .catch(() => {
+            if (alive) setContentLoading(false);
+          });
+        return;
+      }
+      const needle = query.toLowerCase();
+      setContentHits(
+        notes
+          .filter((note) =>
+            `${note.title} ${note.subject} ${note.course} ${note.relPath}`
+              .toLowerCase()
+              .includes(needle)
+          )
+          .slice(0, 80)
+          .map((note) => ({
+            relPath: note.relPath,
+            title: note.title,
+            snippet: `${note.subject} / ${note.course}`,
+            scope: 'managed_notes'
+          }))
+      );
+      setContentLoading(false);
+    }, 180);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [searchMode, searchQuery, notes, onToast]);
+
+  const handleOpenVaultNote = useCallback(
+    async (rawRelPath: string): Promise<void> => {
+      let relPath = rawRelPath.trim().replace(/\\/g, '/');
+      if (!relPath) return;
+      if (vaultPath && relPath.startsWith(`${vaultPath.replace(/\\/g, '/')}/`)) {
+        relPath = relPath.slice(vaultPath.replace(/\\/g, '/').length + 1);
+      }
+      relPath = relPath.replace(/^\/+/, '');
+      const api = vaultWorkspaceApi();
+      if (!api) {
+        const summary = notes.find((n) => n.relPath === relPath);
+        onToast?.(
+          'error',
+          summary
+            ? `未连接笔记库工作区接口，无法在内嵌编辑器打开「${summary.title}」`
+            : `未找到笔记：${relPath}`
+        );
+        return;
+      }
+      await host.openDocument(relPath);
+      const opened = host.state.tabs.find((tab) => tab.relPath === relPath);
+      if (opened)
+        setRecent(
+          recordRecentNote(window.localStorage, vaultPath, { relPath, title: opened.title })
+        );
+      void refreshTree();
+    },
+    [host, notes, onToast, refreshTree, vaultPath]
+  );
+
+  const handleOpenVaultNoteRef = useRef(handleOpenVaultNote);
+  handleOpenVaultNoteRef.current = handleOpenVaultNote;
+
+  useEffect(() => {
+    if (!openRelPath?.relPath || openRelPath.nonce === lastOpenNonceRef.current) return;
+    lastOpenNonceRef.current = openRelPath.nonce;
+    void handleOpenVaultNoteRef.current(openRelPath.relPath);
+  }, [openRelPath]);
+
+  const handleClickWikilink = useCallback(
+    (target: string): void => {
+      const cleanTarget = target
+        .split('#')[0]!
+        .split('|')[0]!
+        .trim()
+        .replace(/\\/g, '/')
+        .replace(/\.md$/i, '');
+      if (!cleanTarget) {
+        onToast?.('info', 'Wikilink 仅指向标题锚点，请在当前笔记内查看');
+        return;
+      }
+      const files = collectTreeFiles(tree.rootNodes).filter((node) => !node.isGeneratedMoc);
+      const exact = files.filter((node) => {
+        const noExt = node.relPath.replace(/\.md$/i, '');
+        return (
+          node.relPath.toLowerCase() === `${cleanTarget}.md`.toLowerCase() ||
+          noExt.toLowerCase() === cleanTarget.toLowerCase()
+        );
+      });
+      let candidates = exact;
+      if (candidates.length === 0 && activeTab?.relPath && cleanTarget.includes('/')) {
+        const relativeResolved = resolveRelativePosix(
+          parentRelPathOf(activeTab.relPath),
+          cleanTarget
+        ).toLowerCase();
+        candidates = files.filter(
+          (node) => node.relPath.replace(/\.md$/i, '').toLowerCase() === relativeResolved
+        );
+      }
+      if (candidates.length === 0) {
+        const stem = cleanTarget.toLowerCase();
+        candidates = files.filter((node) => {
+          const nodeStem = baseNameStem(node.relPath).toLowerCase();
+          const noExt = node.relPath.replace(/\.md$/i, '').toLowerCase();
+          return nodeStem === stem || noExt.endsWith(`/${stem}`);
+        });
+      }
+      if (candidates.length === 1) {
+        void handleOpenVaultNote(candidates[0]!.relPath);
+        return;
+      }
+      if (candidates.length > 1) {
+        const preview = candidates
+          .slice(0, 4)
+          .map((node) => node.relPath)
+          .join('、');
+        onToast?.(
+          'info',
+          `「${target}」匹配到 ${candidates.length} 篇同名笔记，请在目录树选择具体路径：${preview}${candidates.length > 4 ? ' 等' : ''}`
+        );
+        return;
+      }
+      onToast?.('error', `未找到链接指向的笔记「${target}」，请确认路径或先新建该笔记`);
+    },
+    [activeTab?.relPath, handleOpenVaultNote, onToast, tree.rootNodes]
+  );
+
+  const performMove = useCallback(
+    async (sourceRelPath: string, targetParentRelPath: string, newName?: string): Promise<void> => {
+      const api = vaultWorkspaceApi();
+      if (!api) {
+        onToast?.('error', '当前环境未接入笔记库移动接口');
+        return;
+      }
+      const preflight = await api.preflightMove({
+        sourceRelPath,
+        targetParentRelPath,
+        ...(newName ? { newName } : {})
+      });
+      if (!preflight.ok) {
+        onToast?.('error', `移动预检失败：${preflight.error}`);
+        return;
+      }
+      if (!preflight.allowed) {
+        onToast?.('error', summarizeMoveBlockers(preflight.blockers));
+        return;
+      }
+      const opId = `mv-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const result = await api.move({
+        sourceRelPath,
+        targetParentRelPath,
+        ...(newName ? { newName } : {}),
+        opId
+      });
+      if (!result.ok) {
+        const detail = result.blockers?.length
+          ? summarizeMoveBlockers(result.blockers)
+          : `移动未完成：${result.error}`;
+        const partial = result.partialPaths?.length
+          ? `（涉及文件：${result.partialPaths.join('、')}）`
+          : '';
+        onToast?.('error', `${detail}${partial}`);
+        void refreshTree();
+        return;
+      }
+      setRecent(
+        renameRecentNote(
+          window.localStorage,
+          vaultPath,
+          result.sourceRelPath,
+          result.targetRelPath,
+          result.isDirectory
+        )
+      );
+      host.dispatch({
+        type: 'applyExternalRelPathMove',
+        oldRelPath: result.sourceRelPath,
+        newRelPath: result.targetRelPath,
+        isDirectory: result.isDirectory
+      });
+      void refreshTree();
+      onToast?.(
+        'success',
+        result.isDirectory
+          ? `已移动目录到 ${result.targetRelPath}`
+          : `已移动到 ${result.targetRelPath}（迁移附图 ${result.migratedAssetsCount} 张，改写图片链接 ${result.rewrittenLinksCount} 处）`
+      );
+    },
+    [host, onToast, refreshTree, vaultPath]
+  );
+
+  const handlePreflightMove = useCallback(
+    async (
+      sourceRelPath: string,
+      targetParentRelPath: string
+    ): Promise<VaultMovePreflightResult> => {
+      const api = vaultWorkspaceApi();
+      if (!api) return { ok: false, code: 'error', error: '当前环境未接入笔记库工作区' };
+      return api.preflightMove({ sourceRelPath, targetParentRelPath });
+    },
+    []
+  );
+
+  const handleCreateNote = useCallback(
+    async (parentRelPath: string, name: string): Promise<void> => {
+      const api = vaultWorkspaceApi();
+      if (!api) {
+        onToast?.('error', '当前环境未接入笔记库新建接口');
+        return;
+      }
+      const result = await api.createNote({ parentRelPath, name });
+      if (!result.ok) {
+        onToast?.('error', `新建笔记失败：${result.error}`);
+        return;
+      }
+      await refreshTree();
+      await host.openDocument(result.relPath, { document: result.document });
+      setRecent(
+        recordRecentNote(window.localStorage, vaultPath, {
+          relPath: result.relPath,
+          title: baseNameStem(result.relPath)
+        })
+      );
+      onToast?.('success', `已新建笔记 ${result.relPath}`);
+    },
+    [host, onToast, refreshTree, vaultPath]
+  );
+
+  const handleCreateFolder = useCallback(
+    async (parentRelPath: string, name: string): Promise<void> => {
+      const api = vaultWorkspaceApi();
+      if (!api) {
+        onToast?.('error', '当前环境未接入笔记库新建接口');
+        return;
+      }
+      const result = await api.createFolder({ parentRelPath, name });
+      if (!result.ok) {
+        onToast?.('error', `新建文件夹失败：${result.error}`);
+        return;
+      }
+      await refreshTree();
+      onToast?.('success', `已新建文件夹 ${result.relPath}`);
+    },
+    [onToast, refreshTree]
+  );
+
+  const handleRename = useCallback(
+    async (relPath: string, newName: string): Promise<void> => {
+      await performMove(relPath, parentRelPathOf(relPath), newName);
+    },
+    [performMove]
+  );
+
+  const handleTrash = useCallback(
+    async (relPath: string): Promise<void> => {
+      const api = vaultWorkspaceApi();
+      if (!api) {
+        onToast?.('error', '当前环境未接入笔记库删除接口');
+        return;
+      }
+      const result = await api.trash({ relPath });
+      if (!result.ok) {
+        onToast?.('error', `移入废纸篓失败：${result.error}`);
+        return;
+      }
+      setRecent(removeRecentNote(window.localStorage, vaultPath, relPath, true));
+      void refreshTree();
+      onToast?.('success', `已将「${relPath}」移入废纸篓`);
+    },
+    [onToast, refreshTree, vaultPath]
+  );
+
+  const handleOpenInObsidian = useCallback(
+    async (relPath: string) => {
+      const result = await vaultWorkspaceApi()?.openInObsidian?.({ relPath });
+      if (!result || !result.ok) onToast?.('error', result?.error ?? '无法打开 Obsidian');
+    },
+    [onToast]
+  );
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!active || event.defaultPrevented) return;
+      const target = event.target as HTMLElement | null;
+      const shortcut = matchVaultWorkspaceShortcut(event, {
+        hasActiveTab: !!host.state.activeTabId,
+        isComposing: event.isComposing,
+        isEditingText: !!target?.closest('input, textarea, [contenteditable="true"]'),
+        platform: /Mac/i.test(navigator.platform) ? 'darwin' : 'other'
+      });
+      if (!shortcut) return;
+      event.preventDefault();
+      switch (shortcut) {
+        case 'close_tab':
+          if (host.state.activeTabId) void host.closeTab(host.state.activeTabId);
+          break;
+        case 'new_note':
+          void handleCreateNote('notes', `未命名笔记-${Date.now().toString(36).slice(-4)}`);
+          break;
+        case 'toggle_tree':
+          setTreeCollapsed((value) => !value);
+          break;
+        case 'toggle_outline':
+          setOutline((value) => !value);
+          break;
+        case 'history_back':
+          host.dispatch({ type: 'goBack' });
+          break;
+        case 'history_forward':
+          host.dispatch({ type: 'goForward' });
+          break;
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [active, host, handleCreateNote]);
+
+  const handleReveal = useCallback(
+    async (relPath: string): Promise<void> => {
+      const api = vaultWorkspaceApi();
+      if (!api) {
+        const res = await onRevealNote(relPath);
+        if (!res.ok) onToast?.('error', res.error);
+        return;
+      }
+      const result = await api.reveal({ relPath });
+      if (!result.ok) onToast?.('error', `定位失败：${result.error}`);
+    },
+    [onRevealNote, onToast]
+  );
+
+  const handleSaveCopy = useCallback(
+    async (tabId: string): Promise<void> => {
+      const tab = host.state.tabs.find((t) => t.tabId === tabId);
+      if (!tab) return;
+      const parent = parentRelPathOf(tab.relPath);
+      const stem = baseNameStem(tab.relPath).replace(/(?:-无绑定)?-副本(?:-\d+)?$/, '');
+      const parentArg = parent;
+      for (let i = 1; i <= 50; i++) {
+        const candidateName = `${stem}-副本${i > 1 ? `-${i}` : ''}.md`;
+        const api = vaultWorkspaceApi();
+        if (!api) return;
+        const created = await api.createNote({
+          parentRelPath: parentArg,
+          name: candidateName,
+          initialBody: tab.body
+        });
+        if (!created.ok) {
+          if (created.code === 'conflict') continue;
+          onToast?.('error', `另存副本失败：${created.error}`);
+          return;
+        }
+        await refreshTree();
+        await host.openDocument(created.relPath, { document: created.document });
+        onToast?.('success', `已另存无绑定副本：${created.relPath}`);
+        return;
+      }
+      onToast?.('error', '可用副本文件名已耗尽，请重命名后再试');
+    },
+    [host, onToast, refreshTree]
+  );
+
+  const handleSelectDirectory = useCallback((relPath: string) => {
+    setTreeCollapsed(false);
+    setSearchMode('tree');
+    setSearchQuery(relPath);
+  }, []);
+
+  const handleBreadcrumbRename = useCallback(
+    (relPath: string) => {
+      const next =
+        typeof window !== 'undefined' ? window.prompt('重命名笔记', baseNameStem(relPath)) : null;
+      if (next && next.trim() && next.trim() !== baseNameStem(relPath)) {
+        void handleRename(relPath, next.trim());
+      }
+    },
+    [handleRename]
+  );
+
+  const startDividerDrag = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      const startX = event.clientX;
+      const startWidth = treeWidth;
+      const onMovePointer = (e: PointerEvent) => {
+        setTreeWidth(clampTreeWidth(startWidth + e.clientX - startX));
+      };
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMovePointer);
+        window.removeEventListener('pointerup', onUp);
+      };
+      window.addEventListener('pointermove', onMovePointer);
+      window.addEventListener('pointerup', onUp, { once: true });
+    },
+    [treeWidth]
+  );
+
+  const vaultRootName =
+    tree.vaultRootName !== 'Vault'
+      ? tree.vaultRootName
+      : vaultPath.split('/').filter(Boolean).pop() || 'Vault';
+
+  return (
+    <section
+      className={`vault-module vault-workspace-module is-${surfaceMode}`}
+      aria-label="笔记库"
+      data-testid="vault-module"
+    >
+      <FlashcardsReviewDrawer
+        open={flashcardsOpen}
+        api={flashcardsApi}
+        onClose={() => setFlashcardsOpen(false)}
+        onOpenVaultNote={(relPath) => {
+          void handleOpenVaultNote(relPath);
+        }}
+        onCopyText={onCopyText}
+        onToast={onToast}
+      />
+
+      <div className="vault-split-layout" data-testid="vault-split-layout">
+        {!treeCollapsed ? (
+          <>
+            <div className="vault-tree-pane" style={{ width: treeWidth, flexBasis: treeWidth }}>
+              <VaultFileTree
+                vaultRootName={vaultRootName}
+                rootNodes={tree.rootNodes}
+                activeRelPath={activeTab?.relPath ?? null}
+                {...(tree.incomplete ? { incomplete: true } : {})}
+                {...(tree.warning ? { warning: tree.warning } : {})}
+                width={treeWidth}
+                onCollapse={() => setTreeCollapsed(true)}
+                searchMode={searchMode}
+                searchQuery={searchQuery}
+                onSearchQueryChange={setSearchQuery}
+                onSearchModeChange={setSearchMode}
+                contentSearchHits={contentHits}
+                contentSearchLoading={contentLoading}
+                onPreflightMove={handlePreflightMove}
+                onOpenFile={(relPath) => void handleOpenVaultNote(relPath)}
+                onCreateNote={handleCreateNote}
+                onCreateFolder={handleCreateFolder}
+                onRename={handleRename}
+                onMove={(source, targetParent) => performMove(source, targetParent)}
+                onTrash={handleTrash}
+                onReveal={(relPath) => void handleReveal(relPath)}
+                onOpenInObsidian={(relPath) => void handleOpenInObsidian(relPath)}
+              />
+            </div>
+            <div
+              className="vault-pane-divider"
+              role="separator"
+              aria-label="拖拽调整目录树宽度"
+              aria-orientation="vertical"
+              aria-valuemin={240}
+              aria-valuemax={360}
+              aria-valuenow={treeWidth}
+              tabIndex={0}
+              onPointerDown={startDividerDrag}
+              onKeyDown={(event) => {
+                if (event.key === 'ArrowLeft') {
+                  event.preventDefault();
+                  setTreeWidth((w) => clampTreeWidth(w - 16));
+                } else if (event.key === 'ArrowRight') {
+                  event.preventDefault();
+                  setTreeWidth((w) => clampTreeWidth(w + 16));
+                }
+              }}
+            />
+          </>
+        ) : null}
+        <div className="vault-editor-host">
+          {host.state.tabs.length > 0 ? (
+            <VaultTabBar
+              tabs={host.state.tabs}
+              activeTabId={host.state.activeTabId}
+              readOnlyPaths={host.state.tabs
+                .filter((tab) => host.documents[tab.tabId]?.readOnly)
+                .map((tab) => tab.relPath)}
+              treeCollapsed={treeCollapsed}
+              onExpandTree={() => setTreeCollapsed(false)}
+              trailing={
+                <>
+                  {flashcardsApi ? (
+                    <StableActionButton
+                      className={`paper-button compact vault-flashcards-button${flashcardsOpen ? ' is-active' : ''}`}
+                      idleLabel={flashcardsOpen ? '收起闪卡' : '闪卡复习'}
+                      reserveLabels={['闪卡复习', '收起闪卡']}
+                      icon={<FlashcardIcon size={14} />}
+                      trailing={
+                        <span
+                          className={`vault-flashcard-count${flashcardDueCount > 0 ? '' : ' is-empty'}`}
+                          aria-hidden={flashcardDueCount === 0 ? true : undefined}
+                        >
+                          {flashcardDueCount > 99 ? '99+' : flashcardDueCount}
+                        </span>
+                      }
+                      aria-label={
+                        flashcardsOpen
+                          ? '收起闪卡'
+                          : flashcardDueCount > 0
+                            ? `闪卡复习，今日到期 ${flashcardDueCount} 张`
+                            : '闪卡复习'
+                      }
+                      title={flashcardsOpen ? '收起闪卡' : '闪卡复习'}
+                      onClick={() => setFlashcardsOpen((prev) => !prev)}
+                      data-testid="btn-toggle-flashcards"
+                    />
+                  ) : null}
+                  {onDetachWindow && surfaceMode !== 'detached' ? (
+                    <button
+                      type="button"
+                      className="vault-icon-button vault-tabbar-action"
+                      aria-label="在独立窗口打开"
+                      title="在独立窗口打开"
+                      onClick={onDetachWindow}
+                    >
+                      <PopoutWindowIcon size={15} />
+                    </button>
+                  ) : null}
+                </>
+              }
+              onSelect={(tabId) => host.dispatch({ type: 'setActiveTab', tabId })}
+              onClose={(tabId) => void host.closeTab(tabId)}
+              onReorder={(fromId, toId) => host.dispatch({ type: 'reorderTabs', fromId, toId })}
+              onCreate={() =>
+                void handleCreateNote('notes', `未命名笔记-${Date.now().toString(36).slice(-4)}`)
+              }
+            />
+          ) : null}
+          <VaultEditorPane
+            active={active}
+            state={host.state}
+            documents={host.documents}
+            dispatch={host.dispatch}
+            recent={recent}
+            outline={outline}
+            treeCollapsed={treeCollapsed}
+            onExpandTree={() => setTreeCollapsed(false)}
+            onToggleOutline={() => setOutline((value) => !value)}
+            onPatchProperties={host.patchProperties}
+            onOpenInObsidian={(relPath) => void handleOpenInObsidian(relPath)}
+            onPasteImage={async (tabId, file) => {
+              const tab = host.state.tabs.find((item) => item.tabId === tabId);
+              const api = vaultWorkspaceApi();
+              if (!tab || !api?.savePastedImage || file.size > 8 * 1024 * 1024) {
+                onToast?.('error', '无法保存图片或图片超过 8 MiB');
+                return null;
+              }
+              try {
+                const result = await api.savePastedImage({
+                  relPath: tab.relPath,
+                  bytes: new Uint8Array(await file.arrayBuffer()),
+                  suggestedName: file.name,
+                  mimeType: file.type
+                });
+                if (!result.ok) {
+                  onToast?.('error', result.error);
+                  return null;
+                }
+                return result.markdownSnippet;
+              } catch (error) {
+                onToast?.('error', String(error));
+                return null;
+              }
+            }}
+            onOpen={(relPath) => void handleOpenVaultNote(relPath)}
+            onCreate={() =>
+              void handleCreateNote('notes', `未命名笔记-${Date.now().toString(36).slice(-4)}`)
+            }
+            {...(vaultPath ? { onOpenVaultRoot: () => onRevealPath(vaultPath) } : {})}
+            onSave={(tabId) => void host.saveTab(tabId)}
+            onDraftChange={(tabId, body) => host.updateDraft(tabId, body)}
+            onCompositionChange={(tabId, composing) => host.setComposing(tabId, composing)}
+            onReveal={(relPath) => void handleReveal(relPath)}
+            onRefresh={() => void refreshTree()}
+            refreshing={refreshingTree}
+            onTrash={(relPath) => void handleTrash(relPath)}
+            onSelectDirectory={handleSelectDirectory}
+            onRename={handleBreadcrumbRename}
+            onReload={(tabId) => void host.reloadTab(tabId)}
+            onSaveCopy={(tabId) => void handleSaveCopy(tabId)}
+            {...(vaultWorkspaceApi()?.clearStaleLock
+              ? {
+                  onClearStaleLock: (tabId: string) => {
+                    const tab = host.state.tabs.find((item) => item.tabId === tabId);
+                    const api = vaultWorkspaceApi();
+                    if (!tab || !api?.clearStaleLock) return;
+                    void api.clearStaleLock(tab.relPath).then((result) => {
+                      if (!result.ok) onToast?.('error', result.error);
+                      else {
+                        onToast?.('success', '已解除过期锁定');
+                        void host.reloadTab(tabId);
+                      }
+                    });
+                  }
+                }
+              : {})}
+            onOverwrite={(tabId, diskSha256) => void host.overwriteTab(tabId, diskSha256)}
+            onClickWikilink={handleClickWikilink}
+            saveStatus={host.saveStatus}
+            assetVersion={host.assetVersion}
+            notice={
+              host.state.notice ??
+              (activeTab
+                ? host.saveStatus[activeTab.tabId] === '磁盘已被外部修改'
+                  ? '此笔记在磁盘上已被外部修改，本地未保存草稿已保留'
+                  : undefined
+                : undefined)
+            }
+          />
+        </div>
+      </div>
+    </section>
+  );
+}

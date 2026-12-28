@@ -1,0 +1,269 @@
+/* Paper overlays: fixed chrome around independently scrolling content. */
+.cmd-palette-backdrop,
+.pipeline-overlay,
+.distill-strategy-overlay,
+.export-overlay,
+.sa-overlay-veil--drawer:has(.flashcards-drawer) {
+  background: rgba(28, 25, 21, 0.28);
+  backdrop-filter: blur(4px);
+  padding: 16px;
+}
+
+.cmd-palette-modal,
+.shortcut-help-modal,
+.sa-overlay-card.pipeline-modal-card,
+.sa-overlay-card.distill-strategy-card,
+.sa-overlay-card.export-form,
+.sa-overlay-card.flashcards-drawer {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  max-height: calc(100vh - 32px);
+  min-height: 0;
+  overflow: hidden;
+  padding: 0;
+  gap: 0;
+  background: #fffdf9;
+  color: #302d28;
+  border: 1px solid #e9e3d9;
+  border-radius: 14px;
+  box-shadow:
+    0 20px 55px rgba(35, 30, 23, 0.17),
+    0 3px 12px rgba(35, 30, 23, 0.08);
+}
+
+.cmd-palette-input-row,
+.shortcut-help-head,
+.pipeline-head,
+.distill-strategy-head,
+.export-form > .sa-overlay-head,
+.flashcards-drawer > .drawer-head {
+  flex: none;
+  padding: 16px 20px;
+  margin: 0;
+  border-bottom: 1px solid #eee9e1;
+}
+
+.cmd-palette-list,
+.shortcut-help-grid,
+.pipeline-body,
+.distill-strategy-body,
+.export-body,
+.flashcards-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  padding: 16px 20px;
+}
+
+.cmd-palette-foot,
+.pipeline-run-row,
+.distill-strategy-actions {
+  flex: none;
+  margin: 0;
+  padding: 12px 20px;
+  border-top: 1px solid #eee9e1;
+  background: #fffdf9;
+}
+
+.cmd-palette-input-row {
+  gap: 12px;
+}
+.cmd-palette-input-row .cmd-palette-input {
+  border: 0;
+  outline: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.cmd-palette-input-row:focus-within {
+  box-shadow: inset 0 -2px #6b8874;
+}
+.cmd-palette-input-row .icon-button {
+  width: auto;
+  height: auto;
+  padding: 0;
+}
+.cmd-palette-list {
+  padding: 8px;
+}
+.cmd-palette-item {
+  border-radius: 8px;
+}
+.cmd-palette-item.is-active,
+.cmd-palette-item:hover {
+  background: #e6efe7;
+}
+.cmd-palette-group-title,
+.cmd-palette-item-sub,
+.shortcut-help-hint {
+  color: #625e56;
+}
+.cmd-palette-item-badge {
+  border-radius: 6px;
+  color: #504c45;
+}
+.shortcut-help-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.shortcut-help-section {
+  background: #f8f5ef;
+  border: 0;
+  border-radius: 10px;
+  padding: 14px;
+}
+.shortcut-kbd,
+.cmd-palette-modal kbd {
+  border-radius: 6px;
+  background: #f5f1eb;
+  border: 1px solid #ded8ce;
+  box-shadow: 0 1px 0 #d2cbc0;
+  color: #454039;
+  font-family: ui-monospace, monospace;
+}
+.pipeline-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.pipeline-scheme-bar,
+.pipeline-section,
+.pipeline-run-card,
+.distill-strategy-scope,
+.distill-strategy-fieldset,
+.distill-strategy-checks {
+  border: 0;
+  border-radius: 10px;
+  background: #f8f5ef;
+}
+.distill-strategy-body {
+  gap: 14px;
+}
+.distill-strategy-fieldset,
+.distill-strategy-checks {
+  padding: 12px;
+}
+.distill-strategy-choice,
+.pipeline-step {
+  border-radius: 8px;
+}
+.pipeline-step {
+  align-items: center;
+  border-color: #eee9e1;
+  background: #fffdf9;
+}
+.pipeline-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+}
+.pipeline-arrow-up {
+  transform: rotate(90deg);
+}
+.pipeline-arrow-down {
+  transform: rotate(-90deg);
+}
+.pipeline-plan-pill,
+.pipeline-step-status,
+.pipeline-run-card .status-badge {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+}
+.flashcards-drawer > .drawer-head {
+  display: flex;
+  gap: 12px;
+}
+.flashcards-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.flashcard-stage {
+  border-radius: 12px;
+  background: #faf7f1;
+  border: 1px solid #eee8df;
+}
+.flashcard-back {
+  border-top: 1px solid #ddd5c9;
+}
+.flashcard-rating-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.flashcard-rating-row .flashcard-rate-button {
+  min-width: 0;
+  border-radius: 8px;
+}
+.afterclass,
+.afterclass .note-item {
+  border-radius: 10px;
+}
+.export-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.toast-stack .toast {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-radius: 10px;
+  border: 1px solid #e6dfd5;
+  box-shadow:
+    0 10px 28px rgba(35, 30, 23, 0.14),
+    0 2px 6px rgba(35, 30, 23, 0.08);
+  animation: paper-toast-in 180ms ease-out both;
+}
+.toast-icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+@keyframes paper-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@media (max-width: 620px) {
+  .shortcut-help-grid {
+    grid-template-columns: 1fr;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .toast-stack .toast {
+    animation: none;
+    transition: none;
+  }
+}
+
+/* Keep existing overlay primitives from taking over the drawer scroll. */
+section.sa-overlay-card.has-top-rule.flashcards-drawer {
+  overflow: hidden;
+}
+.export-form > .export-footer {
+  flex: none;
+  margin: 0;
+  padding: 12px 20px;
+  border-top: 1px solid #eee9e1;
+}
+.cmd-palette-modal svg,
+.shortcut-help-modal svg,
+.pipeline-modal-card svg,
+.distill-strategy-card svg,
+.flashcards-drawer svg,
+.toast-icon {
+  stroke-width: 1.6px;
+  flex-shrink: 0;
+}

@@ -1,0 +1,192 @@
+.distill-strategy-overlay {
+  z-index: 1350;
+}
+
+.distill-strategy-card {
+  width: min(640px, 100%);
+  max-height: min(86vh, 820px);
+  overflow: hidden;
+}
+
+.distill-strategy-head {
+  margin-bottom: 0;
+}
+
+.distill-strategy-scope {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-inset);
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  line-height: 1.55;
+}
+
+.distill-strategy-scope strong {
+  color: var(--color-brand-text);
+  font-size: var(--text-sm);
+}
+
+.distill-strategy-scope.is-active {
+  border-color: var(--color-accent-warm-border);
+  background: var(--color-accent-warm-soft);
+}
+
+.distill-strategy-scope.is-active strong {
+  color: var(--color-accent-warm);
+}
+
+.distill-strategy-loading {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+}
+
+.distill-strategy-body {
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+}
+
+.distill-strategy-fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.distill-strategy-fieldset legend,
+.distill-strategy-field > label {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+
+.distill-strategy-choice-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.distill-strategy-choice {
+  display: flex;
+  min-height: 64px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 9px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  color: var(--color-text-secondary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.distill-strategy-choice:hover:not(:disabled) {
+  border-color: var(--color-brand-border);
+  background: var(--color-brand-soft);
+}
+
+.distill-strategy-choice.is-selected {
+  border-color: var(--color-brand);
+  background: var(--color-brand-soft);
+  color: var(--color-brand-text);
+  box-shadow: inset 0 0 0 1px var(--color-brand-border);
+}
+
+.distill-strategy-choice:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.distill-strategy-choice strong {
+  font-size: var(--text-sm);
+}
+
+.distill-strategy-choice span {
+  color: var(--color-text-muted);
+  font-size: var(--text-2xs);
+  line-height: 1.45;
+}
+
+.distill-strategy-choice.is-selected span {
+  color: var(--color-brand-text);
+}
+
+.distill-strategy-interval-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.distill-strategy-interval-row input {
+  width: 82px;
+  flex: none;
+}
+
+.distill-strategy-interval-row input.is-invalid {
+  border-color: var(--color-danger);
+}
+
+.distill-strategy-hint {
+  color: var(--color-text-muted);
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+}
+
+.distill-strategy-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 2px;
+}
+
+.distill-strategy-error {
+  margin: 0;
+  color: var(--color-danger);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+.distill-strategy-actions {
+  margin-top: 2px;
+  justify-content: flex-end;
+}
+
+.distill-strategy-cancel {
+  min-width: 72px;
+}
+
+.distill-strategy-save {
+  min-width: 142px;
+}
+
+@media (max-width: 620px) {
+  .distill-strategy-choice-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .distill-strategy-interval-row {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}
+
+.distill-profile-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.distill-profile-grid .distill-strategy-choice {
+  text-align: left;
+}
+.distill-strategy-body summary {
+  cursor: pointer;
+}

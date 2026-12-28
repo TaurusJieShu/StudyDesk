@@ -1,0 +1,150 @@
+# Changelog
+
+All notable changes to StudyDesk (学习台) are recorded in this file. The
+project follows [Semantic Versioning](https://semver.org/) for its release
+versions.
+
+## [0.7.8] — 2026-12-27
+
+This is the first release prepared for open-source distribution on **macOS
+(Apple Silicon, macOS 14+; verified on macOS 27.3)**. Windows packaging and
+adaptation are currently deferred. It keeps the local-first architecture,
+26-tool MCP surface, and offline study workflow, and adds macOS DMG packaging,
+no-host-Node MCP launch (`ELECTRON_RUN_AS_NODE=1`), and the open-source
+governance, privacy, security, and export tooling required for a clean public
+source snapshot.
+
+### Open-source readiness
+
+- Added `THIRD_PARTY_NOTICES.md` covering Electron/Chromium, the three
+  main-process runtime packages (`jpeg-js`, `pngjs`, `ws`), all 46 bundled
+  renderer packages, KaTeX fonts under SIL OFL 1.1, the bundled `video-notes`
+  skill attribution, and the license boundary for optional external tools
+  (FFmpeg/ffprobe, whisper.cpp + OpenAI Whisper models, Poppler, LibreOffice,
+  yt-dlp).
+- Added `SECURITY.md` (loopback-only receiver, pairing-token storage and
+  rotation, WebContentsView sandbox boundaries, vulnerability reporting) and
+  `PRIVACY.md` (local storage paths on macOS/Windows, zero telemetry, explicit
+  external-endpoint transfers, POSIX `0600` / Windows ACL credential
+  protection).
+- Added `.github/ISSUE_TEMPLATE/` bug report and configuration templates that
+  collect OS, architecture, version, installation method, and redacted
+  reproduction steps.
+- Added `scripts/export-public-source.mjs`: exports a clean, history-free
+  snapshot from a git ref using an explicit include/exclude whitelist, flips
+  `private` to `false` only in the exported `package.json`, and runs a
+  privacy/red-line scanner (personal paths/hostnames, private CIDR ranges,
+  secrets, injected release-only vocabulary, excluded internal directories,
+  runtime artifacts, Mach-O binaries) with a machine-readable file list and
+  summary.
+- Migrated the synthetic `vault-sample` fixtures from the internal evidence
+  directory to `tests/fixtures/vault-sample/`; unit and E2E tests no longer
+  depend on `docs/evidence/`. Test placeholder home directories were
+  anonymized to `/Users/example` and `/home/example`.
+- `scripts/compare-transcribers.mjs` now defaults to the synthetic fixture WAV
+  (or `--wav <path>`) instead of an internal evidence recording, and writes to
+  `dist/transcriber-compare/` by default.
+
+### macOS distribution & no-host-Node MCP
+
+- **macOS 14+ packaging & DMG:** `npm run package:mac` and `npm run package:mac:dmg`
+  compile `ocr-macos` with `minos <= 14.0` (`STUDYDESK_REQUIRE_HELPERS=1`),
+  gate `transcribe-macos` to macOS 26+ SpeechAnalyzer at runtime, stamp
+  `LSMinimumSystemVersion = 14.0`, strip `.swift` sources and duplicate `.icns`,
+  bundle `LICENSE`, `LICENSES.chromium.html`, `THIRD_PARTY_NOTICES.md`, and
+  `LICENSE.vite.md`, sign Mach-O binaries bottom-up (no `--deep`; ad-hoc
+  unnotarized test build by default, optional `STUDYDESK_SIGN_IDENTITY` with
+  `build/entitlements.mac*.plist`), and emit a compressed `.dmg` plus
+  `SHA256SUMS.txt`.
+- **No-host-Node packaged MCP:** packaged builds reuse the bundled Electron
+  binary with `ELECTRON_RUN_AS_NODE=1` for both the in-app self-check and
+  copied MCP client snippets (`--print-config`), so end users do not need a
+  separate Node.js installation. Windows packaging is deferred.
+- **26-tool MCP surface:** 14 VPM-compatible pack tools, 7 StudyDesk
+  write-back/task tools, 4 learning tools (`get_task_coverage`,
+  `get_flashcards_summary`, `list_due_flashcards`, `export_anki_tsv`), and
+  `search_knowledge_base`. Zero-token client configuration via
+  `scripts/mcp.mjs --print-config`; older or minimal demo backends return a
+  structured `FEATURE_ROUTE_UNAVAILABLE` error instead of crashing.
+- **Local knowledge base:** SQLite FTS5 with CJK unigram/bigram/trigram
+  tokenization and ASCII words, optional OpenAI-compatible embedding hybrid
+  recall, and keyword fallback when FTS5 is unavailable.
+- **Coverage gap analysis and backfill:** per-task coverage ratio, covered
+  ranges, ≥10s gaps with 2s lead-in suggestions, and targeted backfill.
+- **Obsidian-native flashcards + FSRS-4.5:** `front :: back`, bidirectional
+  `front ::: back`, multi-line Q/A, and `==cloze==` parsing with sidecar
+  scheduling and Anki TSV export.
+- **Review-bundle privacy:** `foreground_note` and transcript are excluded from
+  review ZIPs unless explicitly requested; `list_packs` never returns note
+  text; `export_material_pack` uses non-destructive versioned directories.
+- **Versioned transcript paging and precise frame selection:** content-addressed
+  immutable `segment_id`s, stale-cursor detection, `card_id` / `scene_index`
+  tie-breaking, and `record_evidence` frame-time validation.
+- **Vault attachment rendering, watch-course shortcuts, and Chrome MV3
+  extension pairing** (manual unpacked load; not published to the Chrome Web
+  Store).
+- **Packaged demo without source or npm:** the packaged app carries a built-in
+  synthetic demo sample and seeds it into a user-writable directory on first
+  `--demo` run.
+
+### Security and privacy
+
+- Receiver listens on `127.0.0.1` only, enforces origin allow-listing and
+  constant-time pairing-token comparison, and caps request payloads and
+  concurrency.
+- Pairing token is generated from 18 random bytes, stored only in the local
+  user-data `config.json` (`0600` on POSIX), never logged, and can be rotated
+  from **Settings → 连接 Agent** with immediate hot-swap.
+- The embedded course page runs in a sandboxed `WebContentsView` with
+  `contextIsolation`, no Node integration, no preload, and an isolated
+  `persist:course` session partition.
+- Zero telemetry, zero built-in secrets, no Keychain access, no `sudo`, and
+  redacted diagnostics.
+
+### Known platform boundaries
+
+- **macOS platform boundaries:** current packaged builds target macOS Apple
+  Silicon (`LSMinimumSystemVersion = 14.0`, verified on macOS 27.3; physical
+  macOS 14/15 verification pending). Apple Vision OCR requires macOS 14+;
+  SpeechAnalyzer transcription requires macOS 26+ (runtime-gated; earlier
+  versions fall back to whisper.cpp or OpenAI-compatible ASR). Windows
+  packaging and adaptation are deferred.
+- **Optional tools are not bundled:** FFmpeg/ffprobe, whisper.cpp and Whisper
+  models, Poppler, LibreOffice, and yt-dlp must be installed or configured by
+  the user. GPLv3 FFmpeg builds (such as typical Homebrew builds) are never
+  redistributed with StudyDesk's MIT packages.
+- **Chrome extension:** manual unpacked load via `chrome://extensions`
+  (Developer mode); not available on the Chrome Web Store. DRM-protected
+  courses cannot play in the embedded Chromium view and require the extension
+  in your own browser.
+- **PDF/PPT:** macOS Quick Look previews are macOS-only; `.pptx` has a pure
+  Node text-card fallback; legacy `.ppt` needs LibreOffice.
+- **Coverage is sampled:** packs contain sampled frames and windowed audio
+  transcripts, not continuous video or a complete transcript.
+- **Distribution signing:** local macOS builds use bottom-up ad-hoc signing and
+  are unnotarized internal test packages (macOS Gatekeeper will prompt on first
+  launch of a downloaded DMG/app); public release builds require an Apple
+  Developer ID certificate and notarization.
+- **Practice UI redesign** remains deferred; the backend is present.
+
+## [0.7.5] — 2026-12-24
+
+- 26-tool MCP surface (4 learning tools added), multi-client MCP launcher
+  (`--print-config`), SQLite FTS5 CJK knowledge search, coverage gap analysis
+  and targeted backfill, Obsidian-native flashcards with FSRS-4.5, Vault
+  attachment inline rendering, watch-course shortcuts, and Chrome extension
+  pairing improvements.
+
+## [0.7.0] — 2026-12-20
+
+- Privacy and reliability hardening: review-bundle field whitelist,
+  directory-only `list_packs`, versioned transcript paging, frame-time
+  evidence validation, precise frame selection, scoped material export,
+  timeline-consistent transcripts, Chrome MV3 hardening, PDF/PPT hardening,
+  and packaged demo support without a source tree.
+
+## Earlier versions
+
+- 0.1–0.6: local-first capture store, Vault write-back, VPM-compatible packs,
+  web capture, transcription bridges, video distillation, PDF/PPT excerpts,
+  and the practice module.

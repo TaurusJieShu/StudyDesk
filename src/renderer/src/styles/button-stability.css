@@ -1,0 +1,404 @@
+/* ==========================================================================
+   StudyDesk v0.7.6 — StableActionButton & fixed overlay primitives
+   Zero-jitter button sizing: hidden sizer + visible face share `grid-area: 1/1`.
+   Keep every selector here scoped away from app.css.
+   ========================================================================== */
+
+button.stable-action-button {
+  display: inline-grid;
+  grid-template-columns: auto;
+  grid-template-rows: auto;
+  place-items: center;
+  align-items: center;
+  justify-items: center;
+  position: relative;
+  flex: none;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+button.stable-action-button > .stable-action-button__sizer,
+button.stable-action-button > .stable-action-button__face {
+  grid-area: 1 / 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+button.stable-action-button > .stable-action-button__sizer {
+  display: inline-grid;
+  place-items: center;
+  visibility: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+
+.stable-action-button__sizer-label {
+  grid-area: 1 / 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  visibility: hidden;
+  white-space: nowrap;
+}
+
+.stable-action-button__label {
+  display: inline-block;
+  white-space: nowrap;
+}
+
+.stable-action-button__glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+
+.stable-action-button__detail {
+  display: inline-block;
+  min-width: 26px;
+  text-align: right;
+  font-size: 10px;
+  line-height: 1;
+  opacity: 0.78;
+}
+
+button.stable-action-button.has-spinner {
+  padding-left: 24px;
+}
+
+button.stable-action-button > .stable-action-button__face > .stable-action-button__spinner {
+  position: absolute;
+  left: 9px;
+  top: 50%;
+  width: 9px;
+  height: 9px;
+  margin-top: -5px;
+  border: 1.5px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: stable-action-button-spin 720ms linear infinite;
+}
+
+button.stable-action-button[aria-busy='true'] {
+  cursor: progress;
+}
+
+@keyframes stable-action-button-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ---------- Fixed overlay primitives (never participate in document flow) ---------- */
+
+.sa-overlay-veil {
+  position: fixed;
+  inset: 0;
+  z-index: 950;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--overlay-veil-strong);
+  backdrop-filter: blur(2px);
+}
+
+.sa-overlay-card {
+  width: min(640px, 100%);
+  max-height: min(80vh, 780px);
+  overflow: auto;
+  padding: 18px 20px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-top: 2px solid var(--color-brand);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-md);
+}
+
+.sa-overlay-card--narrow {
+  width: min(460px, 100%);
+}
+
+.sa-overlay-card--wide {
+  width: min(820px, 100%);
+}
+
+.sa-overlay-veil--drawer {
+  justify-content: flex-end;
+  align-items: stretch;
+  padding: 0;
+}
+
+.sa-overlay-card--drawer {
+  width: min(760px, 94vw);
+  height: 100%;
+  max-height: none;
+  border-radius: 0;
+  border: 0;
+  border-left: 1px solid var(--color-border);
+  border-top: 2px solid var(--color-brand);
+}
+
+section.sa-overlay-card.has-top-rule,
+article.sa-overlay-card.has-top-rule {
+  overflow: auto;
+}
+
+.sa-overlay-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.sa-overlay-title {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: var(--text-lg);
+  font-weight: 700;
+  color: var(--color-text);
+}
+
+.sa-overlay-subtitle {
+  margin: 4px 0 0;
+  font-size: var(--text-xs);
+  line-height: 1.6;
+  color: var(--color-text-muted);
+}
+
+.sa-overlay-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.sa-overlay-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* Floating toolbar / composer / notice: fixed layers that never push layout. */
+.sa-floating-bar {
+  position: fixed;
+  z-index: 620;
+  left: 50%;
+  top: calc(var(--topbar-height) + 58px);
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: min(92vw, 920px);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+}
+
+.sa-floating-composer {
+  position: fixed;
+  z-index: 640;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  width: min(700px, 92vw);
+  box-shadow: var(--shadow-md);
+}
+
+.sa-floating-notice {
+  position: fixed;
+  z-index: 700;
+  right: 20px;
+  bottom: 20px;
+  max-width: min(420px, 90vw);
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-accent-warm-border);
+  background: var(--color-accent-warm-soft);
+  color: var(--color-accent-warm);
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  box-shadow: var(--shadow-md);
+}
+
+.sa-floating-notice--top {
+  top: calc(var(--topbar-height) + 58px);
+  right: 20px;
+  bottom: auto;
+}
+
+.sa-floating-panel {
+  position: fixed;
+  z-index: 720;
+  right: 20px;
+  bottom: 20px;
+  width: min(460px, 92vw);
+  max-height: min(52vh, 520px);
+  overflow: auto;
+  padding: 12px 14px;
+  border: 1px solid var(--color-border);
+  border-top: 2px solid var(--color-brand);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-md);
+}
+
+.sa-floating-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+/* Fixed side panel used for secondary detail views (never squeezes the canvas). */
+.sa-side-panel {
+  position: fixed;
+  z-index: 900;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(440px, 92vw);
+  overflow: auto;
+  padding: 16px 18px;
+  background: var(--color-surface);
+  border-left: 1px solid var(--color-border);
+  box-shadow: var(--shadow-md);
+}
+
+/* Compact confirm popover for destructive inline actions (fixed, no reflow). */
+.sa-confirm-popover {
+  position: fixed;
+  z-index: 940;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: min(440px, 92vw);
+  padding: 14px 16px;
+  border: 1px solid var(--color-accent-warm-border);
+  border-top: 2px solid var(--color-accent-warm);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-md);
+  font-size: var(--text-xs);
+}
+
+.sa-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+/* Fixed status slot: feedback appears here without ever moving the buttons. */
+.settings-test-feedback-slot {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  min-height: 20px;
+  max-height: 20px;
+  overflow: hidden;
+  font-size: var(--text-xs);
+  line-height: 1.3;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.settings-test-feedback-slot > .test-feedback {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.settings-footer-bar.settings-footer-bar--endpoint {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  justify-content: stretch;
+  column-gap: 10px;
+  row-gap: 0;
+}
+
+.settings-footer-bar--endpoint .settings-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.settings-footer-bar--endpoint .settings-footer-actions > button.stable-action-button {
+  height: 30px;
+  min-height: 30px;
+}
+
+.flashcard-applied-slot {
+  min-height: 18px;
+}
+
+/* Keep topbar / toolbar zoom chips on a stable footprint. */
+button.transient-zoom-chip.stable-action-button {
+  min-width: 44px;
+}
+
+.video-zoom-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  width: 46px;
+  height: 28px;
+  flex: none;
+}
+
+span.page-counter {
+  display: inline-block;
+  min-width: 84px;
+  text-align: center;
+}
+
+button.zoom-reset-btn.stable-action-button {
+  min-width: 44px;
+}
+
+button.flashcard-rate-button.stable-action-button {
+  min-width: 104px;
+  height: 40px;
+}
+
+button.pdf-zoom-reset.stable-action-button {
+  min-width: 42px;
+}
+
+button.pdf-excerpt-save.stable-action-button {
+  min-width: 132px;
+}
+
+.sa-overlay-veil .flashcards-drawer {
+  border-radius: 0;
+}
+
+.export-form.sa-overlay-card {
+  padding: 18px 20px;
+  border: 1px solid var(--color-border);
+  border-top: 2px solid var(--color-brand);
+  border-radius: var(--radius-lg);
+}
+
+span.pairing-token-value {
+  display: inline-block;
+  min-width: 220px;
+  max-width: 340px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}

@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>学习台 · 打开课程</title>
+    <style>
+      :root {
+        --bg: #faf6ef;
+        --surface: #fffdf9;
+        --subtle: #f4ede1;
+        --text: #23201b;
+        --text-secondary: #423b32;
+        --text-muted: #5d5347;
+        --border: #e5dac7;
+        --border-strong: #d3c5ad;
+        --brand: #1f6f5c;
+        --brand-soft: #eaf4f0;
+        --accent: #a83b0e;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font-family:
+          'Noto Sans SC',
+          -apple-system,
+          BlinkMacSystemFont,
+          'PingFang SC',
+          'Microsoft YaHei',
+          sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+      body {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 32px;
+      }
+      main {
+        width: 100%;
+        max-width: 560px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 30px 32px 26px;
+        box-shadow: 0 2px 10px -2px rgba(60, 45, 20, 0.08);
+        position: relative;
+        overflow: hidden;
+      }
+      main::before {
+        content: '';
+        position: absolute;
+        left: 0;
+        right: 0;
+        top: 0;
+        height: 2px;
+        background: linear-gradient(90deg, var(--brand), var(--accent));
+      }
+      .eyebrow {
+        display: inline-block;
+        padding: 2px 9px;
+        border-radius: 999px;
+        background: var(--brand-soft);
+        color: var(--brand);
+        font-size: 12px;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        margin-bottom: 14px;
+      }
+      h1 {
+        margin: 0 0 10px;
+        font-family: 'Noto Serif SC', 'Songti SC', Georgia, serif;
+        font-size: 23px;
+        font-weight: 600;
+        color: var(--text);
+      }
+      p {
+        margin: 0 0 18px;
+        color: var(--text-secondary);
+        font-size: 14px;
+        line-height: 1.7;
+      }
+      .key {
+        display: inline-block;
+        min-width: 24px;
+        padding: 1px 6px;
+        border: 1px solid var(--border-strong);
+        border-radius: 4px;
+        background: var(--subtle);
+        color: var(--text);
+        font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+        font-size: 12px;
+        text-align: center;
+      }
+      ul {
+        margin: 20px 0 0;
+        padding: 18px 0 0;
+        border-top: 1px solid var(--border);
+        list-style: none;
+      }
+      li {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin-bottom: 10px;
+        color: var(--text-secondary);
+        font-size: 13px;
+      }
+      li .key {
+        min-width: 52px;
+      }
+      .note {
+        margin: 18px 0 0;
+        padding: 12px 14px;
+        border-radius: 7px;
+        background: var(--subtle);
+        color: var(--text-muted);
+        font-size: 12px;
+        line-height: 1.65;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="eyebrow">纸间学习台 · Web 边看边记</div>
+      <h1>把要观看的网页视频放进来</h1>
+      <p>
+        在上方地址栏粘贴网页链接（或按 <span class="key">⌘L</span>）即可开始。登录 Cookie
+        会自动持久保留；也可通过 Chrome 扩展把本机 Chrome 当前站点登录态一键同步过来。
+      </p>
+      <ul>
+        <li><span class="key">S</span> 框选关键画面，立刻落成速记卡</li>
+        <li><span class="key">Enter</span> 写一句话，毫秒级存盘</li>
+        <li><span class="key">A</span> 抓最近 30 秒语音并本机转写</li>
+        <li><span class="key">高亮</span> 选中网页正文即可标注与摘录</li>
+      </ul>
+      <p class="note">
+        支持 B 站、公开课、技术分享、播客等各类网页视频；如遇 DRM 加密页面，可在 Chrome 中使用配套
+        MV3 扩展边看边抓，所有截图、音频与字幕会自动汇入「待蒸馏」。
+      </p>
+    </main>
+  </body>
+</html>

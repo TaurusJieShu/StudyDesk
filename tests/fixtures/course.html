@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>12.2 二叉树的中序遍历 · 数据结构（第 3 版）</title>
+    <style>
+      :root {
+        --page: #0d1319;
+        --nav: #121a22;
+        --card: #141d26;
+        --line: #24303c;
+        --text: #e9edf3;
+        --secondary: #aeb9c7;
+        --muted: #8b97a7;
+        --accent: #e8b45c;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: var(--page);
+        color: var(--text);
+        font-family:
+          -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans SC', 'Microsoft YaHei',
+          sans-serif;
+        -webkit-font-smoothing: antialiased;
+        overflow: hidden;
+      }
+      .course-nav {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        height: 48px;
+        padding: 0 28px;
+        background: var(--nav);
+        border-bottom: 1px solid var(--line);
+        font-size: 13px;
+      }
+      .brand {
+        font-weight: 600;
+        letter-spacing: 0.02em;
+      }
+      .progress-note {
+        color: var(--muted);
+      }
+      .course-main {
+        max-width: 1000px;
+        margin: 0 auto;
+        padding: 22px 28px 0;
+      }
+      .player-card {
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        overflow: hidden;
+        background: #05080b;
+      }
+      video {
+        display: block;
+        width: 100%;
+        aspect-ratio: 16 / 9;
+        background: #05080b;
+        object-fit: contain;
+      }
+      .lecture-head {
+        padding: 18px 2px 14px;
+        border-bottom: 1px solid var(--line);
+      }
+      .lecture-kicker {
+        margin-bottom: 6px;
+        color: var(--accent);
+        font-size: 12px;
+        letter-spacing: 0.08em;
+      }
+      h1 {
+        margin: 0 0 6px;
+        font-size: 21px;
+        font-weight: 600;
+        letter-spacing: 0.01em;
+      }
+      .lecture-meta {
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .chapters {
+        display: flex;
+        gap: 10px;
+        margin: 14px 0 0;
+        padding: 0;
+        list-style: none;
+      }
+      .chapters li {
+        flex: 1;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 10px 12px;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        background: var(--card);
+        color: var(--secondary);
+        font-size: 12px;
+        white-space: nowrap;
+        overflow: hidden;
+      }
+      .chapters .ch-time {
+        color: var(--accent);
+        font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+        font-size: 11px;
+      }
+    </style>
+  </head>
+  <body>
+    <header class="course-nav">
+      <div class="brand">数据结构（第 3 版）</div>
+      <div class="progress-note">第 12 讲 / 共 32 讲</div>
+    </header>
+    <main class="course-main">
+      <div class="player-card">
+        <video id="lecture-video" src="./course-fixture.mp4" controls autoplay loop playsinline preload="auto"></video>
+      </div>
+      <div class="lecture-head">
+        <div class="lecture-kicker">第 12 讲 · 树与二叉树</div>
+        <h1>12.2 二叉树的中序遍历</h1>
+        <div class="lecture-meta">张老师 · 36:00 · 正在学习</div>
+      </div>
+      <ol class="chapters">
+        <li><span class="ch-time">00:00</span><span>中序遍历的定义与口诀</span></li>
+        <li><span class="ch-time">00:12</span><span>递归定义与伪代码</span></li>
+        <li><span class="ch-time">00:24</span><span>遍历示例与复杂度</span></li>
+      </ol>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,76 @@
+/* Paper surfaces scoped to the practice shell. */
+.practice-module .paper-card {
+  min-width: 0;
+  padding: 20px;
+  border: 1px solid #e7ddcc;
+  border-radius: 12px;
+  background: #fffdf9;
+  box-shadow: 0 2px 12px rgb(58 43 20 / 5%);
+}
+
+.practice-module .has-top-rule::before {
+  display: none;
+}
+
+.practice-module :is(.overview-top, .practice-cta-bar, .drill-answer-box) {
+  border: 1px solid #eee6d9;
+  border-radius: 12px;
+  background: #faf6ef;
+}
+
+.practice-module :is(.bucket-card, .intensity-card, .option-btn) {
+  min-width: 0;
+  border: 1px solid #e7ddcc;
+  border-radius: 8px;
+  background: #faf6ef;
+}
+
+.practice-module :is(.bucket-card, .intensity-card, .option-btn).is-selected {
+  border-color: #1f6f5c;
+  background: #e8f1ed;
+}
+
+.practice-module
+  :is(
+    .paper-button,
+    .ghost-button,
+    .icon-button,
+    .pill-tab,
+    .paper-input,
+    .paper-select,
+    .paper-textarea,
+    .kind-badge,
+    .status-badge,
+    .cookie-pill
+  ) {
+  max-width: 100%;
+  border-radius: 8px;
+}
+
+.practice-module :is(input, select, textarea, button):focus-visible {
+  outline: 2px solid #1f6f5c;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px rgb(31 111 92 / 16%);
+}
+
+.practice-module :is(.mono, .bucket-count, .stat-value) {
+  font-variant-numeric: tabular-nums;
+}
+
+.practice-module .practice-bottom-grid {
+  border-color: #f0e9de;
+}
+
+.practice-module .task-row {
+  border-color: #f0e9de;
+}
+
+@media (max-width: 700px) {
+  .practice-module :is(.practice-bottom-grid, .overview-top, .bank-layout) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .practice-module .type-pills {
+    flex-wrap: wrap;
+  }
+}

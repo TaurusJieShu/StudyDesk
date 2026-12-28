@@ -1,0 +1,475 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>StudyDesk 捕获助手</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="app-header">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="22" height="22" aria-hidden="true">
+            <rect
+              x="1.5"
+              y="1.5"
+              width="29"
+              height="29"
+              rx="8"
+              fill="#fffdf9"
+              stroke="#e7ddcc"
+              stroke-width="1.5"
+            />
+            <path d="M16 6.4l7.6 10.2-4.6 8H13l-4.6-8z" fill="#1f6f5c" />
+            <path d="M16 9.6l4.6 6.2-2.8 4.8h-3.6l-2.8-4.8z" fill="#fffdf9" />
+            <circle cx="24.2" cy="8.4" r="3.1" fill="#a83b0e" stroke="#fffdf9" stroke-width="1.2" />
+          </svg>
+        </span>
+        <span class="brand-name">StudyDesk 捕获助手</span>
+      </div>
+      <div class="header-actions">
+        <button
+          id="connBadge"
+          class="conn-badge"
+          type="button"
+          data-state="unknown"
+          title="本机接收端连接状态（点击展开或收起配置）"
+          aria-controls="configDrawer"
+          aria-expanded="false"
+        >
+          <span class="conn-dot" aria-hidden="true"></span>
+          <span class="stable-label">
+            <span class="stable-sizer" aria-hidden="true">
+              <span>探测中</span>
+              <span>已连接</span>
+              <span>未连接</span>
+              <span>令牌无效</span>
+              <span>待填令牌</span>
+              <span>版本不匹配</span>
+              <span>业务接口异常</span>
+            </span>
+            <span id="connBadgeText" class="stable-face">探测中</span>
+          </span>
+        </button>
+        <button
+          id="settingsToggleBtn"
+          class="gear-btn"
+          type="button"
+          title="展开或收起连接与捕获配置"
+          aria-controls="configDrawer"
+          aria-expanded="false"
+        >
+          <svg
+            viewBox="0 0 20 20"
+            width="14"
+            height="14"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.5"
+            aria-hidden="true"
+          >
+            <circle cx="10" cy="10" r="3" />
+            <path
+              d="M10 2v2m0 12v2M2 10h2m12 0h2M4.3 4.3l1.4 1.4m8.6 8.6 1.4 1.4m0-11.4-1.4 1.4m-8.6 8.6-1.4 1.4"
+              stroke-linecap="round"
+            />
+          </svg>
+          配置
+        </button>
+      </div>
+    </header>
+
+    <main>
+      <section class="course-strip" aria-label="当前视频">
+        <div class="course-line">
+          <h1 id="pageName" class="page-name">…</h1>
+          <span id="pageChip" class="chip">读取中</span>
+        </div>
+        <div class="course-meta">
+          <span id="videoState" class="video-state">正在读取页面信息…</span>
+          <span id="pageHost" class="page-host"></span>
+        </div>
+      </section>
+
+      <section class="primary-zone" aria-label="一键蒸馏与快捷捕获">
+        <button
+          id="autoBtn"
+          class="hero-action"
+          type="button"
+          data-active="false"
+          title="一键蒸馏当前视频：画面变化自动截帧 + 同步录音，停止后自动入待蒸馏（Alt+Shift+D）"
+        >
+          <span class="hero-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
+              <rect
+                x="2.6"
+                y="4"
+                width="14.8"
+                height="10.6"
+                rx="2.4"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.7"
+              />
+              <path
+                d="M7 17h6M10 14.6V17"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.7"
+                stroke-linecap="round"
+              />
+              <circle
+                cx="10"
+                cy="9.3"
+                r="2.5"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.7"
+              />
+            </svg>
+          </span>
+          <span class="hero-body">
+            <strong class="stable-label hero-title-label">
+              <span class="stable-sizer" aria-hidden="true">
+                <span class="nowrap">一键蒸馏当前视频</span>
+                <span class="nowrap">停止蒸馏并归档</span>
+                <span class="nowrap">正在开启一键蒸馏…</span>
+                <span class="nowrap">正在停止并归档…</span>
+              </span>
+              <span id="autoTitle" class="stable-face">一键蒸馏当前视频</span>
+            </strong>
+            <small class="stable-label hero-sub-label">
+              <span class="stable-sizer" aria-hidden="true">
+                <span class="nowrap">画面变化自动截帧 + 同步录音 · 停止后自动入待蒸馏</span>
+                <span class="nowrap">定时自动截帧 + 同步录音 · 停止后自动入待蒸馏</span>
+                <span class="nowrap">画面变化自动截帧 + 同步录音 · 停止后手动生成待蒸馏</span>
+                <span class="nowrap">定时自动截帧 + 同步录音 · 停止后手动生成待蒸馏</span>
+                <span class="nowrap">画面变化自动截帧 · 停止后自动入待蒸馏</span>
+                <span class="nowrap">定时自动截帧 · 停止后自动入待蒸馏</span>
+                <span class="nowrap">画面变化自动截帧 · 停止后手动生成待蒸馏</span>
+                <span class="nowrap">定时自动截帧 · 停止后手动生成待蒸馏</span>
+                <span class="nowrap">已抓 999 帧 · 跳过 999 静帧 · 录音 00:00</span>
+                <span class="nowrap">已抓 999 帧 · 跳过 999 静帧 · 未录音</span>
+              </span>
+              <span id="autoSub" class="stable-face"
+                >画面变化自动截帧 + 同步录音 · 停止后自动入待蒸馏</span
+              >
+            </small>
+          </span>
+          <span class="hero-pulse" aria-hidden="true"></span>
+        </button>
+
+        <div class="quick-grid">
+          <button
+            id="regionBtn"
+            class="quick-btn"
+            type="button"
+            title="框选当前视频画面到 StudyDesk（Alt+Shift+S）"
+          >
+            <span class="quick-icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+                <path
+                  d="M3 7V4.6A1.6 1.6 0 0 1 4.6 3H7M13 3h2.4A1.6 1.6 0 0 1 17 4.6V7M17 13v2.4a1.6 1.6 0 0 1-1.6 1.6H13M7 17H4.6A1.6 1.6 0 0 1 3 15.4V13"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linecap="round"
+                />
+                <path
+                  d="M7.4 10h5.2"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </span>
+            <span class="quick-body">
+              <strong class="stable-label quick-title-label">
+                <span class="stable-sizer" aria-hidden="true">
+                  <span class="nowrap">框选截图</span>
+                  <span class="nowrap">正在框选…</span>
+                </span>
+                <span id="regionTitle" class="stable-face">框选截图</span>
+              </strong>
+              <kbd>Alt+Shift+S</kbd>
+            </span>
+          </button>
+          <button
+            id="recordBtn"
+            class="quick-btn"
+            type="button"
+            data-active="false"
+            title="单独录音：开始/停止录制当前标签页声音（Alt+Shift+R）"
+          >
+            <span class="quick-icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+                <rect
+                  x="7.2"
+                  y="2.6"
+                  width="5.6"
+                  height="9.4"
+                  rx="2.8"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                />
+                <path
+                  d="M4.2 9.6a5.8 5.8 0 0 0 11.6 0M10 15.4v2.2M7.4 17.6h5.2"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </span>
+            <span class="quick-body">
+              <strong class="stable-label quick-title-label">
+                <span class="stable-sizer" aria-hidden="true">
+                  <span class="nowrap">单独录音</span>
+                  <span class="nowrap">停止录音 00:00</span>
+                  <span class="nowrap">正在启动录音…</span>
+                  <span class="nowrap">正在停止…</span>
+                </span>
+                <span id="recordTitle" class="stable-face">单独录音</span>
+              </strong>
+              <kbd>Alt+Shift+R</kbd>
+            </span>
+          </button>
+        </div>
+
+        <p
+          id="recordStatus"
+          class="status compact-status"
+          role="status"
+          aria-live="polite"
+          hidden
+        ></p>
+        <div id="pendingAudioBar" class="pending-audio" role="status" aria-live="polite" hidden>
+          <div class="pending-audio-body">
+            <strong id="pendingAudioTitle">有 0 段录音尚未上传到 StudyDesk</strong>
+            <small id="pendingAudioDetail">点击「立即重传」将按原分片幂等补传。</small>
+          </div>
+          <button id="retryPendingBtn" class="btn compact" type="button">
+            <span class="stable-label">
+              <span class="stable-sizer" aria-hidden="true">
+                <span class="nowrap">立即重传</span>
+                <span class="nowrap">正在重传…</span>
+              </span>
+              <span id="retryPendingLabel" class="stable-face">立即重传</span>
+            </span>
+          </button>
+        </div>
+      </section>
+
+      <section id="sealedStrip" class="sealed-strip" aria-labelledby="sealedTitle" hidden>
+        <div class="sealed-head">
+          <strong id="sealedTitle" class="sealed-title">上一节已自动封口</strong>
+          <span id="sealedStatus" class="sealed-status" data-tone="info">已入待蒸馏</span>
+        </div>
+        <p id="sealedMeta" class="sealed-meta"></p>
+        <div id="sealedThumbs" class="sealed-thumbs" hidden></div>
+        <button id="sealedPromoteBtn" class="sealed-retry-btn" type="button" hidden>
+          <span class="stable-label">
+            <span class="stable-sizer" aria-hidden="true">
+              <span class="nowrap">重试入池</span>
+              <span class="nowrap">立即补交</span>
+              <span class="nowrap">入待蒸馏</span>
+              <span class="nowrap">已入待蒸馏</span>
+              <span class="nowrap">正在补交…</span>
+            </span>
+            <span id="sealedPromoteLabel" class="stable-face">重试入池</span>
+          </span>
+        </button>
+      </section>
+
+      <section id="previewStrip" class="preview-strip" aria-labelledby="previewTitle">
+        <div class="preview-head">
+          <span id="previewTitle" class="preview-title">本次已捕获</span>
+          <span id="autoStatus" class="preview-meta" role="status" aria-live="polite">未开始</span>
+        </div>
+        <p id="previewGuide" class="preview-guide">
+          ① 点「一键蒸馏当前视频」自动抓画面与声音 → ② 停止后自动进入 StudyDesk 待蒸馏 → ③
+          或用上方快捷按钮随手框选
+        </p>
+        <div id="previewGrid" class="preview-grid" hidden></div>
+        <button id="promoteBtn" class="promote-btn" type="button" hidden disabled>
+          <span class="stable-label">
+            <span class="stable-sizer" aria-hidden="true">
+              <span class="nowrap">生成待蒸馏任务</span>
+              <span class="nowrap">生成待蒸馏任务（0 帧）</span>
+              <span class="nowrap">生成待蒸馏任务（999 帧）</span>
+              <span class="nowrap">正在生成待蒸馏任务…</span>
+              <span class="nowrap">已归档至 StudyDesk「待蒸馏」</span>
+            </span>
+            <span id="promoteLabel" class="stable-face">生成待蒸馏任务</span>
+          </span>
+        </button>
+      </section>
+
+      <div class="tools-row">
+        <button
+          id="toolsBtn"
+          class="tool-btn"
+          type="button"
+          title="打开页面工具条：高亮 / 批注 / 摘录 / 视频控制"
+        >
+          <svg
+            viewBox="0 0 20 20"
+            width="14"
+            height="14"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.5"
+            aria-hidden="true"
+          >
+            <path d="m4 14-1 3 3-1L16 6l-2-2L4 14ZM12.5 5.5l2 2" stroke-linejoin="round" />
+          </svg>
+          页面高亮/批注
+        </button>
+        <button
+          id="cookieBtn"
+          class="tool-btn"
+          type="button"
+          title="仅同步当前站点登录态（按需授权 cookies）"
+        >
+          <svg
+            viewBox="0 0 20 20"
+            width="14"
+            height="14"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.5"
+            aria-hidden="true"
+          >
+            <path
+              d="M3 7h13m-3-3 3 3-3 3M17 13H4m3-3-3 3 3 3"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+          同步登录态
+        </button>
+      </div>
+      <p id="toolsStatus" class="status compact-status" role="status" aria-live="polite" hidden></p>
+
+      <section id="configDrawer" class="config-drawer" aria-labelledby="configTitle" hidden>
+        <div class="drawer-head">
+          <h2 id="configTitle">连接与捕获配置</h2>
+          <span class="drawer-note">令牌只存 chrome.storage.local</span>
+        </div>
+
+        <div class="drawer-block">
+          <h3>连接配置</h3>
+          <div class="field">
+            <label class="field-label" for="receiverUrl">本机接收端地址</label>
+            <input
+              id="receiverUrl"
+              class="input"
+              type="url"
+              name="receiverUrl"
+              value="http://127.0.0.1:47821"
+              placeholder="http://127.0.0.1:47821"
+              spellcheck="false"
+              autocomplete="off"
+              inputmode="url"
+            />
+          </div>
+          <div class="field">
+            <label class="field-label" for="receiverToken">本地令牌</label>
+            <input
+              id="receiverToken"
+              class="input"
+              type="password"
+              name="receiverToken"
+              value=""
+              placeholder="粘贴 StudyDesk 本地令牌"
+              spellcheck="false"
+              autocomplete="off"
+            />
+          </div>
+          <div class="row">
+            <button id="saveConfigBtn" class="btn primary" type="button">
+              <span class="stable-label">
+                <span class="stable-sizer" aria-hidden="true">
+                  <span class="nowrap">保存并检测</span>
+                  <span class="nowrap">正在保存…</span>
+                  <span class="nowrap">已保存</span>
+                </span>
+                <span id="saveConfigLabel" class="stable-face">保存并检测</span>
+              </span>
+            </button>
+            <span id="connDetail" class="muted grow" role="status" aria-live="polite"
+              >正在检测…</span
+            >
+          </div>
+          <div id="connOfflineGuide" class="offline-guide" role="status" aria-live="polite" hidden>
+            <span class="offline-guide-text"
+              >请先打开 StudyDesk 桌面应用（本机 127.0.0.1:47821）</span
+            >
+            <button id="retryConnBtn" class="btn compact" type="button">
+              <span class="stable-label">
+                <span class="stable-sizer" aria-hidden="true">
+                  <span class="nowrap">重试连接</span>
+                  <span class="nowrap">正在检测…</span>
+                </span>
+                <span id="retryConnLabel" class="stable-face">重试连接</span>
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <div class="drawer-block">
+          <h3>蒸馏捕获策略</h3>
+          <label class="check-row" for="syncAudioWithDistill">
+            <input id="syncAudioWithDistill" type="checkbox" checked />
+            <span>蒸馏时同步录制标签页声音（本地回放不静音）</span>
+          </label>
+          <label class="check-row" for="smartFrameDedup">
+            <input id="smartFrameDedup" type="checkbox" checked />
+            <span>智能跳过静止重复画面（仅在画面明显变化时落帧）</span>
+          </label>
+          <label class="check-row" for="autoPromoteOnStop">
+            <input id="autoPromoteOnStop" type="checkbox" checked />
+            <span>停止蒸馏后自动生成 StudyDesk 待蒸馏任务</span>
+          </label>
+          <div class="field">
+            <label class="field-label" for="dedupSensitivity">画面变化灵敏度</label>
+            <select id="dedupSensitivity" class="input">
+              <option value="low">低（只记明显变化）</option>
+              <option value="medium" selected>中（推荐）</option>
+              <option value="high">高（细小变化也记）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label class="field-label" for="autoInterval">检测/截帧间隔（秒）</label>
+            <div class="interval-row">
+              <input
+                id="autoInterval"
+                class="input interval-input"
+                type="number"
+                name="autoInterval"
+                min="3"
+                max="120"
+                step="1"
+                value="6"
+                inputmode="numeric"
+              />
+              <span class="muted">秒 · 3–120，默认 6</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="shortcut-strip">Alt+Shift+S 框选 · Alt+Shift+R 录音 · Alt+Shift+D 一键蒸馏</div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span class="footer-dot" aria-hidden="true"></span>
+      <span id="lastAction" role="status" aria-live="polite">就绪</span>
+    </footer>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>
