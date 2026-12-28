@@ -572,6 +572,7 @@ export function renderPortableZipScript({ stagingDir, archivePath }) {
   return [
     '$ErrorActionPreference = "Stop"',
     'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+    'Add-Type -AssemblyName System.IO.Compression',
     '$source = ' + `'${stagingDir.replace(/'/g, "''")}'`,
     '$archive = ' + `'${archivePath.replace(/'/g, "''")}'`,
     'if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }',
