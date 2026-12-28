@@ -39,6 +39,7 @@ const RUNTIME_SCRIPTS = [
   'mcp.mjs',
   'mcp-guide.mjs',
   'notes-mcp-server.mjs',
+  'practice-mcp-tools.mjs',
   'vpm-pack-tools.mjs',
   'demo-pack.mjs'
 ];

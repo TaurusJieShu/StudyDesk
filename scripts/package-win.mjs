@@ -12,7 +12,7 @@ import { buildIcoBuffer, readPngDimensions } from './build-win-icon.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const output = path.join(root, 'dist-app', 'win-x64');
 const electron = path.join(root, 'node_modules', 'electron', 'dist');
-const PAYLOAD_ENTRIES = [
+export const PAYLOAD_ENTRIES = [
   'package.json',
   'dist',
   'resources',
@@ -58,6 +58,11 @@ const DENIED_EXTENSIONS = new Set([
   '.dylib',
   '.gpl'
 ]);
+const ZIP_EOCD_SIGNATURE = 0x06054b50;
+const ZIP_ZIP64_EOCD_SIGNATURE = 0x06064b50;
+const ZIP_ZIP64_LOCATOR_SIGNATURE = 0x07064b50;
+const ZIP_CENTRAL_FILE_SIGNATURE = 0x02014b50;
+const ZIP_MAX_EOCD_SEARCH = 22 + 0xffff;
 
 export const WINDOWS_OUTPUT_DIR = output;
 
@@ -96,6 +101,113 @@ function normalizeArchiveEntry(raw) {
     throw new Error(`Traversal or empty portable archive segment: ${original}`);
   }
   return { name: segments.join('/'), isDirectory };
+}
+
+function findZipEndOfCentralDirectory(buffer) {
+  const lowest = Math.max(0, buffer.length - ZIP_MAX_EOCD_SEARCH);
+  for (let offset = buffer.length - 22; offset >= lowest; offset -= 1) {
+    if (buffer.readUInt32LE(offset) !== ZIP_EOCD_SIGNATURE) continue;
+    const commentLength = buffer.readUInt16LE(offset + 20);
+    if (offset + 22 + commentLength === buffer.length) return offset;
+  }
+  return -1;
+}
+
+function readZipCentralDirectoryMetadata(buffer, eocdOffset) {
+  if (buffer.length < eocdOffset + 22) {
+    throw new Error('Portable ZIP end-of-central-directory record is truncated');
+  }
+  const diskNumber = buffer.readUInt16LE(eocdOffset + 4);
+  const centralDisk = buffer.readUInt16LE(eocdOffset + 6);
+  if (diskNumber !== 0 || centralDisk !== 0) {
+    throw new Error('Multi-disk portable ZIP archives are not supported');
+  }
+  let entryCount = buffer.readUInt16LE(eocdOffset + 10);
+  let centralSize = buffer.readUInt32LE(eocdOffset + 12);
+  let centralOffset = buffer.readUInt32LE(eocdOffset + 16);
+  if (entryCount === 0xffff || centralSize === 0xffffffff || centralOffset === 0xffffffff) {
+    const locatorOffset = eocdOffset - 20;
+    if (locatorOffset < 0 || buffer.readUInt32LE(locatorOffset) !== ZIP_ZIP64_LOCATOR_SIGNATURE) {
+      throw new Error('Portable ZIP64 end-of-central-directory locator is missing');
+    }
+    const zip64Offset = Number(buffer.readBigUInt64LE(locatorOffset + 8));
+    if (
+      !Number.isSafeInteger(zip64Offset) ||
+      zip64Offset < 0 ||
+      zip64Offset + 56 > buffer.length ||
+      buffer.readUInt32LE(zip64Offset) !== ZIP_ZIP64_EOCD_SIGNATURE
+    ) {
+      throw new Error('Portable ZIP64 end-of-central-directory record is invalid');
+    }
+    entryCount = Number(buffer.readBigUInt64LE(zip64Offset + 32));
+    centralSize = Number(buffer.readBigUInt64LE(zip64Offset + 40));
+    centralOffset = Number(buffer.readBigUInt64LE(zip64Offset + 48));
+  }
+  if (
+    !Number.isSafeInteger(entryCount) ||
+    !Number.isSafeInteger(centralSize) ||
+    !Number.isSafeInteger(centralOffset) ||
+    entryCount < 0 ||
+    centralSize < 0 ||
+    centralOffset < 0 ||
+    centralOffset + centralSize > eocdOffset
+  ) {
+    throw new Error('Portable ZIP central directory metadata is invalid');
+  }
+  return { entryCount, centralSize, centralOffset };
+}
+
+function decodeZipEntryName(nameBytes, flags, entryIndex) {
+  if (nameBytes.includes(0)) {
+    throw new Error(`Portable ZIP entry ${entryIndex} contains a NUL in its name`);
+  }
+  const name = nameBytes.toString('utf8');
+  if (name.includes('\uFFFD')) {
+    throw new Error(
+      `Portable ZIP entry ${entryIndex} is not valid UTF-8 (UTF-8 flag ${(flags & 0x0800) !== 0})`
+    );
+  }
+  return name;
+}
+
+/** Read ZIP entry names from the UTF-8 central directory without a PowerShell console hop. */
+export function readPortableArchiveEntryNames(archivePath) {
+  if (typeof archivePath !== 'string' || !archivePath) {
+    throw new Error('readPortableArchiveEntryNames requires an archive path');
+  }
+  const buffer = fs.readFileSync(path.resolve(archivePath));
+  const eocdOffset = findZipEndOfCentralDirectory(buffer);
+  if (eocdOffset < 0) {
+    throw new Error('Portable ZIP end-of-central-directory record is missing');
+  }
+  const { entryCount, centralSize, centralOffset } = readZipCentralDirectoryMetadata(
+    buffer,
+    eocdOffset
+  );
+  const centralEnd = centralOffset + centralSize;
+  const entries = [];
+  let cursor = centralOffset;
+  for (let index = 0; index < entryCount; index += 1) {
+    if (cursor + 46 > centralEnd || buffer.readUInt32LE(cursor) !== ZIP_CENTRAL_FILE_SIGNATURE) {
+      throw new Error(`Portable ZIP central directory entry ${index} is invalid`);
+    }
+    const flags = buffer.readUInt16LE(cursor + 8);
+    const nameLength = buffer.readUInt16LE(cursor + 28);
+    const extraLength = buffer.readUInt16LE(cursor + 30);
+    const commentLength = buffer.readUInt16LE(cursor + 32);
+    const nameStart = cursor + 46;
+    const nameEnd = nameStart + nameLength;
+    const next = nameEnd + extraLength + commentLength;
+    if (nameEnd > centralEnd || next > centralEnd) {
+      throw new Error(`Portable ZIP central directory entry ${index} is truncated`);
+    }
+    entries.push(decodeZipEntryName(buffer.subarray(nameStart, nameEnd), flags, index));
+    cursor = next;
+  }
+  if (cursor > centralEnd) {
+    throw new Error('Portable ZIP central directory exceeded its declared size');
+  }
+  return entries;
 }
 
 /** Every regular file below stagingDir as a POSIX relative path (symlinks refused). */
@@ -446,7 +558,8 @@ export function simulateManifestUninstall(installRoot, installedFiles) {
 /**
  * Build the deterministic Windows-side ZIP script. PowerShell's Compress-Archive
  * is used when present; -ZipDirectory semantics are emulated with the .NET
- * ZipFile API so every platform can also test the entry inventory.
+ * ZipFile API so every platform can also test the entry inventory. An explicit
+ * UTF-8 entry-name encoding keeps non-ASCII docs paths portable across locales.
  */
 export function renderPortableZipScript({ stagingDir, archivePath }) {
   for (const value of [stagingDir, archivePath]) {
@@ -461,7 +574,8 @@ export function renderPortableZipScript({ stagingDir, archivePath }) {
     '$source = ' + `'${stagingDir.replace(/'/g, "''")}'`,
     '$archive = ' + `'${archivePath.replace(/'/g, "''")}'`,
     'if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }',
-    '[System.IO.Compression.ZipFile]::CreateFromDirectory($source, $archive, [System.IO.Compression.CompressionLevel]::Optimal, $false)',
+    '$utf8 = [System.Text.UTF8Encoding]::new($false)',
+    '[System.IO.Compression.ZipFile]::CreateFromDirectory($source, $archive, [System.IO.Compression.CompressionLevel]::Optimal, $false, $utf8)',
     ''
   ].join('\n');
 }
@@ -496,30 +610,6 @@ function npmCommand() {
   return process.platform === 'win32' ? 'npm.cmd' : 'npm';
 }
 
-function zipEntryNames(archivePath) {
-  const result = spawnSync(
-    'powershell',
-    [
-      '-NoProfile',
-      '-NonInteractive',
-      '-Command',
-      '$ErrorActionPreference = "Stop"; Add-Type -AssemblyName System.IO.Compression.FileSystem; ' +
-        `$zip = [System.IO.Compression.ZipFile]::OpenRead('${archivePath.replace(/'/g, "''")}'); ` +
-        'try { $zip.Entries | ForEach-Object { $_.FullName } } finally { $zip.Dispose() }'
-    ],
-    { encoding: 'utf8', timeout: 60_000, windowsHide: true }
-  );
-  if (result.error || result.status !== 0) {
-    throw new Error(
-      `Portable ZIP inventory failed: ${result.error?.message ?? result.stderr ?? result.status}`
-    );
-  }
-  return result.stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-}
-
 function buildPortableZip(productVersion, stagingDir) {
   const names = windowsArtifactNames(productVersion);
   const archivePath = path.join(output, names.portableZip);
@@ -534,7 +624,7 @@ function buildPortableZip(productVersion, stagingDir) {
     throw new Error(`Portable ZIP creation failed: ${result.error?.message ?? result.status}`);
   }
   requireFile(archivePath);
-  const entries = zipEntryNames(archivePath);
+  const entries = readPortableArchiveEntryNames(archivePath);
   validatePortableArchiveEntries(entries, stagingDir);
   return { archivePath, entries };
 }
@@ -557,7 +647,16 @@ export function validatePortableStaging(stagingDir, options = {}) {
     'resources/app/dist/renderer/index.html',
     'resources/app/node_modules/pngjs/package.json',
     'resources/app/node_modules/jpeg-js/package.json',
-    'resources/app/node_modules/ws/package.json'
+    'resources/app/node_modules/ws/package.json',
+    'resources/app/scripts/mcp.mjs',
+    'resources/app/scripts/mcp-guide.mjs',
+    'resources/app/scripts/notes-mcp-server.mjs',
+    'resources/app/scripts/practice-mcp-tools.mjs',
+    'resources/app/scripts/vpm-pack-tools.mjs',
+    'resources/app/scripts/demo-pack.mjs',
+    'resources/app/docs/连接Agent.md',
+    'resources/app/docs/笔记写回约定.md',
+    'resources/app/docs/Chrome扩展使用指南.md'
   ];
   if (options.requireStudyDeskLicense !== false) required.push('LICENSE.StudyDesk');
   for (const rel of required) {

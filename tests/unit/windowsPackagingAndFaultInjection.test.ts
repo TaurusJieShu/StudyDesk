@@ -7,7 +7,9 @@ import { buildIcoBuffer, readPngDimensions } from '../../scripts/build-win-icon.
 import {
   buildUninstallManifest,
   collectStagingFilePaths,
+  PAYLOAD_ENTRIES,
   readProductVersion,
+  readPortableArchiveEntryNames,
   renderPortableZipScript,
   renderUninstallSection,
   validatePortableStaging,
@@ -54,7 +56,16 @@ function makeElectronStaging(prefix: string): string {
     'resources/app/node_modules/jpeg-js/package.json',
     'resources/app/node_modules/jpeg-js/.github/workflows/ci.yml',
     'resources/app/node_modules/pngjs/package.json',
-    'resources/app/node_modules/ws/package.json'
+    'resources/app/node_modules/ws/package.json',
+    'resources/app/scripts/mcp.mjs',
+    'resources/app/scripts/mcp-guide.mjs',
+    'resources/app/scripts/notes-mcp-server.mjs',
+    'resources/app/scripts/practice-mcp-tools.mjs',
+    'resources/app/scripts/vpm-pack-tools.mjs',
+    'resources/app/scripts/demo-pack.mjs',
+    'resources/app/docs/连接Agent.md',
+    'resources/app/docs/笔记写回约定.md',
+    'resources/app/docs/Chrome扩展使用指南.md'
   ]) {
     writeFile(path.join(staging, rel));
   }
@@ -222,6 +233,35 @@ describe('Windows packaging plan and ICO', () => {
     }
   });
 
+  it('keeps UTF-8 Chinese runtime paths in the Windows payload and archive contract', () => {
+    const docs = ['docs/连接Agent.md', 'docs/笔记写回约定.md', 'docs/Chrome扩展使用指南.md'];
+    for (const rel of [
+      ...docs,
+      'scripts/practice-mcp-tools.mjs',
+      'scripts/mcp.mjs',
+      'scripts/mcp-guide.mjs',
+      'scripts/notes-mcp-server.mjs',
+      'scripts/vpm-pack-tools.mjs',
+      'scripts/demo-pack.mjs'
+    ]) {
+      expect(PAYLOAD_ENTRIES, rel).toContain(rel);
+    }
+    const staging = makeElectronStaging('sd-portable-utf8-');
+    try {
+      expect(() => validatePortableStaging(staging)).not.toThrow();
+      const entries = expectedEntries(staging);
+      for (const doc of docs) {
+        expect(entries, doc).toContain(`resources/app/${doc}`);
+      }
+      expect(
+        validatePortableArchiveEntries(entries, staging),
+        'Chinese payload paths must match the same UTF-8 names'
+      ).toMatchObject({ ok: true, fileCount: entries.length });
+    } finally {
+      fs.rmSync(staging, { recursive: true, force: true });
+    }
+  });
+
   it('renders a deterministic PowerShell ZIP script with escaped paths and fails closed on quotes', () => {
     const script = renderPortableZipScript({
       stagingDir: `C:\\Users\\demo\\it's portable`,
@@ -229,11 +269,59 @@ describe('Windows packaging plan and ICO', () => {
     });
     expect(script).toContain('$ErrorActionPreference = "Stop"');
     expect(script).toContain('[System.IO.Compression.ZipFile]::CreateFromDirectory');
+    expect(script).toContain('[System.Text.UTF8Encoding]::new($false)');
+    expect(script).toMatch(/CreateFromDirectory\([^\n]+\$utf8\)/);
     expect(script).toContain("$source = 'C:\\Users\\demo\\it''s portable'");
     expect(script).toContain("$archive = 'C:\\out\\StudyDesk-0.7.8-win-x64-portable.zip'");
     expect(() =>
       renderPortableZipScript({ stagingDir: 'C:\\bad"dir', archivePath: 'C:\\out.zip' })
     ).toThrow(/double quotes/);
+  });
+
+  it('reads robust non-ASCII UTF-8 ZIP central-directory names without a console code page', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-zip-entries-'));
+    const archive = path.join(root, 'portable.zip');
+    const names = [
+      'StudyDesk.exe',
+      'resources/app/docs/连接Agent.md',
+      'resources/app/docs/笔记写回约定.md',
+      'resources/app/docs/Chrome扩展使用指南.md',
+      'resources/app/scripts/practice-mcp-tools.mjs'
+    ];
+    try {
+      const create = execFileSync(
+        'python3',
+        [
+          '-c',
+          [
+            'import sys, zipfile',
+            'path = sys.argv[1]',
+            'names = sys.argv[2:]',
+            'with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:',
+            '    for name in names:',
+            '        archive.writestr(name, "payload")'
+          ].join('\n'),
+          archive,
+          ...names
+        ],
+        { encoding: 'utf8', timeout: 10_000 }
+      );
+      expect(create).toBe('');
+      expect(readPortableArchiveEntryNames(archive)).toEqual(names);
+      const raw = fs.readFileSync(archive);
+      const marker = Buffer.from('resources/app/docs/连接Agent.md', 'utf8');
+      let eocdOffset = raw.length - 22;
+      while (eocdOffset >= 0 && raw.readUInt32LE(eocdOffset) !== 0x06054b50) eocdOffset -= 1;
+      expect(eocdOffset).toBeGreaterThan(0);
+      const centralOffset = raw.readUInt32LE(eocdOffset + 16);
+      const nameOffset = raw.indexOf(marker, centralOffset);
+      expect(nameOffset).toBeGreaterThan(0);
+      const entryOffset = nameOffset - 46;
+      expect(raw.readUInt32LE(entryOffset)).toBe(0x02014b50);
+      expect(raw.readUInt16LE(entryOffset + 8) & 0x0800).toBe(0x0800);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('generates a manifest-based uninstaller that never recursively deletes the install root', () => {
