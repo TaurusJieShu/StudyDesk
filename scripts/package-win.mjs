@@ -12,6 +12,7 @@ import { buildIcoBuffer, readPngDimensions } from './build-win-icon.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const output = path.join(root, 'dist-app', 'win-x64');
 const electron = path.join(root, 'node_modules', 'electron', 'dist');
+const REQUIRE_INSTALLER = process.env.STUDYDESK_REQUIRE_INSTALLER === '1';
 export const PAYLOAD_ENTRIES = [
   'package.json',
   'dist',
@@ -850,6 +851,10 @@ export function run() {
   const makensis = spawnSync('makensis', ['-VERSION'], { encoding: 'utf8', windowsHide: true });
   if (makensis.status === 0) {
     buildInstaller({ staging, names, sums });
+  } else if (REQUIRE_INSTALLER) {
+    throw new Error(
+      `makensis is required but unavailable: ${makensis.error?.message ?? makensis.status}`
+    );
   } else {
     console.warn('makensis not found; skipping NSIS installer (portable ZIP is complete)');
   }
@@ -893,7 +898,7 @@ function buildInstaller({ staging, names, sums }) {
   const result = spawnSync('makensis', [nsis], {
     stdio: 'inherit',
     windowsHide: true,
-    timeout: 55000
+    timeout: 300_000
   });
   if (result.error || result.status !== 0)
     throw new Error(`NSIS failed: ${result.error?.message ?? result.status}`);

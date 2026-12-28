@@ -20,6 +20,7 @@ jobs:
     timeout-minutes: 60
     env:
       STUDYDESK_REQUIRE_HELPERS: '1'
+      STUDYDESK_REQUIRE_INSTALLER: '1'
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -35,13 +36,30 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install nsis --yes --no-progress
+          $makensis = @(
+            'C:\Program Files\NSIS\makensis.exe',
+            'C:\Program Files (x86)\NSIS\makensis.exe'
+          ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $makensis) {
+            $makensis = Get-ChildItem -Path 'C:\Program Files','C:\Program Files (x86)' -Filter makensis.exe -Recurse -ErrorAction SilentlyContinue |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $makensis) { throw 'NSIS makensis.exe was not installed' }
+          Split-Path -Parent $makensis | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & $makensis -VERSION
+
       - name: Typecheck
         run: npm run typecheck
 
       - name: Build
         run: npm run build
 
-      - name: Package Windows x64 (portable ZIP + optional NSIS)
+      - name: Package Windows x64 (portable ZIP + NSIS)
         run: node scripts/package-win.mjs --skip-build
 
       - name: Verify packaged artifacts
