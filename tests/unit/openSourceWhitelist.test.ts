@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -36,6 +37,7 @@ describe('open-source whitelist and clean export', () => {
     expect(isWhitelistedPublicPath('THIRD_PARTY_NOTICES.md')).toBe(true);
     expect(isWhitelistedPublicPath('SECURITY.md')).toBe(true);
     expect(isWhitelistedPublicPath('PRIVACY.md')).toBe(true);
+    expect(isWhitelistedPublicPath('README.zh-CN.md')).toBe(true);
     expect(isWhitelistedPublicPath('CHANGELOG.md')).toBe(true);
     expect(isWhitelistedPublicPath('build/entitlements.mac.plist')).toBe(true);
     expect(isWhitelistedPublicPath('build/entitlements.mac.inherit.plist')).toBe(true);
@@ -88,12 +90,47 @@ describe('open-source whitelist and clean export', () => {
     expect(isForbiddenArtifactPath('.env.example')).toBe(true);
   });
 
+  it('declares the StudyDesk project license as GPL-3.0-only without relicensing third parties', () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')) as {
+      license: string;
+    };
+    const lock = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package-lock.json'), 'utf8')) as {
+      packages: Record<string, { license?: string }>;
+    };
+    expect(pkg.license).toBe('GPL-3.0-only');
+    expect(lock.packages['']?.license).toBe('GPL-3.0-only');
+
+    const license = fs.readFileSync(path.join(REPO_ROOT, 'LICENSE'), 'utf8');
+    expect(license).toMatch(/^ {20}GNU GENERAL PUBLIC LICENSE\n {23}Version 3, 29 June 2007\n/);
+    expect(license).toContain('END OF TERMS AND CONDITIONS');
+    expect(license.trimEnd().split('\n')).toHaveLength(674);
+    expect(crypto.createHash('sha256').update(license).digest('hex')).toBe(
+      '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986'
+    );
+
+    const readme = fs.readFileSync(path.join(REPO_ROOT, 'README.md'), 'utf8');
+    const readmeZh = fs.readFileSync(path.join(REPO_ROOT, 'README.zh-CN.md'), 'utf8');
+    expect(readme).toContain('GPL-3.0-only');
+    expect(readme).toContain('<a href="./README.zh-CN.md">简体中文</a>');
+    expect(readmeZh).toContain('GPL-3.0-only');
+    expect(readmeZh).toContain('<a href="./README.md">English</a>');
+    expect(readme).not.toContain('StudyDesk is MIT licensed');
+    expect(readmeZh).not.toContain('**MIT');
+
+    const notices = fs.readFileSync(path.join(REPO_ROOT, 'THIRD_PARTY_NOTICES.md'), 'utf8');
+    expect(notices).toContain('GPL-3.0-only');
+    expect(notices).toContain('### pngjs 7.0.0 — MIT');
+    expect(notices).toContain('Electron is distributed');
+    expect(notices).toContain('under the MIT License');
+  });
+
   it('converts an independent private package into a public package', () => {
     const source = makeTmpDir('sd-private-source-');
     const outDir = makeTmpDir('sd-public-target-');
     for (const rel of [
       'LICENSE',
       'README.md',
+      'README.zh-CN.md',
       'CONTRIBUTING.md',
       'THIRD_PARTY_NOTICES.md',
       'SECURITY.md',
@@ -136,6 +173,7 @@ describe('open-source whitelist and clean export', () => {
       ),
       'LICENSE',
       'README.md',
+      'README.zh-CN.md',
       'CONTRIBUTING.md',
       'THIRD_PARTY_NOTICES.md',
       'SECURITY.md',
@@ -288,7 +326,9 @@ describe('open-source whitelist and clean export', () => {
     const sampleDomain = 'corp-internal.example.invalid';
     const userHome = ['', 'Users', sampleUser, 'secret'].join('/');
     const windowsHome = ['C:', 'Users', sampleUser, 'secret'].join('\\');
-    const vaultPath = ['', 'Users', sampleUser, 'StudyDeskNotes'].join('/');
+    const vaultUser = 'vault-user';
+    const vaultName = ['StudyDesk', 'Vault'].join('');
+    const vaultPath = ['', 'Users', vaultUser, vaultName].join('/');
     const tailscale = ['100', '64', '0', '3'].join('.');
     const lan = ['192', '168', '1', '2'].join('.');
     const tenNet = ['10', '23', '4', '5'].join('.');

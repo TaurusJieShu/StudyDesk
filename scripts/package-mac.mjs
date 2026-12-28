@@ -57,7 +57,8 @@ const PLIST_VALUES = {
   CFBundleVersion: VERSION,
   LSApplicationCategoryType: 'public.app-category.education',
   LSMinimumSystemVersion: MIN_MACOS_VERSION,
-  NSHumanReadableCopyright: 'Copyright © 2026 StudyDesk contributors. MIT License.',
+  NSHumanReadableCopyright:
+    'Copyright © 2026 StudyDesk contributors. GNU General Public License v3.0 only (GPL-3.0-only).',
   NSMicrophoneUsageDescription:
     'StudyDesk records course audio for local or user-configured transcription.',
   NSAudioCaptureUsageDescription:

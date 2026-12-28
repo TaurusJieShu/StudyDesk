@@ -91,8 +91,10 @@ Core boundaries:
   certificates, notarization, or keychain identities.
 - **Silent tests.** Electron E2E runs with `STUDYDESK_E2E_SILENT=1`, a hidden
   window, and zero speaker audio.
-- **Zero GPL dependencies.** Keep runtime and dev dependencies compatible with
-  the MIT license; do not add GPL/AGPL packages or copied GPL code.
+- **License-compatible dependencies only.** StudyDesk itself is licensed under
+  GPL-3.0-only; keep third-party runtime and development dependencies license
+  compatible, preserve their notices, and do not copy code with incompatible
+  terms.
 - **No renderer/backend leakage.** The renderer never receives secrets or
   arbitrary filesystem access; Vault paths are validated before reads/writes.
 
@@ -113,5 +115,5 @@ npm run format && npm run typecheck && npm run lint && npm run format:check && n
 
 ## License
 
-By contributing, you agree that your contributions are licensed under the MIT
-License in `LICENSE`.
+By contributing, you agree that your contributions are licensed under the GNU
+General Public License version 3 only (GPL-3.0-only), as stated in `LICENSE`.

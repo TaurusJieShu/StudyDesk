@@ -3,8 +3,8 @@
   "productName": "StudyDesk",
   "version": "0.7.8",
   "private": false,
-  "license": "MIT",
-  "description": "StudyDesk — Local-first Paper learning workbench: dual-track video study, foreground Markdown notes, background distillation, PDF/PPT excerpts, Practice V3 & 40-tool MCP",
+  "license": "GPL-3.0-only",
+  "description": "StudyDesk — Local-first study workbench for video courses, Markdown notes, video distillation, PDF/PPT excerpts, fast mistake practice, and a 40-tool local MCP server",
   "main": "dist/main/main.js",
   "scripts": {
     "build:helper": "node scripts/build-speech-helper.mjs",

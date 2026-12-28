@@ -1,9 +1,10 @@
 # Third-Party Notices
 
-StudyDesk (学习台) is released under the MIT License (see [LICENSE](LICENSE)).
-This file records the third-party software and font licenses that apply to the
-components StudyDesk bundles in its installers, plus the license boundary for
-optional external tools that are **not** bundled.
+StudyDesk (学习台) is released under the GNU General Public License version 3
+only (GPL-3.0-only; see [LICENSE](LICENSE)). This file records the third-party
+software and font licenses that apply to the components StudyDesk bundles in
+its installers, plus the license boundary for optional external tools that are
+**not** bundled.
 
 Last updated: 2026-12-27 (StudyDesk 0.7.8).
 
@@ -323,8 +324,8 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
 `resources/skills/video-notes/` (`SKILL.md`, `references/tools.md`,
 `references/note-formats.md`) is a StudyDesk-authored Chinese adaptation
-distributed under StudyDesk's MIT License (Copyright (c) 2026 StudyDesk
-Contributors). Its workflow design was informed by the open-source project
+distributed under StudyDesk's GNU GPL-3.0-only license (Copyright (c) 2026
+StudyDesk Contributors). Its workflow design was informed by the open-source project
 [`HaleCapra/watch-video-like-human`](https://github.com/HaleCapra/watch-video-like-human)
 (MIT License) and by VPM material-contract conventions. The skill files contain
 StudyDesk's own wording; they do not reproduce third-party text verbatim.
@@ -333,18 +334,18 @@ StudyDesk's own wording; they do not reproduce third-party text verbatim.
 
 StudyDesk detects and invokes the following user-installed tools as separate
 processes. They are **not** included in StudyDesk's installers. Because they
-are separate programs, their licenses do not change StudyDesk's MIT license;
+are separate programs, their licenses do not change StudyDesk's GPL-3.0-only license;
 users who install them are responsible for complying with the respective
 license.
 
-| Tool                                  | License                                                           | Notes                                                                                                                                                                                                                                                                                         |
-| ------------------------------------- | ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **FFmpeg / ffprobe**                  | LGPL-2.1-or-later (builds without `--enable-gpl`) or GPLv2+/GPLv3 | License depends entirely on how FFmpeg was compiled. Builds made with `--enable-gpl --enable-version3` (including typical Homebrew builds) are **GPLv3** and must **not** be redistributed inside StudyDesk's MIT installers. StudyDesk only invokes a user-provided executable by path/PATH. |
-| **whisper.cpp (`whisper-cli`)**       | MIT License                                                       | Local ASR engine, installed on demand by the user (or configured via `STUDYDESK_WHISPER_CLI`). Not bundled.                                                                                                                                                                                   |
-| **OpenAI Whisper GGML models**        | MIT License (OpenAI Whisper model weights)                        | Downloaded on demand (e.g. `ggml-large-v3-q5_0.bin`). Never bundled. StudyDesk validates model source/size/SHA-256 when a manifest entry is configured.                                                                                                                                       |
-| **Poppler (`pdftoppm`, `pdftotext`)** | GPL-2.0-or-later / GPLv3                                          | Optional PDF rendering and text extraction. Invoked as an external process; not bundled.                                                                                                                                                                                                      |
-| **LibreOffice (`soffice`)**           | MPL-2.0                                                           | Optional legacy `.ppt` / Office document conversion. Invoked as an external process; not bundled.                                                                                                                                                                                             |
-| **yt-dlp**                            | Unlicense (public-domain dedication)                              | Optional public-video download helper. Invoked as an external process; not bundled.                                                                                                                                                                                                           |
+| Tool                                  | License                                                           | Notes                                                                                                                                                                                                                                                                             |
+| ------------------------------------- | ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **FFmpeg / ffprobe**                  | LGPL-2.1-or-later (builds without `--enable-gpl`) or GPLv2+/GPLv3 | License depends entirely on how FFmpeg was compiled. Builds made with `--enable-gpl --enable-version3` (including typical Homebrew builds) are **GPLv3** and are not redistributed inside StudyDesk's installers. StudyDesk only invokes a user-provided executable by path/PATH. |
+| **whisper.cpp (`whisper-cli`)**       | MIT License                                                       | Local ASR engine, installed on demand by the user (or configured via `STUDYDESK_WHISPER_CLI`). Not bundled.                                                                                                                                                                       |
+| **OpenAI Whisper GGML models**        | MIT License (OpenAI Whisper model weights)                        | Downloaded on demand (e.g. `ggml-large-v3-q5_0.bin`). Never bundled. StudyDesk validates model source/size/SHA-256 when a manifest entry is configured.                                                                                                                           |
+| **Poppler (`pdftoppm`, `pdftotext`)** | GPL-2.0-or-later / GPLv3                                          | Optional PDF rendering and text extraction. Invoked as an external process; not bundled.                                                                                                                                                                                          |
+| **LibreOffice (`soffice`)**           | MPL-2.0                                                           | Optional legacy `.ppt` / Office document conversion. Invoked as an external process; not bundled.                                                                                                                                                                                 |
+| **yt-dlp**                            | Unlicense (public-domain dedication)                              | Optional public-video download helper. Invoked as an external process; not bundled.                                                                                                                                                                                               |
 
 On macOS, users commonly install these tools with Homebrew; on Windows, with
 winget, Scoop, or manual downloads. StudyDesk never downloads or redistributes
@@ -362,13 +363,13 @@ covered in Section 1.
 ## 8. Project assets and test fixtures
 
 - UI icons and brand artwork in `resources/icons/` and `extension/icons/` are
-  original StudyDesk artwork released under the MIT License.
+  original StudyDesk artwork released under the GNU GPL-3.0-only license.
 - `tests/fixtures/vault-sample/`, `tests/fixtures/single-distill/`, and
   `tests/fixtures/course-fixture.mp4` are 100% synthetic fixtures generated for
   StudyDesk's test suite. They contain no third-party course recordings,
   screenshots, or personal data.
 - The Chrome MV3 extension in `extension/` is original StudyDesk code under the
-  MIT License and has no third-party runtime dependencies.
+  GNU GPL-3.0-only license and has no third-party runtime dependencies.
 
 Questions about these notices can be raised through the repository issue
 tracker (see [SECURITY.md](SECURITY.md) for security reports).

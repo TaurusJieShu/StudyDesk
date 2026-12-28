@@ -18,7 +18,7 @@
 
 离线语音转写需要自行安装兼容的 `whisper-cli.exe` 和 whisper.cpp 模型，并在应用设置中配置路径；也可在设置中使用 OpenAI 兼容的语音转写 API。云服务会接收提交的音频，请先了解其隐私和费用政策。
 
-部分音视频转换功能还需要自行安装 FFmpeg 并让程序找到 `ffmpeg.exe` 和 `ffprobe.exe`。它是可选的；MIT 包不附带 GPLv3 FFmpeg。Windows 首版未内置本机 OCR；高级用户可通过 `STUDYDESK_OCR_BIN` 指定兼容的外部 OCR CLI，或让 Agent 直接看图核证。
+部分音视频转换功能还需要自行安装 FFmpeg 并让程序找到 `ffmpeg.exe` 和 `ffprobe.exe`。它是可选的；StudyDesk 安装包不附带 FFmpeg（包括 GPLv3 构建）。Windows 首版未内置本机 OCR；高级用户可通过 `STUDYDESK_OCR_BIN` 指定兼容的外部 OCR CLI，或让 Agent 直接看图核证。
 
 ## MCP：无需安装宿主 Node.js
 

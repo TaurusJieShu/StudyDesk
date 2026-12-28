@@ -25,6 +25,7 @@ const ROOT_WHITELIST = new Set([
   'LICENSE',
   'PRIVACY.md',
   'README.md',
+  'README.zh-CN.md',
   'SECURITY.md',
   'THIRD_PARTY_NOTICES.md',
   'eslint.config.mjs',

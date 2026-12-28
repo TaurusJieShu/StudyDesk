@@ -14,6 +14,13 @@ no-host-Node MCP launch (`ELECTRON_RUN_AS_NODE=1`), and the open-source
 governance, privacy, security, and export tooling required for a clean public
 source snapshot.
 
+### License
+
+- StudyDesk's own source, documentation, artwork, and bundled `video-notes`
+  skill are now licensed under **GNU GPL-3.0-only** (the full GNU GPL v3 text
+  is in `LICENSE`). Third-party components keep their original licenses, as
+  recorded in `THIRD_PARTY_NOTICES.md`.
+
 ### Open-source readiness
 
 - Added `THIRD_PARTY_NOTICES.md` covering Electron/Chromium, the three
@@ -111,8 +118,7 @@ source snapshot.
   packaging and adaptation are deferred.
 - **Optional tools are not bundled:** FFmpeg/ffprobe, whisper.cpp and Whisper
   models, Poppler, LibreOffice, and yt-dlp must be installed or configured by
-  the user. GPLv3 FFmpeg builds (such as typical Homebrew builds) are never
-  redistributed with StudyDesk's MIT packages.
+  the user.
 - **Chrome extension:** manual unpacked load via `chrome://extensions`
   (Developer mode); not available on the Chrome Web Store. DRM-protected
   courses cannot play in the embedded Chromium view and require the extension
