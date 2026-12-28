@@ -270,9 +270,10 @@ describe('Windows packaging plan and ICO', () => {
       archivePath: 'C:\\out\\StudyDesk-0.7.8-win-x64-portable.zip'
     });
     expect(script).toContain('$ErrorActionPreference = "Stop"');
-    expect(script).toContain('[System.IO.Compression.ZipFile]::CreateFromDirectory');
+    expect(script).toContain('[System.IO.Compression.ZipArchive]::new');
+    expect(script).toContain('Get-ChildItem -LiteralPath $rootPath -Recurse -File');
     expect(script).toContain('[System.Text.UTF8Encoding]::new($false)');
-    expect(script).toMatch(/CreateFromDirectory\([^\n]+\$utf8\)/);
+    expect(script).toContain('$zip.CreateEntry($relative');
     expect(script).toContain("$source = 'C:\\Users\\demo\\it''s portable'");
     expect(script).toContain("$archive = 'C:\\out\\StudyDesk-0.7.8-win-x64-portable.zip'");
     expect(() =>

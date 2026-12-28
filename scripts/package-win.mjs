@@ -576,7 +576,22 @@ export function renderPortableZipScript({ stagingDir, archivePath }) {
     '$archive = ' + `'${archivePath.replace(/'/g, "''")}'`,
     'if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }',
     '$utf8 = [System.Text.UTF8Encoding]::new($false)',
-    '[System.IO.Compression.ZipFile]::CreateFromDirectory($source, $archive, [System.IO.Compression.CompressionLevel]::Optimal, $false, $utf8)',
+    '$stream = [System.IO.File]::Open($archive, [System.IO.FileMode]::CreateNew)',
+    'try {',
+    '  $zip = [System.IO.Compression.ZipArchive]::new($stream, [System.IO.Compression.ZipArchiveMode]::Create, $false, $utf8)',
+    '  try {',
+    '    $rootPath = $source.TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)',
+    '    Get-ChildItem -LiteralPath $rootPath -Recurse -File | ForEach-Object {',
+    '      $relative = [System.IO.Path]::GetRelativePath($rootPath, $_.FullName).Replace([System.IO.Path]::DirectorySeparatorChar, [char]47)',
+    '      $entry = $zip.CreateEntry($relative, [System.IO.Compression.CompressionLevel]::Optimal)',
+    '      $input = [System.IO.File]::OpenRead($_.FullName)',
+    '      try {',
+    '        $output = $entry.Open()',
+    '        try { $input.CopyTo($output) } finally { $output.Dispose() }',
+    '      } finally { $input.Dispose() }',
+    '    }',
+    '  } finally { $zip.Dispose() }',
+    '} finally { $stream.Dispose() }',
     ''
   ].join('\n');
 }
@@ -659,7 +674,12 @@ export function verifyPortableReleaseArtifacts(releaseDir = output) {
     'resources/app/docs/Chrome扩展使用指南.md'
   ]) {
     if (!entrySet.has(required)) {
-      throw new Error(`Portable ZIP missing ${required}`);
+      const sample = entries
+        .filter((entry) => entry.endsWith('/package.json') || entry.endsWith('/StudyDesk.exe'))
+        .slice(0, 5);
+      throw new Error(
+        `Portable ZIP missing ${required}; sample entries: ${sample.join(', ') || '(none)'}`
+      );
     }
   }
 
