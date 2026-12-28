@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,6 +16,7 @@ import {
   validatePortableStaging,
   validatePortableArchiveEntries,
   validateUninstallManifestPath,
+  verifyPortableReleaseArtifacts,
   windowsArtifactNames
 } from '../../scripts/package-win.mjs';
 import { isPackagedAppRoot } from '../../scripts/mcp.mjs';
@@ -319,6 +321,64 @@ describe('Windows packaging plan and ICO', () => {
       const entryOffset = nameOffset - 46;
       expect(raw.readUInt32LE(entryOffset)).toBe(0x02014b50);
       expect(raw.readUInt16LE(entryOffset + 8) & 0x0800).toBe(0x0800);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('verifies portable ZIP, NSIS installer and checksums in pure Node', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-release-artifacts-'));
+    const names = windowsArtifactNames(readProductVersion());
+    const portable = path.join(root, names.portableZip);
+    const installer = path.join(root, names.installer);
+    const sums = path.join(root, names.sums);
+    const entries = [
+      'StudyDesk.exe',
+      'LICENSE',
+      'LICENSES.chromium.html',
+      'THIRD_PARTY_NOTICES.md',
+      'resources/app/package.json',
+      'resources/app/dist/main/main.js',
+      'resources/app/dist/preload/app.js',
+      'resources/app/dist/renderer/index.html',
+      'resources/app/scripts/practice-mcp-tools.mjs',
+      'resources/app/docs/连接Agent.md',
+      'resources/app/docs/笔记写回约定.md',
+      'resources/app/docs/Chrome扩展使用指南.md'
+    ];
+    try {
+      execFileSync(
+        'python3',
+        [
+          '-c',
+          [
+            'import sys, zipfile',
+            'with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as archive:',
+            '    for name in sys.argv[2:]:',
+            '        archive.writestr(name, "payload")'
+          ].join('\n'),
+          portable,
+          ...entries
+        ],
+        { timeout: 10_000 }
+      );
+      fs.writeFileSync(installer, Buffer.concat([Buffer.from('MZ'), Buffer.alloc(126)]));
+      const digest = (file: string): string =>
+        crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+      fs.writeFileSync(
+        sums,
+        `${digest(portable)}  ${names.portableZip}\n${digest(installer)}  ${names.installer}\n`
+      );
+      expect(verifyPortableReleaseArtifacts(root)).toEqual({
+        ok: true,
+        version: readProductVersion(),
+        entryCount: entries.length
+      });
+      fs.writeFileSync(
+        sums,
+        fs.readFileSync(sums, 'utf8').replace(digest(portable), '0'.repeat(64))
+      );
+      expect(() => verifyPortableReleaseArtifacts(root)).toThrow(/does not match the ZIP/);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

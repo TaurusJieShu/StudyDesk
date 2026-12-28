@@ -629,6 +629,65 @@ function buildPortableZip(productVersion, stagingDir) {
   return { archivePath, entries };
 }
 
+export function verifyPortableReleaseArtifacts(releaseDir = output) {
+  const resolvedDir = path.resolve(releaseDir);
+  const version = readProductVersion(root);
+  const names = windowsArtifactNames(version);
+  const releaseFiles = [names.portableZip, names.installer, names.sums].map((name) =>
+    path.join(resolvedDir, name)
+  );
+  for (const file of releaseFiles) requireFile(file);
+
+  const portable = releaseFiles[0];
+  const installer = releaseFiles[1];
+  const sums = releaseFiles[2];
+  const entries = readPortableArchiveEntryNames(portable);
+  const entrySet = new Set(entries);
+  for (const required of [
+    'StudyDesk.exe',
+    'LICENSE',
+    'LICENSES.chromium.html',
+    'THIRD_PARTY_NOTICES.md',
+    'resources/app/package.json',
+    'resources/app/dist/main/main.js',
+    'resources/app/dist/preload/app.js',
+    'resources/app/dist/renderer/index.html',
+    'resources/app/scripts/practice-mcp-tools.mjs',
+    'resources/app/docs/连接Agent.md',
+    'resources/app/docs/笔记写回约定.md',
+    'resources/app/docs/Chrome扩展使用指南.md'
+  ]) {
+    if (!entrySet.has(required)) {
+      throw new Error(`Portable ZIP missing ${required}`);
+    }
+  }
+
+  const sumsText = fs.readFileSync(sums, 'utf8');
+  for (const [label, file, name] of [
+    ['ZIP', portable, names.portableZip],
+    ['NSIS installer', installer, names.installer]
+  ]) {
+    const digest = sha256File(file);
+    const line = `${digest}  ${name}`;
+    if (!sumsText.split(/\r?\n/).includes(line)) {
+      throw new Error(`SHA256SUMS-win.txt does not match the ${label}`);
+    }
+  }
+
+  const installerBytes = fs.readFileSync(installer, { encoding: 'binary' });
+  if (!installerBytes.startsWith('MZ')) {
+    throw new Error('NSIS installer is not a Windows PE executable');
+  }
+  return { ok: true, version, entryCount: entries.length };
+}
+
+function printReleaseArtifactVerification() {
+  const result = verifyPortableReleaseArtifacts();
+  console.log(
+    `Windows release artifacts verified for StudyDesk ${result.version}: ${result.entryCount} portable ZIP entries`
+  );
+}
+
 /**
  * Portable staging: Electron distribution at the root with resources/app/
  * nested, StudyDesk.exe renamed from electron.exe, and license notices beside it.
@@ -711,6 +770,10 @@ function writeLicenses(destinationDir) {
 }
 
 export function run() {
+  if (process.argv.includes('--verify-release-artifacts')) {
+    printReleaseArtifactVerification();
+    return;
+  }
   if (process.argv.includes('--dry-run')) {
     runDryRun();
     return;

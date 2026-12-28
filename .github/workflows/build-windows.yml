@@ -48,32 +48,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $version = (Get-Content package.json | ConvertFrom-Json).version
-          $dir = 'dist-app/win-x64'
-          $zip = Join-Path $dir "StudyDesk-$version-win-x64-portable.zip"
-          $setup = Join-Path $dir "StudyDesk-Setup-$version-x64.exe"
-          $sums = Join-Path $dir 'SHA256SUMS-win.txt'
-          if (-not (Test-Path -LiteralPath $zip)) { throw "Missing portable ZIP: $zip" }
-          if (-not (Test-Path -LiteralPath $sums)) { throw "Missing checksums: $sums" }
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $zip))
-          try {
-            $names = $archive.Entries | ForEach-Object { $_.FullName }
-          } finally {
-            $archive.Dispose()
-          }
-          foreach ($required in @('StudyDesk.exe','LICENSE','LICENSES.chromium.html','THIRD_PARTY_NOTICES.md','resources/app/package.json','resources/app/dist/main/main.js')) {
-            if ($names -notcontains $required) { throw "Portable ZIP missing $required" }
-          }
-          if ($names | Where-Object { $_ -match '(\.html$|\.zip$)' -and $_ -notmatch '^(resources/app|LICENSE|LICENSES|THIRD_PARTY)' }) {
-            throw 'Portable ZIP contains unexpected top-level entries'
-          }
-          if (Test-Path -LiteralPath $setup) {
-            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLower()
-            $sumsText = Get-Content -LiteralPath $sums -Raw
-            if (-not $sumsText.Contains($hash)) { throw 'SHA256SUMS-win.txt does not match the ZIP' }
-          }
-          Write-Host "Artifacts verified for StudyDesk $version"
+          node scripts/package-win.mjs --verify-release-artifacts
+          if ($LASTEXITCODE -ne 0) { throw 'Release artifact verification failed' }
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
