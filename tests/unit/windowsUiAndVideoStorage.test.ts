@@ -4,6 +4,7 @@ import { createElement } from 'react';
 import type * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { desktopSystemLabels } from '../../src/shared/shortcutLabels';
 import { SettingsModule } from '../../src/renderer/src/modules/SettingsModule';
 
 const renderState = vi.hoisted(() => ({ system: false }));
@@ -12,7 +13,7 @@ vi.mock('react', async (importOriginal) => {
   return {
     ...actual,
     useState: (initial: unknown) =>
-      actual.useState(renderState.system && initial === 'asr' ? 'system' : initial)
+      actual.useState(renderState.system && initial === 'general' ? 'system' : initial)
   };
 });
 
@@ -27,7 +28,7 @@ describe('Windows presentation and video portability', () => {
   it.each(['win32', 'darwin'] as const)('renders the appropriate ASR options on %s', (platform) => {
     vi.stubGlobal('window', { studydesk: { platform } });
     const html = renderToStaticMarkup(
-      createElement(SettingsModule, { state: null } as unknown as Parameters<
+      createElement(SettingsModule, { state: null, initialSection: 'asr' } as unknown as Parameters<
         typeof SettingsModule
       >[0])
     );
@@ -64,8 +65,9 @@ describe('Windows presentation and video portability', () => {
   it('reserves overlay controls and positions the native select indicator', () => {
     const css = read('src/renderer/src/styles/app.css');
     expect(css).toMatch(
-      /:root\[data-platform='win32'\] \.topbar,[\s\S]*?\.detached-titlebar\s*\{\s*padding-right:\s*144px/
+      /:root\[data-platform='win32'\] \.topbar,[\s\S]*?\.detached-titlebar\s*\{[^}]*padding-right:\s*max\(144px, calc\(100vw - env\(titlebar-area-width, calc\(100vw - 144px\)\)\)\)/
     );
+    expect(css).toContain('env(titlebar-area-height, var(--topbar-height))');
     expect(css).toMatch(
       /select:not\(\[multiple\]\)\s*\{[^}]*padding-right:\s*30px;[^}]*background-image:\s*url\("data:image\/svg\+xml/
     );
@@ -88,5 +90,60 @@ describe('Windows presentation and video portability', () => {
     expect(vault).toContain('已保留原视频');
     expect(commands).toContain('windowsHide: true');
     expect(commands).toContain('/^(ffmpeg|ffprobe|yt-dlp)$/i');
+  });
+});
+
+describe('Windows window shell', () => {
+  it('uses platform-scoped shell styles and clamps the sidebar menu', () => {
+    const main = read('src/main/main.ts');
+    expect(main).toContain("app.setAppUserModelId('com.studydesk.app')");
+    expect(main).toContain("color: '#fffdf9'");
+    expect(main).toContain('autoHideMenuBar');
+    expect(main).toContain('screen.getPrimaryDisplay().workArea');
+    const css = read('src/renderer/src/styles/app.css');
+    expect(css).toContain("[data-platform='win32'] .snav-top");
+    expect(css).toContain('scrollbar-color: #d3c5ad transparent');
+    expect(css).toContain('-webkit-font-smoothing: auto');
+    const sidebar = read('src/renderer/src/ui/SidebarNav.tsx');
+    expect(sidebar).toContain('window.innerWidth - rect.width');
+    expect(sidebar).toContain('window.innerHeight - rect.height');
+  });
+});
+
+describe('platform-specific desktop labels', () => {
+  it('provides appropriate text and install commands on Windows and macOS', () => {
+    expect(desktopSystemLabels('win32')).toMatchObject({
+      fileManager: '文件资源管理器',
+      trash: '回收站',
+      paste: 'Ctrl+V',
+      save: 'Ctrl+Enter',
+      saveContinue: 'Ctrl+Shift+Enter',
+      ytDlp: 'winget install yt-dlp.yt-dlp'
+    });
+    expect(desktopSystemLabels('darwin')).toMatchObject({
+      fileManager: 'Finder',
+      trash: '废纸篓',
+      paste: '⌘V',
+      ytDlp: 'brew install yt-dlp'
+    });
+  });
+  it('keeps platform-specific wording in the shared helper', () => {
+    for (const file of [
+      'src/renderer/src/modules/vault/VaultDocumentMenu.tsx',
+      'src/renderer/src/modules/vault/VaultTreeContextMenu.tsx',
+      'src/renderer/src/modules/VaultNotesModule.tsx',
+      'src/renderer/src/modules/DistillQueueModule.tsx',
+      'src/renderer/src/ui/TaskMaterialDrawer.tsx',
+      'src/renderer/src/modules/practice-v2/components/ExportSheetModal.tsx',
+      'src/renderer/src/modules/practice-v2/components/FastCaptureModal.tsx',
+      'src/renderer/src/modules/desk-home/StudyDeskHomeView.tsx',
+      'src/renderer/src/modules/SettingsModule.tsx',
+      'src/main/main.ts',
+      'src/entities/notes/vaultVideoStorage.ts',
+      'src/plugins/video-distill/localSplit.ts',
+      'src/plugins/video-distill/service.ts',
+      'src/plugins/pdf-ppt/renderer.ts'
+    ])
+      expect(read(file)).not.toMatch(/Finder|废纸篓|⌘|brew install/);
   });
 });

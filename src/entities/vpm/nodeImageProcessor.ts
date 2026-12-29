@@ -107,9 +107,32 @@ function resizeRgba(
   return output;
 }
 
-function encodeJpeg(image: RgbaImage): Buffer {
-  const encoded = jpeg.encode({ data: image.data, width: image.width, height: image.height }, 88);
+function encodeJpeg(image: RgbaImage, quality = 88): Buffer {
+  const encoded = jpeg.encode({ data: image.data, width: image.width, height: image.height }, quality);
   return Buffer.from(encoded.data);
+}
+
+export function renderFeedbackJpeg(buffer: Buffer) {
+  const image = decode(buffer);
+  for (let offset = 0; offset < image.data.length; offset += 4) {
+    const alpha = image.data[offset + 3]! / 255;
+    if (alpha === 1) continue;
+    for (let channel = 0; channel < 3; channel += 1) {
+      image.data[offset + channel] = Math.round(image.data[offset + channel]! * alpha + 255 * (1 - alpha));
+    }
+    image.data[offset + 3] = 255;
+  }
+  const scale = Math.min(1, 640 / Math.max(image.width, image.height));
+  const width = Math.max(1, Math.round(image.width * scale));
+  const height = Math.max(1, Math.round(image.height * scale));
+  const data = resizeRgba(image.data, image.width, image.height, width, height);
+  return {
+    jpeg: encodeJpeg({ width, height, data }, 80),
+    orig_width: image.width,
+    orig_height: image.height,
+    saved_width: width,
+    saved_height: height
+  };
 }
 
 function encodePng(image: RgbaImage): Buffer {

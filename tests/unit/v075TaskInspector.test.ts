@@ -4,6 +4,11 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { CreateTaskRecordInput } from '../../src/core/contracts';
 import { TaskStore } from '../../src/core/taskStore';
+import { DatabaseSync } from 'node:sqlite';
+import { buildTaskMaterialLedger } from '../../src/plugins/video-distill/materialVersion';
+import { FrameFeedbackStore } from '../../src/entities/feedback/frameFeedbackStore';
+import { TRUSTED_IPC_POLICIES } from '../../src/main/trustedIpc';
+import { IPC } from '../../src/shared/ipc';
 import type { CardRecord } from '../../src/entities/card/model';
 import { StudyStore, type SaveCardInput } from '../../src/entities/store/studyStore';
 import {
@@ -11,6 +16,7 @@ import {
   formatDurationHuman,
   formatTaskHumanSummary,
   inspectTaskMaterials,
+  setTaskFrameValues,
   listTaskFrameThumbs,
   parseRecordedAudioSeconds,
   resolveTaskCards,
@@ -1042,5 +1048,79 @@ describe('deleteTaskFrame 安全删帧', () => {
 
     expect(deleteTaskFrame(deps, '', 'card_x').error).toContain('缺少任务 ID');
     expect(deleteTaskFrame(deps, task.id, '').error).toContain('缺少画面 ID');
+  });
+});
+
+describe('manual frame value marks', () => {
+  it('migrates old cards idempotently and leaves material versions and disabled feedback untouched', () => {
+    const task = createTask({ id: 'mark-task' });
+    const card = addCard({ id: 'mark-card', taskId: task.id });
+    const version = buildTaskMaterialLedger(store, tasks, task).version;
+    tasks.close();
+    store.close();
+    const db = new DatabaseSync(path.join(tmpRoot, 'store', 'studydesk.db'));
+    db.exec('ALTER TABLE cards DROP COLUMN user_frame_value');
+    db.close();
+    store.init();
+    tasks.init();
+    store.init();
+    expect(store.readUserFrameValues([card.id]).size).toBe(0);
+    const feedback = new FrameFeedbackStore(tmpRoot);
+    feedback.configure(false, 10);
+    expect(store.setUserFrameValues([{ cardId: card.id, value: 'useful' }])).toEqual([
+      { cardId: card.id, before: null, after: 'useful' }
+    ]);
+    expect(buildTaskMaterialLedger(store, tasks, task).version).toBe(version);
+    expect(fs.existsSync(path.join(tmpRoot, 'frame-feedback'))).toBe(false);
+    feedback.close();
+    store.close();
+    store.init();
+    expect(store.readUserFrameValues([card.id]).get(card.id)).toBe('useful');
+  });
+
+  it('restricts IPC to tasks and rejects foreign and audio cards while restoring mixed values', () => {
+    expect(TRUSTED_IPC_POLICIES[IPC.TasksSetFrameValues]).toEqual({
+      workbench: true,
+      modules: ['tasks']
+    });
+    const task = createTask({ id: 'marks-owner' });
+    const foreignTask = createTask({ id: 'marks-foreign', sourceUrl: URL_B });
+    const a = addCard({ id: 'mark-a', taskId: task.id });
+    const b = addCard({ id: 'mark-b', taskId: task.id });
+    const audio = addCard({ id: 'mark-audio', taskId: task.id, audioOnly: true });
+    const foreign = addCard({ id: 'mark-foreign', taskId: foreignTask.id, courseUrl: URL_B });
+    const fullDeps = { ...deps, store };
+    for (const cardId of [audio.id, foreign.id]) {
+      expect(
+        setTaskFrameValues(fullDeps, {
+          taskId: task.id,
+          changes: [
+            { cardId: a.id, value: 'useful' },
+            { cardId, value: 'unnecessary' }
+          ]
+        }).ok
+      ).toBe(false);
+      expect(store.readUserFrameValues([a.id]).size).toBe(0);
+    }
+    store.setUserFrameValues([{ cardId: a.id, value: 'useful' }]);
+    const result = setTaskFrameValues(fullDeps, {
+      taskId: task.id,
+      changes: [
+        { cardId: a.id, value: 'unnecessary' },
+        { cardId: b.id, value: 'unnecessary' },
+        { cardId: b.id, value: 'unnecessary' }
+      ]
+    });
+    expect(result.changed).toEqual([
+      { cardId: a.id, before: 'useful', after: 'unnecessary' },
+      { cardId: b.id, before: null, after: 'unnecessary' }
+    ]);
+    expect(
+      setTaskFrameValues(fullDeps, {
+        taskId: task.id,
+        changes: result.changed.map(({ cardId, before }) => ({ cardId, value: before }))
+      }).ok
+    ).toBe(true);
+    expect([...store.readUserFrameValues([a.id, b.id])]).toEqual([[a.id, 'useful']]);
   });
 });

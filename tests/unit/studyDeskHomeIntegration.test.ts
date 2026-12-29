@@ -281,16 +281,23 @@ describe('抖音信息流根页不误锁单视频', () => {
 });
 
 describe('Astra 边界与 W8 集成接线', () => {
-  it('registers all eleven desk channels as WORKBENCH_ONLY and denies non-workbench roles', () => {
-    expect(DESK_IPC_CHANNEL_LIST).toHaveLength(11);
+  it('registers all desk channels with explicit roles and denies the selector', () => {
+    expect(DESK_IPC_CHANNEL_LIST).toHaveLength(14);
     for (const channel of DESK_IPC_CHANNEL_LIST) {
       const policy = TRUSTED_IPC_POLICIES[channel];
       expect(policy, channel).toBeDefined();
       expect(policy.workbench, channel).toBe(true);
-      expect(policy.modules, channel).toBeUndefined();
+      if (channel === DESK_IPC_CHANNELS.listProjectSummaries) {
+        expect(policy.modules, channel).toEqual(['tasks']);
+        expect(isRoleAllowedForChannel(channel, 'module:tasks'), channel).toBe(true);
+      } else {
+        expect(policy.modules, channel).toBeUndefined();
+      }
       expect(policy.selector, channel).toBeUndefined();
       expect(isRoleAllowedForChannel(channel, 'workbench'), channel).toBe(true);
-      expect(isRoleAllowedForChannel(channel, 'module:tasks'), channel).toBe(false);
+      if (channel !== DESK_IPC_CHANNELS.listProjectSummaries) {
+        expect(isRoleAllowedForChannel(channel, 'module:tasks'), channel).toBe(false);
+      }
       expect(isRoleAllowedForChannel(channel, 'module:notes'), channel).toBe(false);
       expect(isRoleAllowedForChannel(channel, 'selector'), channel).toBe(false);
     }
@@ -368,7 +375,7 @@ describe('Astra 边界与 W8 集成接线', () => {
       handlers.get(DESK_IPC_CHANNELS.snapshot)?.({ sender: main, senderFrame: mainFrame })
     ).toMatchObject({ items: [] });
     expect(snapshotCalls).toBe(1);
-    expect(registrar.rejectedCount).toBe(22);
+    expect(registrar.rejectedCount).toBe(DESK_IPC_CHANNEL_LIST.length * 2);
   });
 
   it('wires main, preload, HomeModule and TaskStore to the shared contract', () => {

@@ -1,4 +1,6 @@
 import { execFileSync } from 'node:child_process';
+import * as PE from 'pe-library';
+import * as ResEdit from 'resedit';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -6,6 +8,8 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { buildIcoBuffer, readPngDimensions } from '../../scripts/build-win-icon.mjs';
 import {
+  embedWindowsExecutableResources,
+  renderWindowsPackagingPlan,
   buildUninstallManifest,
   collectStagingFilePaths,
   PAYLOAD_ENTRIES,
@@ -64,6 +68,7 @@ function makeElectronStaging(prefix: string): string {
     'resources/app/scripts/mcp-guide.mjs',
     'resources/app/scripts/notes-mcp-server.mjs',
     'resources/app/scripts/practice-mcp-tools.mjs',
+    'resources/app/scripts/desk-mcp-tools.mjs',
     'resources/app/scripts/vpm-pack-tools.mjs',
     'resources/app/scripts/demo-pack.mjs',
     'resources/app/docs/连接Agent.md',
@@ -116,14 +121,7 @@ describe('Windows packaging plan and ICO', () => {
   });
 
   it('prints the offline packaging plan without requiring built artifacts', () => {
-    const output = execFileSync(
-      process.execPath,
-      ['scripts/package-win.mjs', '--dry-run', '--skip-build'],
-      {
-        encoding: 'utf8',
-        timeout: 10000
-      }
-    );
+    const output = renderWindowsPackagingPlan(readProductVersion());
     for (const name of ['LICENSE', 'LICENSES.chromium.html', 'THIRD_PARTY_NOTICES.md']) {
       expect(output).toContain(name);
     }
@@ -318,7 +316,7 @@ describe('Windows packaging plan and ICO', () => {
             'names = sys.argv[2:]',
             'with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:',
             '    for name in names:',
-            '        archive.writestr(name, "payload")'
+            '        archive.write("resources/icons/StudyDesk.ico", name) if name.endswith("StudyDesk.ico") else archive.writestr(name, "payload")'
           ].join('\n'),
           archive,
           ...names
@@ -355,10 +353,12 @@ describe('Windows packaging plan and ICO', () => {
       'LICENSES.chromium.html',
       'THIRD_PARTY_NOTICES.md',
       'resources/app/package.json',
+      'resources/app/resources/icons/StudyDesk.ico',
       'resources/app/dist/main/main.js',
       'resources/app/dist/preload/app.js',
       'resources/app/dist/renderer/index.html',
       'resources/app/scripts/practice-mcp-tools.mjs',
+      'resources/app/scripts/desk-mcp-tools.mjs',
       'resources/app/docs/连接Agent.md',
       'resources/app/docs/笔记写回约定.md',
       'resources/app/docs/Chrome扩展使用指南.md'
@@ -372,7 +372,7 @@ describe('Windows packaging plan and ICO', () => {
             'import sys, zipfile',
             'with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as archive:',
             '    for name in sys.argv[2:]:',
-            '        archive.writestr(name, "payload")'
+            '        archive.write("resources/icons/StudyDesk.ico", name) if name.endswith("StudyDesk.ico") else archive.writestr(name, "payload")'
           ].join('\n'),
           portable,
           ...entries
@@ -396,8 +396,55 @@ describe('Windows packaging plan and ICO', () => {
         fs.readFileSync(sums, 'utf8').replace(digest(portable), '0'.repeat(64))
       );
       expect(() => verifyPortableReleaseArtifacts(root)).toThrow(/does not match the ZIP/);
+      execFileSync(
+        'python3',
+        [
+          '-c',
+          [
+            'import sys, zipfile',
+            'path = sys.argv[1]',
+            'with zipfile.ZipFile(path) as z: entries = [(i.filename, z.read(i)) for i in z.infolist()]',
+            'with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:',
+            '    for name, data in entries: z.writestr(name, b"bad icon" if name.endswith("StudyDesk.ico") else data)'
+          ].join('\n'),
+          portable
+        ],
+        { timeout: 10000 }
+      );
+      fs.writeFileSync(
+        sums,
+        `${digest(portable)}  ${names.portableZip}\n${digest(installer)}  ${names.installer}\n`
+      );
+      expect(() => verifyPortableReleaseArtifacts(root)).toThrow(/ICO/);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('embeds the seven branded icons and version metadata in a PE', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-pe-resource-'));
+    try {
+      const exePath = path.join(dir, 'StudyDesk.exe');
+      fs.writeFileSync(exePath, Buffer.from(PE.NtExecutable.createEmpty(false, false).generate()));
+      embedWindowsExecutableResources(exePath, 'resources/icons/StudyDesk.ico', '1.2.3');
+      const resources = PE.NtExecutableResource.from(
+        PE.NtExecutable.from(fs.readFileSync(exePath))
+      );
+      const groups = ResEdit.Resource.IconGroupEntry.fromEntries(resources.entries);
+      expect(groups).toHaveLength(1);
+      expect(groups[0].icons).toHaveLength(7);
+      const info = ResEdit.Resource.VersionInfo.fromEntries(resources.entries)[0];
+      expect(info.getStringValues({ lang: 1033, codepage: 1200 })).toMatchObject({
+        ProductName: 'StudyDesk',
+        FileDescription: 'StudyDesk',
+        FileVersion: '1.2.3',
+        ProductVersion: '1.2.3'
+      });
+      expect(fs.readFileSync('scripts/package-win.mjs', 'utf8')).toMatch(
+        /renameSync[\s\S]*embedWindowsExecutableResources/
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 

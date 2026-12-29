@@ -155,7 +155,7 @@ afterAll(async () => {
 });
 
 describe('v0.5 双轨 IA · 静默全链路', () => {
-  test('Shell 瘦身、倍速/静音、双轨隔离、跨课回跳、5 页设置、离线 ASR、KB 与 MCP 40 工具', async () => {
+  test('Shell 瘦身、倍速/静音、双轨隔离、跨课回跳、5 页设置、离线 ASR、KB 与 MCP 46 核心工具', async () => {
     test.setTimeout(360_000);
     const lesson1Url = courseServer.url;
     const lesson2Url = `${courseServer.url}?p=2`;
@@ -187,6 +187,7 @@ describe('v0.5 双轨 IA · 静默全链路', () => {
       expect(windowsAtStart.every((win) => win.visible === false)).toBe(true);
 
       client = new McpStdioClient(MCP_SCRIPT, {
+        STUDYDESK_USER_DATA: userDataDir,
         STUDYDESK_API_URL: receiver.url,
         STUDYDESK_TOKEN: receiver.token
       });
@@ -200,7 +201,7 @@ describe('v0.5 双轨 IA · 静默全链路', () => {
         'tools/list',
         {}
       );
-      expect(toolList.tools).toHaveLength(26);
+      expect(toolList.tools).toHaveLength(46);
       const toolNames = toolList.tools.map((tool) => tool.name);
       expect(toolNames).toContain('search_knowledge_base');
       expect(toolNames).toContain('get_manifest');
@@ -526,7 +527,7 @@ describe('v0.5 双轨 IA · 静默全链路', () => {
         ['asr', '转写模式'],
         ['ai', '后台自动蒸馏默认策略'],
         ['kb', '本地知识库状态'],
-        ['connections', '连接外部 Agent（本机 MCP · 40 工具）'],
+        ['connections', '连接外部 Agent（本机 MCP · 46 核心工具；开启样本收集后 48）'],
         ['system', '品牌动物图标']
       ];
       for (const [id, marker] of tabs) {
@@ -590,14 +591,14 @@ describe('v0.5 双轨 IA · 静默全链路', () => {
       expect((kbHits ?? []).length).toBeGreaterThanOrEqual(1);
       expect(JSON.stringify(kbHits)).toContain('中序遍历');
 
-      // Connections tab: MCP 40 tools + Chrome bridge.
+      // Connections tab: MCP 46 core tools + Chrome bridge.
       await page.getByTestId('settings-tab-connections').click();
       await expect(page.getByTestId('btn-reveal-chrome-ext')).toBeVisible();
       await expect(page.getByTestId('settings-module')).toContainText('Chrome 扩展联动');
       await page.getByTestId('agent-run-check').click();
       const agentCheck = page.getByTestId('agent-check-output');
       await expect(agentCheck).toContainText('连接自检通过', { timeout: 30_000 });
-      await expect(agentCheck).toContainText('MCP 工具：40 个', { timeout: 30_000 });
+      await expect(agentCheck).toContainText('MCP 工具：46 个', { timeout: 30_000 });
       await expect(agentCheck).toContainText('search_knowledge_base');
       await setContentSize(app, 1500, 1180);
       await page.waitForTimeout(350);

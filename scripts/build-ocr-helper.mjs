@@ -9,7 +9,9 @@ const SOURCE = path.join(ROOT, 'resources', 'ocr-macos.swift');
 const OUTPUT = path.resolve(
   process.env.STUDYDESK_OCR_OUTPUT?.trim() || path.join(ROOT, 'resources', 'ocr-macos')
 );
-const CACHE_DIR = path.join(ROOT, '.build', 'swift-module-cache');
+const CACHE_DIR = path.resolve(
+  process.env.STUDYDESK_SWIFT_MODULE_CACHE?.trim() || path.join(ROOT, '.build', 'swift-module-cache')
+);
 const OTOOL = fs.existsSync('/usr/bin/otool') ? '/usr/bin/otool' : 'otool';
 const DEFAULT_MIN_VERSION = '14.0';
 const MIN_VERSION =

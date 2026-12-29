@@ -49,6 +49,8 @@ export interface SaveCardInput {
   operationId?: string | null;
   /** Explicit time coordinate frame for `transcript[i].time` (R4/M14). */
   transcriptTimeBase?: 'window_relative' | 'course_absolute';
+  /** Private Item 284 pool metadata; never exposed on the generic CardRecord. */
+  autoFrameMeta?: string | null;
 }
 
 export interface SaveCardResult {
@@ -74,6 +76,43 @@ export interface CardCaptureMeta {
 }
 
 export interface CardWithMeta extends CardRecord, CardCaptureMeta {}
+
+/** Private Item 284 metadata for rebuilding the bounded auto-capture pool. */
+export interface AutoVisualCardMeta {
+  cardId: string;
+  day: string;
+  taskId: string | null;
+  anchorSeconds: number;
+  image: string;
+  captureSource: string | null;
+  autoFrameMeta: string | null;
+}
+
+export interface ReplaceAutoVisualInput {
+  newCard: SaveCardInput;
+  autoFrameMeta: string;
+}
+
+export interface ReplaceAutoVisualResult {
+  ok: boolean;
+  newCard?: CardRecord;
+  victimCardId?: string;
+  taskCardIdsUpdated?: boolean;
+  error?: string;
+}
+
+export interface ReplaceAutoVisualGuardInput {
+  taskId: string;
+  victimCardId: string;
+  victimCard: CardRecord;
+}
+
+export interface ReplaceAutoVisualOptions {
+  /** Same transaction as the visual swap; false must keep everything untouched. */
+  guard?: (input: ReplaceAutoVisualGuardInput) => boolean;
+  /** Optional extra task-member repair after the card_ids_json swap. */
+  repairTaskCardIds?: (taskId: string, cardIds: string[]) => void;
+}
 
 export interface TranscriptMetaInput {
   audioWindowStart?: number | null;
@@ -348,7 +387,9 @@ export class StudyStore {
       ['transcript_error', 'TEXT'],
       ['transcript_time_base', 'TEXT'],
       ['task_id', 'TEXT'],
-      ['operation_id', 'TEXT']
+      ['operation_id', 'TEXT'],
+      ['auto_frame_meta', 'TEXT'],
+      ['user_frame_value', "TEXT CHECK (user_frame_value IN ('useful', 'unnecessary'))"]
     ];
     for (const [name, type] of extraColumns) {
       if (!columns.has(name)) this.db.exec(`ALTER TABLE cards ADD COLUMN ${name} ${type}`);
@@ -784,8 +825,8 @@ export class StudyStore {
     try {
       this.database()
         .prepare(
-          `INSERT INTO cards (id, day, created, source, track, course, course_url, anchor, anchor_seconds, image, audio, captions, transcript, width, height, note, duration_seconds, audio_window_start, audio_duration_seconds, transcript_source, archived, audio_only, has_image, capture_source, transcript_status, transcript_error, transcript_time_base, task_id, operation_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO cards (id, day, created, source, track, course, course_url, anchor, anchor_seconds, image, audio, captions, transcript, width, height, note, duration_seconds, audio_window_start, audio_duration_seconds, transcript_source, archived, audio_only, has_image, capture_source, transcript_status, transcript_error, transcript_time_base, task_id, operation_id, auto_frame_meta)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           record.id,
@@ -816,7 +857,10 @@ export class StudyStore {
           record.transcriptError ?? null,
           record.transcriptTimeBase ?? null,
           taskId,
-          operationId
+          operationId,
+          typeof input.autoFrameMeta === 'string' && input.autoFrameMeta.trim()
+            ? input.autoFrameMeta.trim()
+            : null
         );
     } catch (error) {
       if (
@@ -908,6 +952,55 @@ export class StudyStore {
     const relative = path.relative(this.root, absolute);
     if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return null;
     return relative.split(path.sep).join('/');
+  }
+
+  readUserFrameValues(cardIds: string[]): Map<string, 'useful' | 'unnecessary'> {
+    const values = new Map<string, 'useful' | 'unnecessary'>();
+    for (let i = 0; i < cardIds.length; i += 500) {
+      const ids = cardIds.slice(i, i + 500);
+      const rows = this.database()
+        .prepare(
+          `SELECT id, user_frame_value FROM cards WHERE user_frame_value IS NOT NULL AND id IN (${ids.map(() => '?').join(',')})`
+        )
+        .all(...ids) as Row[];
+      for (const row of rows)
+        if (row.user_frame_value === 'useful' || row.user_frame_value === 'unnecessary')
+          values.set(String(row.id), row.user_frame_value);
+    }
+    return values;
+  }
+
+  setUserFrameValues(
+    changes: Array<{ cardId: string; value: 'useful' | 'unnecessary' | null }>
+  ): Array<{
+    cardId: string;
+    before: 'useful' | 'unnecessary' | null;
+    after: 'useful' | 'unnecessary' | null;
+  }> {
+    const db = this.database();
+    const read = db.prepare('SELECT user_frame_value FROM cards WHERE id = ?');
+    const update = db.prepare('UPDATE cards SET user_frame_value = ? WHERE id = ?');
+    const changed: Array<{
+      cardId: string;
+      before: 'useful' | 'unnecessary' | null;
+      after: 'useful' | 'unnecessary' | null;
+    }> = [];
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const { cardId, value } of changes) {
+        const row = read.get(cardId) as Row | undefined;
+        if (!row) continue;
+        const before = (row.user_frame_value ?? null) as 'useful' | 'unnecessary' | null;
+        if (before === value) continue;
+        update.run(value, cardId);
+        changed.push({ cardId, before, after: value });
+      }
+      db.exec('COMMIT');
+      return changed;
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   readCard(day: string, id: string): CardRecord | null {
@@ -1236,6 +1329,53 @@ export class StudyStore {
       .prepare('SELECT * FROM cards ORDER BY day ASC, created ASC, id ASC')
       .all() as Row[];
     return rows.map((row) => this.cardWithMeta(row));
+  }
+
+  /**
+   * Item 284: private auto-frame metadata read. Deliberately kept out of
+   * `CardRecord`, `CardWithMeta`, MCP, Vault exports and sample exports.
+   */
+  readAutoFrameMeta(cardId: string): string | null {
+    const trimmed = typeof cardId === 'string' ? cardId.trim() : '';
+    if (!trimmed) return null;
+    const row = this.database()
+      .prepare('SELECT auto_frame_meta FROM cards WHERE id = ? LIMIT 1')
+      .get(trimmed) as Row | undefined;
+    return typeof row?.auto_frame_meta === 'string' && row.auto_frame_meta.trim()
+      ? row.auto_frame_meta
+      : null;
+  }
+
+  /**
+   * Item 284: list task-owned visual cards with the private pool metadata.
+   * Missing task ownership is intentionally excluded; callers dealing with
+   * legacy unowned cards use the conservative locked path instead.
+   */
+  listAutoVisualCardsForTask(taskId: string): AutoVisualCardMeta[] {
+    const trimmed = typeof taskId === 'string' ? taskId.trim() : '';
+    if (!trimmed) return [];
+    const rows = this.database()
+      .prepare(
+        'SELECT id, day, task_id, anchor_seconds, image, auto_frame_meta, capture_source, audio, audio_only, has_image FROM cards WHERE task_id = ? ORDER BY anchor_seconds ASC, created ASC, id ASC'
+      )
+      .all(trimmed) as Row[];
+    return rows
+      .filter(
+        (row) =>
+          Number(row.has_image) !== 0 && Number(row.audio_only) === 0 && !stringOrNull(row.audio)
+      )
+      .map((row) => ({
+        cardId: String(row.id ?? ''),
+        day: String(row.day ?? ''),
+        taskId: stringOrNull(row.task_id),
+        anchorSeconds: Number(row.anchor_seconds) || 0,
+        image: String(row.image ?? ''),
+        captureSource: stringOrNull(row.capture_source),
+        autoFrameMeta:
+          typeof row.auto_frame_meta === 'string' && row.auto_frame_meta.trim()
+            ? row.auto_frame_meta
+            : null
+      }));
   }
 
   readCardWithMeta(id: string): CardWithMeta | null {
@@ -1687,5 +1827,323 @@ export class StudyStore {
     } catch {
       // Best-effort cleanup; the row is already gone.
     }
+  }
+
+  /** Write and verify a brand-new card PNG without inserting any DB row yet. */
+  private prepareCardImageFile(input: SaveCardInput): {
+    day: string;
+    relative: string;
+    absolute: string;
+  } {
+    if (!input.png || input.png.length === 0) throw new Error('卡片图片不能为空');
+    const day = /^\d{4}-\d{2}-\d{2}$/.test(input.day) ? input.day : dayKeyFromIso(input.created);
+    const ext =
+      input.imageExtension === 'jpg' || input.imageExtension === 'jpeg'
+        ? 'jpg'
+        : input.imageExtension === 'webp'
+          ? 'webp'
+          : 'png';
+    const relative = `assets/${day}/${input.id}.${ext}`;
+    const absolute = this.resolveAsset(relative);
+    if (fs.existsSync(absolute)) throw new Error(`卡片图片已存在：${relative}`);
+    const dir = path.dirname(absolute);
+    fs.mkdirSync(dir, { recursive: true });
+    const dirIdentity = this.directoryIdentity(dir);
+    const temp = this.shortTempPath(dir);
+    try {
+      this.writeExclusive(temp, input.png);
+      const identity = fs.lstatSync(temp, { bigint: true });
+      if (!identity.isFile() || identity.isSymbolicLink()) {
+        throw new Error('卡片图片临时文件身份不合法');
+      }
+      this.assertChainIdentity(absolute, dirIdentity, relative);
+      this.publishVerifiedImage(temp, identity, absolute, input.png.length);
+      return { day, relative, absolute };
+    } catch (error) {
+      try {
+        this.removeTempFile(temp);
+      } catch {
+        // best effort
+      }
+      this.removeAssetFile(relative);
+      throw error;
+    }
+  }
+
+  /** Insert one already-published image row inside the caller's transaction. */
+  private insertPreparedCardRow(
+    db: DatabaseSync,
+    input: SaveCardInput,
+    prepared: { day: string; relative: string }
+  ): CardRecord {
+    const taskId =
+      typeof input.taskId === 'string' && input.taskId.trim() ? input.taskId.trim() : null;
+    const operationId =
+      typeof input.operationId === 'string' && input.operationId.trim()
+        ? input.operationId.trim().slice(0, 200)
+        : null;
+    const record: CardRecord = {
+      id: input.id,
+      day: prepared.day,
+      created: input.created,
+      source: input.source ?? 'webview',
+      track: input.track === 'distill' ? 'distill' : 'manual',
+      course: input.course,
+      courseUrl: input.courseUrl,
+      anchor: formatAnchor(input.anchorSeconds),
+      anchorSeconds: Math.max(0, Math.floor(input.anchorSeconds)),
+      image: prepared.relative,
+      audio: input.audio ?? null,
+      captions: input.captions ? [...input.captions] : [],
+      transcript: input.transcript ? input.transcript.map((segment) => ({ ...segment })) : [],
+      width: input.width,
+      height: input.height,
+      note: input.note ?? '',
+      archived: input.archived === true,
+      audioOnly:
+        input.audioOnly === true ||
+        (input.audioOnly !== false && input.hasImage === false && Boolean(input.audio)),
+      hasImage: input.hasImage !== undefined ? input.hasImage !== false : input.audioOnly !== true,
+      captureSource: input.captureSource,
+      transcriptStatus: input.transcriptStatus,
+      transcriptError: input.transcriptError ?? null,
+      taskId,
+      operationId,
+      ...(input.transcriptTimeBase ? { transcriptTimeBase: input.transcriptTimeBase } : {})
+    };
+    db.prepare(
+      `INSERT INTO cards (id, day, created, source, track, course, course_url, anchor, anchor_seconds, image, audio, captions, transcript, width, height, note, duration_seconds, audio_window_start, audio_duration_seconds, transcript_source, archived, audio_only, has_image, capture_source, transcript_status, transcript_error, transcript_time_base, task_id, operation_id, auto_frame_meta)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      record.id,
+      record.day,
+      record.created,
+      record.source,
+      record.track ?? 'manual',
+      record.course,
+      record.courseUrl,
+      record.anchor,
+      record.anchorSeconds,
+      record.image,
+      record.audio,
+      JSON.stringify(record.captions),
+      JSON.stringify(record.transcript),
+      record.width,
+      record.height,
+      record.note,
+      numberOrNull(input.durationSeconds),
+      numberOrNull(input.audioWindowStart),
+      numberOrNull(input.audioDurationSeconds),
+      stringOrNull(input.transcriptSource),
+      record.archived ? 1 : 0,
+      record.audioOnly ? 1 : 0,
+      record.hasImage === false ? 0 : 1,
+      record.captureSource ?? null,
+      record.transcriptStatus ?? null,
+      record.transcriptError ?? null,
+      record.transcriptTimeBase ?? null,
+      taskId,
+      operationId,
+      input.autoFrameMeta ?? null
+    );
+    return record;
+  }
+
+  /**
+   * Item 284 BoundedFramePool swap. The new PNG is written and published
+   * before the transaction starts, and is removed on every guard/DB failure.
+   * The victim's PNG is deleted only after COMMIT, so rollback and Windows
+   * file locks can never leave SQLite pointing at a missing image.
+   */
+  replaceAutoVisual(
+    input: ReplaceAutoVisualInput,
+    victimCardId: string,
+    options: ReplaceAutoVisualOptions = {}
+  ): ReplaceAutoVisualResult {
+    const victimId = typeof victimCardId === 'string' ? victimCardId.trim() : '';
+    if (!victimId) return { ok: false, error: '缺少待替换画面 ID' };
+    const newInput = input?.newCard;
+    if (!newInput || newInput.id === victimId) {
+      return { ok: false, error: '新画面 ID 非法' };
+    }
+    if (!newInput.taskId || !newInput.taskId.trim()) {
+      return { ok: false, error: '新画面必须有明确的任务归属' };
+    }
+    const autoFrameMeta = typeof input.autoFrameMeta === 'string' ? input.autoFrameMeta.trim() : '';
+    if (!autoFrameMeta) return { ok: false, error: '缺少 auto_frame_meta' };
+    const taskId = newInput.taskId.trim();
+    const victimBefore = this.readCardWithMeta(victimId);
+    if (!victimBefore) return { ok: false, error: '待替换画面不存在' };
+    let preparedImage: { day: string; relative: string; absolute: string };
+    try {
+      preparedImage = this.prepareCardImageFile(newInput);
+    } catch (error) {
+      return {
+        ok: false,
+        error: `写入新画面失败：${error instanceof Error ? error.message : String(error)}`
+      };
+    }
+    const newCardId = newInput.id;
+    let victim: CardRecord | null = null;
+    let taskCardIdsUpdated = false;
+    let committed = false;
+    try {
+      const db = this.database();
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const row = db.prepare('SELECT * FROM cards WHERE id = ?').get(victimId) as Row | undefined;
+        if (!row) throw new Error('待替换画面已不存在');
+        victim = rowToCard(row);
+        if (
+          victim.captureSource !== 'web-auto-sample' ||
+          !victim.taskId ||
+          victim.taskId !== taskId
+        ) {
+          throw new Error('待替换画面不是同一任务的 web-auto-sample 自动采样帧');
+        }
+        if (
+          victim.hasImage !== true ||
+          victim.audioOnly === true ||
+          Boolean(victim.audio) ||
+          victim.transcript.length > 0 ||
+          victim.captions.length > 0 ||
+          victim.archived === true ||
+          Boolean(victim.operationId)
+        ) {
+          throw new Error('待替换画面带有音频、转写、字幕、归档或操作引用');
+        }
+        const chunkRef = db
+          .prepare(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_audio_chunks'"
+          )
+          .get();
+        if (chunkRef) {
+          const rowChunk = db
+            .prepare('SELECT 1 FROM task_audio_chunks WHERE card_id = ? LIMIT 1')
+            .get(victimId);
+          if (rowChunk) throw new Error('待替换画面仍被音频分片引用');
+        }
+        const artifactTable = db
+          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vpm_artifacts'")
+          .get();
+        if (artifactTable) {
+          const artifact = db
+            .prepare('SELECT 1 FROM vpm_artifacts WHERE card_id = ? LIMIT 1')
+            .get(victimId);
+          if (artifact) throw new Error('待替换画面仍被 VPM 证据引用');
+        }
+        const noteRows = db.prepare('SELECT markdown FROM lesson_notes').all() as Row[];
+        const escaped = victimId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const pattern = new RegExp(`studydesk-card:${escaped}(?![A-Za-z0-9._-])`);
+        if (noteRows.some((entry) => pattern.test(String(entry.markdown ?? '')))) {
+          throw new Error('待替换画面仍被伴看笔记引用');
+        }
+        if (
+          options.guard &&
+          options.guard({ taskId, victimCardId: victimId, victimCard: victim }) !== true
+        ) {
+          throw new Error('待替换画面仍被当前草稿或外部业务引用');
+        }
+        // Only insert the already-published PNG after every guard passed.
+        this.insertPreparedCardRow(db, { ...newInput, autoFrameMeta }, preparedImage);
+        const deleted = db
+          .prepare(
+            "DELETE FROM cards WHERE id = ? AND task_id = ? AND capture_source = 'web-auto-sample' AND COALESCE(has_image, 1) = 1 AND COALESCE(audio_only, 0) = 0 AND (audio IS NULL OR TRIM(audio) = '') AND archived = 0 AND (operation_id IS NULL OR TRIM(operation_id) = '')"
+          )
+          .run(victimId, taskId);
+        if (Number(deleted.changes) !== 1) throw new Error('条件删除待替换画面失败');
+        const taskRow = db
+          .prepare('SELECT card_ids_json FROM distill_tasks WHERE id = ?')
+          .get(taskId) as Row | undefined;
+        if (taskRow) {
+          const raw = typeof taskRow.card_ids_json === 'string' ? taskRow.card_ids_json : '[]';
+          let ids: unknown = [];
+          try {
+            ids = JSON.parse(raw);
+          } catch {
+            ids = [];
+          }
+          if (Array.isArray(ids)) {
+            let found = false;
+            const next: string[] = [];
+            for (const value of ids) {
+              if (typeof value !== 'string' || !value.trim()) continue;
+              const id = value.trim();
+              if (id === victimId) {
+                if (!found) {
+                  next.push(newCardId);
+                  found = true;
+                }
+                continue;
+              }
+              if (!next.includes(id)) next.push(id);
+            }
+            if (!found) {
+              // The task never enumerated this victim in card_ids_json; do not
+              // silently add a new member the pre-existing task did not own.
+            } else {
+              if (!next.includes(newCardId)) next.push(newCardId);
+              db.prepare('UPDATE distill_tasks SET card_ids_json = ? WHERE id = ?').run(
+                JSON.stringify(next),
+                taskId
+              );
+              taskCardIdsUpdated = true;
+            }
+          }
+        }
+        db.exec('COMMIT');
+        committed = true;
+      } catch (error) {
+        try {
+          db.exec('ROLLBACK');
+        } catch {
+          // Ignore rollback errors; the original error is authoritative.
+        }
+        throw error;
+      }
+    } catch (error) {
+      this.removeAssetFile(preparedImage.relative);
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+    if (!committed) {
+      this.removeAssetFile(preparedImage.relative);
+      return { ok: false, error: '事务未提交' };
+    }
+    const newCard = this.readCardWithMeta(newCardId);
+    if (!newCard) {
+      return { ok: false, error: '提交后未找到新画面' };
+    }
+    if (victim && victim.image && victim.image.startsWith('assets/')) {
+      try {
+        if (!this.isAssetReferencedByOtherLiveRecord(victim.image, victimId)) {
+          const victimImageAbs = this.resolveAsset(victim.image);
+          void fs.promises.rm(victimImageAbs, { force: true }).catch(() => {
+            // Windows file locks and transient IO errors must never roll back
+            // an already committed visual swap.
+          });
+        }
+      } catch {
+        // Unprovable paths stay on disk.
+      }
+    }
+    // New row is committed. Caller controls when to run this optional repair to
+    // keep task member lists consistent on task-store caches.
+    if (taskCardIdsUpdated && options.repairTaskCardIds) {
+      try {
+        const row = this.database()
+          .prepare('SELECT card_ids_json FROM distill_tasks WHERE id = ?')
+          .get(taskId) as Row | undefined;
+        const ids = row ? parseList<string>(row.card_ids_json) : [];
+        options.repairTaskCardIds(taskId, ids);
+      } catch {
+        // Repair is best-effort; the SQLite transaction is authoritative.
+      }
+    }
+    return {
+      ok: true,
+      newCard,
+      victimCardId: victimId,
+      taskCardIdsUpdated
+    };
   }
 }

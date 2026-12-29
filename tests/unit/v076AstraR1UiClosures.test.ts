@@ -1015,6 +1015,8 @@ describe('Astra R1 P1-11, P2-1, P2-2 & P2-3: gallery stability, addFrame cardId 
       // P1-11: toolbar stays single-row nowrap with 3-digit reserved width and detached confirm modal!
       const css = fs.readFileSync(DISTILL_SUBVIEW_CSS, 'utf8');
       expect(css).toMatch(/\.gallery-toolbar\s*\{[^}]*flex-wrap:\s*nowrap/);
+      (findByTestId(harness.root(), 'toggle-gallery-multi-select')!.props.onClick as () => void)();
+      harness.flush();
       expect(findByTestId(harness.root(), 'batch-delete-selected')).toBeDefined();
       expect(findByTestId(harness.root(), 'gallery-clear-selection')).toBeDefined();
       expect(textOf(findByTestId(harness.root(), 'batch-delete-selected')!.children)).toContain(

@@ -4,6 +4,73 @@ All notable changes to StudyDesk (学习台) are recorded in this file. The
 project follows [Semantic Versioning](https://semver.org/) for its release
 versions.
 
+## [0.7.9] — 2026-12-30
+
+StudyDesk v0.7.9 is the first public release with verified macOS and Windows
+packages. It expands the local MCP surface to 46 core tools (48 when local
+useful-frame sample collection is enabled), strengthens background
+distillation, completes the study-desk workflow, adds frame feedback, and
+brings a broad interface and Windows polish pass.
+
+### Background distillation
+
+- Resume interrupted distillation from its last checkpoint after closing or
+  restarting the app, with one-click continue or finish-preparation actions.
+- Replace the hard frame cap with a bounded priority pool that preserves
+  coverage across `floor(K/2)` time buckets and adds portrait/landscape
+  subtitle-band, danmaku, masked dHash, and non-subtitle structure deltas.
+- Add 3× playback-speed debounce and eight quick speed presets that stay in
+  sync across course switches.
+
+### Study desk and distillation pool
+
+- Add six local workbench MCP tools for study projects and desk items.
+- Backfill real Bilibili and web-course titles asynchronously, including part
+  titles; batch imports keep their order.
+- Group and collapse queue rows, move multiple selections together, make the
+  primary action open the lesson, and support recursive local-folder import
+  that preserves directory structure.
+- Surface concrete failure reasons with a `yt-dlp` preflight, rename the
+  thin-line flask view to “Distillation Pool,” and allow free-form project
+  filing and archiving.
+
+### Frame value feedback
+
+- Add minimal gallery/lightbox and multi-select soft marks for useful and
+  discarded frames while preserving the original image, with one-step undo.
+- Add exact same-image groups to `get_manifest`.
+- Keep sample collection off by default; when disabled, `mark_frame_feedback`
+  and `get_frame_feedback` are hidden from `tools/list`, so the surface remains
+  46 core tools. Enabling collection exposes both for a 48-tool surface and
+  supports read-only feedback lookup.
+
+### Practice, settings, and performance
+
+- Fix 15 high-frequency pain points in mistake-practice V3.
+- Replace settings navigation with a searchable, grouped left-side layout in
+  the style of modern developer tools.
+- Add a four-state reference for 34 commands and `⌘⇧D` / `Ctrl+Shift+D`
+  background-distillation shortcuts.
+- Make the main and settings sidebars smoothly drag-resizable, add a 360px
+  thumbnail cache, and reduce scrolling work toward 60fps.
+- Allow a user-selected vault directory and fix erroneous vault locking.
+
+### Windows
+
+- Ship a Chinese MUI2-style NSIS installer with custom directory selection,
+  desktop and Start-menu shortcuts, an uninstall entry, and launch-on-finish.
+- Embed the seven-size origami-fox ICO in both the installer and the EXE PE
+  resources.
+- Add dynamic Windows title-bar (WCO) clearance, native font and scrollbar
+  handling, cross-platform copy, and Node 24 compatibility.
+
+### Distribution
+
+- Publish an ad-hoc signed, unnotarized macOS 14+ arm64 DMG and unsigned
+  Windows x64 NSIS/portable test packages. Both platforms show the operating
+  system's normal first-launch warning; verify the official release channel and
+  `SHA256SUMS` files before running.
+
 ## [0.7.8] — 2026-12-27
 
 This is the first release prepared for open-source distribution on **macOS

@@ -38,7 +38,8 @@ import {
   type StudyDeskSnapshot,
   type StudyDeskSnapshotCounts,
   type StudyProject,
-  type StudyProjectProgress
+  type StudyProjectProgress,
+  type DeskProjectSummary
 } from './types';
 
 export const SHORT_LINK_HOSTS: ReadonlySet<string> = new Set([
@@ -96,6 +97,7 @@ const BATCH_INPUT_KEYS = new Set([
   'text',
   'lines',
   'projectId',
+  'newProjectName',
   'dueDate',
   'vaultVideoId',
   'vaultVideoIds',
@@ -481,6 +483,7 @@ function isBridgeLike(value: unknown): value is DeskWindowBridge {
   const methodNames = [
     'snapshot',
     'getSnapshot',
+    'listProjectSummaries',
     'pickLocal',
     'listVaultVideos',
     'addBatch',
@@ -581,9 +584,36 @@ export function createDeskHomeClientFromBridge(bridge: DeskWindowBridge): DeskHo
       return raw;
     },
 
-    async pickLocal(): Promise<DeskPickLocalResult> {
+    async listProjectSummaries(): Promise<DeskProjectSummary[]> {
+      const raw = await callBridge(
+        bridge,
+        ['listProjectSummaries'],
+        DESK_IPC_CHANNELS.listProjectSummaries,
+        []
+      );
+      if (!Array.isArray(raw)) throw new Error('案头项目摘要格式无效');
+      return raw.flatMap((entry) => {
+        if (!isRecord(entry) || typeof entry.id !== 'string' || typeof entry.name !== 'string') {
+          return [];
+        }
+        return [
+          {
+            id: entry.id,
+            name: entry.name,
+            archivedAt: typeof entry.archivedAt === 'string' ? entry.archivedAt : null
+          }
+        ];
+      });
+    },
+
+    async pickLocal(options?: { mode?: 'files' | 'directory' }): Promise<DeskPickLocalResult> {
       try {
-        const raw = await callBridge(bridge, ['pickLocal'], DESK_IPC_CHANNELS.pickLocal, []);
+        const raw = await callBridge(
+          bridge,
+          ['pickLocal'],
+          DESK_IPC_CHANNELS.pickLocal,
+          options ? [options] : []
+        );
         if (!isRecord(raw) || typeof raw.ok !== 'boolean') {
           return {
             ok: false,
@@ -753,7 +783,9 @@ export function createDeskHomeClientFromBridge(bridge: DeskWindowBridge): DeskHo
         return {
           ok: false,
           error: normalizeErrorText(raw.error, '开始蒸馏失败'),
-          ...(isDeskErrorCode(raw.code) ? { code: raw.code } : {}),
+          ...(isDeskErrorCode(raw.code) || raw.code === 'YTDLP_MISSING'
+            ? { code: raw.code as DeskErrorCode }
+            : {}),
           ...(typeof raw.noteRelPath === 'string' ? { noteRelPath: raw.noteRelPath } : {}),
           ...(typeof raw.noteMissing === 'boolean' ? { noteMissing: raw.noteMissing } : {})
         };
@@ -766,6 +798,24 @@ export function createDeskHomeClientFromBridge(bridge: DeskWindowBridge): DeskHo
       }
     },
 
+    async moveItems(input) {
+      try {
+        return (await callBridge(bridge, ['moveItems'], 'desk:move-items', [input])) as Awaited<
+          ReturnType<NonNullable<DeskHomeClient['moveItems']>>
+        >;
+      } catch (error) {
+        return failure('INTERNAL_ERROR', normalizeErrorText(error));
+      }
+    },
+    async refreshTitle(input) {
+      try {
+        return (await callBridge(bridge, ['refreshTitle'], 'desk:refresh-title', [
+          input
+        ])) as Awaited<ReturnType<NonNullable<DeskHomeClient['refreshTitle']>>>;
+      } catch (error) {
+        return failure('INTERNAL_ERROR', normalizeErrorText(error));
+      }
+    },
     async openSource(itemId: string): Promise<DeskActionHookResult> {
       try {
         const raw = await callBridge(bridge, ['openSource'], DESK_IPC_CHANNELS.openSource, [
@@ -834,6 +884,9 @@ export interface InMemoryDeskTaskSeed {
 
 export interface InMemoryLocalPickSeed {
   fileName?: string;
+  relativeDir?: string | null;
+  rootName?: string;
+  files?: InMemoryLocalPickSeed[];
   title?: string;
   sha256?: string;
   bytes?: number;
@@ -931,6 +984,8 @@ function normalizeItemSeed(
   const noteConflict = seed.noteConflict ?? status === 'video_distilled_conflict';
   const completed = seed.completed ?? (status === 'todo_done' || status === 'video_distilled');
   return {
+    relativeDir: seed.relativeDir ?? null,
+    linkedTaskError: seed.linkedTaskError ?? null,
     id: seed.id,
     kind: seed.kind,
     title: seed.title,
@@ -1024,6 +1079,7 @@ interface PreparedCandidate {
   vaultRelPath: string | null;
   sha256: string | null;
   bytes: number | null;
+  relativeDir?: string | null;
   invalid?: {
     outcome: 'invalid' | 'needsVerification';
     reason: string;
@@ -1356,6 +1412,7 @@ export function createInMemoryDeskHomeClient(
       sourceUrl: input.sourceUrl,
       localPath: input.localPath,
       vaultRelPath: input.vaultRelPath,
+      relativeDir: null,
       sha256: input.sha256,
       bytes: input.bytes,
       taskId: input.taskId,
@@ -1364,13 +1421,14 @@ export function createInMemoryDeskHomeClient(
       distilledAt: input.distilledAt,
       todoDoneAt: null,
       dueDate: input.dueDate,
-      sortOrder: 0,
+      sortOrder: items.reduce((max, entry) => Math.max(max, entry.sortOrder), -1) + 1,
       hidden: input.hidden,
       claimId: input.claimId,
       createdAt: input.stamp,
       updatedAt: input.stamp,
       status: input.status,
       linkedTaskStatus: input.linkedTaskStatus,
+      linkedTaskError: null,
       completed: input.completed,
       noteMissing: input.noteMissing,
       noteConflict: input.noteConflict
@@ -1382,6 +1440,14 @@ export function createInMemoryDeskHomeClient(
   return {
     async getSnapshot(): Promise<StudyDeskSnapshot> {
       return buildSnapshot();
+    },
+
+    async listProjectSummaries(): Promise<DeskProjectSummary[]> {
+      return projects.map((project) => ({
+        id: project.id,
+        name: project.name,
+        archivedAt: project.archivedAt
+      }));
     },
 
     async pickLocal(): Promise<DeskPickLocalResult> {
@@ -1403,7 +1469,7 @@ export function createInMemoryDeskHomeClient(
         ok: true,
         canceled: false,
         token,
-        fileCount: 1,
+        fileCount: file.files?.length ?? 1,
         expiresAt: new Date(expiresAtMs).toISOString()
       };
     },
@@ -1451,6 +1517,7 @@ export function createInMemoryDeskHomeClient(
       if (!batchDue.ok) return emptyBatchResult(false, 'VALIDATION_FAILED', batchDue.error);
 
       const prepared: PreparedCandidate[] = [];
+      let localPicksRootName: string | null = null;
 
       const pushInvalid = (
         kind: DeskItemKind | null,
@@ -1615,20 +1682,24 @@ export function createInMemoryDeskHomeClient(
           );
           return;
         }
-        const fileName = issued.file.fileName ?? '本地视频.mp4';
-        const sha = (issued.file.sha256 ?? `mem-${token}`).toLowerCase();
-        prepared.push({
-          kind: 'local_video',
-          title: explicitTitle ?? issued.file.title ?? fileStem(fileName),
-          label: fileName,
-          dueDate: dueDate ?? null,
-          sourceKey: `local:sha256:${sha}`,
-          sourceUrl: null,
-          localPath: null,
-          vaultRelPath: null,
-          sha256: sha,
-          bytes: issued.file.bytes ?? 1024
-        });
+        localPicksRootName ||= issued.file.rootName ?? null;
+        for (const [fileIndex, file] of (issued.file.files ?? [issued.file]).entries()) {
+          const fileName = file.fileName ?? '本地视频.mp4';
+          const sha = (file.sha256 ?? `mem-${token}-${fileIndex}`).toLowerCase();
+          prepared.push({
+            kind: 'local_video',
+            title: explicitTitle ?? file.title ?? fileStem(fileName),
+            label: fileName,
+            dueDate: dueDate ?? null,
+            sourceKey: `local:sha256:${sha}`,
+            sourceUrl: null,
+            localPath: null,
+            vaultRelPath: null,
+            sha256: sha,
+            bytes: file.bytes ?? 1024,
+            relativeDir: file.relativeDir ?? null
+          });
+        }
       };
 
       if (input.entries !== undefined) {
@@ -1971,6 +2042,7 @@ export function createInMemoryDeskHomeClient(
           existing.bytes = candidate.bytes;
           existing.dueDate = effectiveDueDate;
           existing.hidden = false;
+          existing.sortOrder = items.reduce((max, entry) => Math.max(max, entry.sortOrder), -1) + 1;
           existing.updatedAt = stamp;
           if (activeTask) {
             applyTaskLink(existing, activeTask);
@@ -2025,6 +2097,7 @@ export function createInMemoryDeskHomeClient(
           noteConflict: false,
           stamp
         });
+        item.relativeDir = candidate.relativeDir ?? null;
         details.push(
           batchDetail(
             index,
@@ -2051,6 +2124,28 @@ export function createInMemoryDeskHomeClient(
         );
       }
 
+      const requestedProjectName =
+        typeof input.newProjectName === 'string' ? input.newProjectName.trim() : '';
+      const eligible = details
+        .filter(
+          (detail) =>
+            detail.itemId &&
+            (detail.outcome === 'added' ||
+              detail.outcome === 'linkedExisting' ||
+              detail.reason === 'restored_hidden_item')
+        )
+        .map((detail) => items.find((item) => item.id === detail.itemId))
+        .filter((item): item is StudyDeskItem => !!item);
+      const videos = eligible.filter((item) => item.kind !== 'todo');
+      if (!projectId && eligible.length && (requestedProjectName || videos.length > 3)) {
+        const stamp = now();
+        const name = requestedProjectName || localPicksRootName || '未命名项目';
+        const project = normalizeProjectSeed({ id: nextProjectId(), name }, projects.length, stamp);
+        projects.push(project);
+        (requestedProjectName ? eligible : videos).forEach((item) => {
+          item.projectId = project.id;
+        });
+      }
       return summarizeDetails(details);
     },
 
@@ -2308,6 +2403,23 @@ export function createInMemoryDeskHomeClient(
       return { ok: true, itemId: item.id, taskId: task.id, packId: null };
     },
 
+    async moveItems(input) {
+      const target = input.projectId ? findProject(input.projectId) : null;
+      if (input.projectId && (!target || target.archivedAt))
+        return failure('PROJECT_NOT_FOUND', '项目不存在或已归档');
+      const selected = input.itemIds.map((id) => visibleItemById(id));
+      if (!selected.length || selected.some((item) => !item))
+        return failure('ITEM_NOT_FOUND', '条目不存在');
+      selected.forEach((item) => {
+        if (item) item.projectId = input.projectId;
+      });
+      return { ok: true, moved: selected.length };
+    },
+    async refreshTitle(input) {
+      const item = visibleItemById(input.itemId);
+      if (!item || item.kind !== 'web_video') return failure('ITEM_NOT_FOUND', '网页视频不存在');
+      return { ok: true, queued: true };
+    },
     async openSource(itemId: string): Promise<DeskActionHookResult> {
       if (typeof itemId !== 'string' || !itemId.trim()) {
         return { ok: false, code: 'INVALID_INPUT', error: '缺少有效的条目 ID' };

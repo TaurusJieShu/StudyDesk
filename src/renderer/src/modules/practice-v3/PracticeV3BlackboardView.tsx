@@ -1,3 +1,4 @@
+import { PracticeV3Images } from './PracticeV3Images';
 import { useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import {
   QUESTION_TYPE_LABELS_V3,
@@ -409,22 +410,34 @@ export function PracticeV3BlackboardView(props: PracticeV3BlackboardViewProps): 
                           {question.topic ? ` · ${question.topic}` : ''}
                         </span>
                         <span className="pv3-board-card__spacer" />
-                        {resolved ? (
-                          <span className="pv3-status pv3-status--resolved">已解决</span>
-                        ) : (
-                          <button
-                            type="button"
-                            className="pv3-btn pv3-btn--small pv3-btn--resolve-card"
-                            disabled={busy}
-                            onClick={() => void onResolveCards([card.id])}
-                          >
-                            <PracticeV3CheckIcon size={13} />
-                            标为已解决
-                          </button>
-                        )}
+                        <span className="pv3-board-status-slot">
+                          {resolved ? (
+                            <span className="pv3-status pv3-status--resolved">已解决</span>
+                          ) : (
+                            <button
+                              type="button"
+                              className="pv3-btn pv3-btn--small pv3-btn--resolve-card"
+                              disabled={busy}
+                              onClick={() => void onResolveCards([card.id])}
+                            >
+                              <PracticeV3CheckIcon size={13} />
+                              标为已解决
+                            </button>
+                          )}
+                        </span>
                       </header>
 
                       <h2 className="pv3-board-card__stem">{question.stem}</h2>
+                      {!card.issueId &&
+                      attempt &&
+                      attempt.snapshot.contentRevision !== question.contentRevision ? (
+                        <p className="pv3-muted">
+                          作答来自旧版题面（版本 {attempt.snapshot.contentRevision}
+                          ），当前题面为版本 {question.contentRevision}
+                        </p>
+                      ) : null}
+                      <PracticeV3Images images={question.images} label="题目配图" />
+                      <PracticeV3Images images={attempt?.answerImages ?? []} label="手写图" />
 
                       {isChoice ? (
                         <ul className="pv3-board-options" aria-label="选项">

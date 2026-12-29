@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   assessVaultPublishRuns,
-  isActiveVaultPublishRun
+  isActiveVaultPublishRun,
+  isVaultWritePhaseRun
 } from '../../src/main/vaultPublishRunStatus';
 
 describe('active vault publishing runs', () => {
@@ -20,6 +21,79 @@ describe('active vault publishing runs', () => {
       isActiveVaultPublishRun(
         { taskId: 't', status: 'running', steps: [{ kind: 'write_vault', enabled: false }] },
         't'
+      )
+    ).toBe(false);
+  });
+});
+
+describe('isVaultWritePhaseRun — only a live write_vault step locks notes', () => {
+  const writeSteps = [
+    { kind: 'transcribe', enabled: true },
+    { kind: 'ai_draft', enabled: true },
+    { kind: 'write_vault', enabled: true }
+  ];
+
+  it('is true only while the live run is executing its write_vault step', () => {
+    expect(
+      isVaultWritePhaseRun(
+        {
+          taskId: 'task-1',
+          status: 'running',
+          currentStepIndex: 2,
+          steps: writeSteps,
+          stepRuns: [
+            { kind: 'transcribe', status: 'succeeded' },
+            { kind: 'ai_draft', status: 'succeeded' },
+            { kind: 'write_vault', status: 'running' }
+          ]
+        },
+        'task-1'
+      )
+    ).toBe(true);
+    // Transcribing/drafting is not writing the Vault.
+    expect(
+      isVaultWritePhaseRun(
+        {
+          taskId: 'task-1',
+          status: 'running',
+          currentStepIndex: 0,
+          steps: writeSteps,
+          stepRuns: [
+            { kind: 'transcribe', status: 'running' },
+            { kind: 'ai_draft', status: 'pending' },
+            { kind: 'write_vault', status: 'pending' }
+          ]
+        },
+        'task-1'
+      )
+    ).toBe(false);
+  });
+
+  it('ignores historical, terminal and other-task runs', () => {
+    for (const status of ['succeeded', 'failed', 'interrupted']) {
+      expect(
+        isVaultWritePhaseRun(
+          {
+            taskId: 'task-1',
+            status,
+            currentStepIndex: 2,
+            steps: writeSteps,
+            stepRuns: [{ kind: 'write_vault', status: 'succeeded' }]
+          },
+          'task-1'
+        )
+      ).toBe(false);
+    }
+    expect(
+      isVaultWritePhaseRun(
+        {
+          taskId: 'other-task',
+          status: 'running',
+          currentStepIndex: 2,
+          steps: writeSteps,
+          stepRuns: [{ kind: 'write_vault', status: 'running' }]
+        },
+        'task-1'
       )
     ).toBe(false);
   });

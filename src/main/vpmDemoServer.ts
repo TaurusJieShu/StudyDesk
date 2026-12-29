@@ -125,6 +125,8 @@ function demoTasksFromPacks(packs: PackManifest[]): DistillTask[] {
       segmentCount: manifest.counts.segments,
       durationSeconds: manifest.duration_s,
       coverageNote,
+      projectId: null,
+      archivedAt: null,
       error: null,
       createdAt: isoFromUnix(manifest.created),
       updatedAt: isoFromUnix(manifest.updated)

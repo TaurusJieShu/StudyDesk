@@ -1,5 +1,4 @@
-import { execFile } from 'node:child_process';
-import type { ChildProcess } from 'node:child_process';
+import { spawn } from 'node:child_process';
 
 export interface CommandRunOptions {
   timeoutMs: number;
@@ -47,87 +46,63 @@ export function runCommand(
       reject(new CommandError(command, 'aborted', '任务已取消，未启动子进程'));
       return;
     }
+    const executable = process.platform === 'win32' && /^(ffmpeg|ffprobe|yt-dlp)$/i.test(command)
+      ? `${command}.exe` : command;
+    const child = spawn(executable, args, {
+      detached: process.platform !== 'win32', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']
+    });
+    const maxBuffer = options.maxBuffer ?? 16 * 1024 * 1024;
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let failure: CommandFailureKind | null = null;
+    let detail = '';
+    let killTimer: NodeJS.Timeout | undefined;
     let settled = false;
-    let aborted = false;
-    let killTimer: NodeJS.Timeout | null = null;
-    let child: ChildProcess | null = null;
-    const cleanup = (): void => {
-      if (killTimer) {
-        clearTimeout(killTimer);
-        killTimer = null;
-      }
-      signal?.removeEventListener('abort', onAbort);
-    };
-    const onAbort = (): void => {
-      if (settled) return;
-      aborted = true;
+    const kill = (sig: NodeJS.Signals): void => {
       try {
-        child?.kill('SIGTERM');
-      } catch {
-        // process already gone
-      }
-      killTimer = setTimeout(() => {
-        try {
-          child?.kill('SIGKILL');
-        } catch {
-          // process already gone
-        }
-      }, 500);
+        if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, sig);
+        else child.kill(sig);
+      } catch { /* Already exited. */ }
+    };
+    const stop = (kind: CommandFailureKind, message: string): void => {
+      if (failure || settled) return;
+      failure = kind;
+      detail = message;
+      kill('SIGTERM');
+      killTimer = setTimeout(() => kill('SIGKILL'), 500);
       killTimer.unref?.();
     };
-    const executable =
-      process.platform === 'win32' && /^(ffmpeg|ffprobe|yt-dlp)$/i.test(command)
-        ? `${command}.exe`
-        : command;
-    child = execFile(
-      executable,
-      args,
-      {
-        timeout: options.timeoutMs,
-        maxBuffer: options.maxBuffer ?? 16 * 1024 * 1024,
-        encoding: 'utf8',
-        windowsHide: true
-      },
-      (error, stdout, stderr) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        if (!error) {
-          resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
-          return;
-        }
-        if (aborted || signal?.aborted) {
-          reject(new CommandError(command, 'aborted', '任务已取消，子进程已终止'));
-          return;
-        }
-        const errno = error as NodeJS.ErrnoException & { killed?: boolean };
-        const stderrText = String(stderr ?? '');
-        if (errno.code === 'ENOENT') {
-          reject(
-            new CommandError(command, 'not_found', `系统未找到 ${command}（未安装或不在 PATH 中）`)
-          );
-          return;
-        }
-        if (errno.killed) {
-          reject(
-            new CommandError(
-              command,
-              'timeout',
-              `超过 ${Math.max(1, Math.round(options.timeoutMs / 1000))}s 硬超时被终止`
-            )
-          );
-          return;
-        }
-        reject(
-          new CommandError(
-            command,
-            'failed',
-            tailText(stderrText.trim() || error.message, 500) || '命令以非零状态退出'
-          )
-        );
-      }
-    );
+    const onAbort = (): void => stop('aborted', '任务已取消，子进程已终止');
+    const timeout = setTimeout(() => stop('timeout', `超过 ${Math.max(1, Math.round(options.timeoutMs / 1000))}s 硬超时被终止`), options.timeoutMs);
+    const append = (target: Buffer[], chunk: Buffer, isStdout: boolean): void => {
+      if (isStdout) stdoutBytes += chunk.length;
+      else stderrBytes += chunk.length;
+      if ((isStdout ? stdoutBytes : stderrBytes) > maxBuffer) {
+        stop('failed', '命令输出超过缓冲区上限');
+      } else target.push(chunk);
+    };
+    child.stdout.on('data', (chunk: Buffer) => append(stdout, chunk, true));
+    child.stderr.on('data', (chunk: Buffer) => append(stderr, chunk, false));
+    child.on('error', (error: NodeJS.ErrnoException) => {
+      failure = error.code === 'ENOENT' ? 'not_found' : 'failed';
+      detail = error.code === 'ENOENT' ? `系统未找到 ${command}（未安装或不在 PATH 中）` : error.message;
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      if (killTimer) clearTimeout(killTimer);
+      signal?.removeEventListener('abort', onAbort);
+      const out = Buffer.concat(stdout).toString('utf8');
+      const err = Buffer.concat(stderr).toString('utf8');
+      if (failure) reject(new CommandError(command, failure, detail));
+      else if (code !== 0) reject(new CommandError(command, 'failed', tailText(err.trim() || `退出码 ${code}`, 500)));
+      else resolve({ stdout: out, stderr: err });
+    });
     signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) onAbort();
   });
 }
 

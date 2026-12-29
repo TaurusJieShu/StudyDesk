@@ -31,6 +31,11 @@ import type { ModuleSurfaceMode } from '../../../shared/modules';
 import type { OrganizeResult } from '../../../shared/organize';
 import { canonicalizeLessonUrl, formatLessonLabel, isSameLessonUrl } from '../../../shared/url';
 import { noteShortcutLabels } from '../../../shared/shortcutLabels';
+import {
+  formatShortcutLabel,
+  resolveNoteEditorShortcutCommand
+} from '../../../shared/shortcutRegistry';
+import { useEffectiveShortcuts } from '../features/shortcuts/effectiveShortcuts';
 import { AfterClassPanel } from './AfterClassPanel';
 import { CardItem } from './CardItem';
 import { EmptyState } from './EmptyState';
@@ -62,6 +67,7 @@ import {
   type LiveMarkdownEditorHandle
 } from './LiveMarkdownEditor';
 import { StableActionButton } from './StableActionButton';
+import { getCurrentPlaybackTimeSeconds } from '../features/studyDesk/playbackClockStore';
 import {
   DRAFT_RECOVERY_PREFIX,
   allocateClientSaveSeq,
@@ -386,11 +392,28 @@ export function NotesPanel({
 
   const audio = state?.audio;
   const playback = state?.playback;
+  const playbackRef = useRef(playback);
+  playbackRef.current = playback;
+  const readCurrentSeconds = useCallback(() => {
+    const current = playbackRef.current;
+    return current?.found ? Math.floor(getCurrentPlaybackTimeSeconds(current)) : 0;
+  }, []);
   const course = state?.course;
   const currentCourseUrl = course?.url ?? '';
   const currentCourseTitle = course?.title ?? '';
   // macOS: 随手记（⌘⇧T 插时刻 · ⌘V 贴图 · ⌘S 保存） · Windows/Linux uses Ctrl+ equivalents below.
-  const noteHints = useMemo(() => noteShortcutLabels(), []);
+  const effectiveShortcuts = useEffectiveShortcuts();
+  const noteHints = useMemo(() => {
+    const base = noteShortcutLabels();
+    const saveLabel = formatShortcutLabel(effectiveShortcuts['notes.saveNote']) || '未分配';
+    const tsLabel = formatShortcutLabel(effectiveShortcuts['notes.insertTimestamp']) || '未分配';
+    return {
+      ...base,
+      save: saveLabel,
+      insertTimestamp: tsLabel,
+      placeholder: `随手记（${tsLabel} 插时刻 · ${base.pasteImage} 贴图${saveLabel !== '未分配' ? ` · ${saveLabel} 保存` : ''}）`
+    };
+  }, [effectiveShortcuts]);
   const currentLessonKey = canonicalizeLessonUrl(currentCourseUrl);
   // Astra R1 P0-3: synchronously hide the previous lesson's Markdown the instant
   // `currentLessonKey` changes so Lesson A's text/refs can NEVER leak into Lesson B.
@@ -1256,9 +1279,60 @@ export function NotesPanel({
   };
 
   const insertCurrentTimestamp = (): void => {
-    const secs = playback?.found ? Math.floor(playback.currentTime) : 0;
+    const secs = readCurrentSeconds();
     insertSnippetIntoEditor(`[${formatAnchor(secs)}] `);
   };
+
+  const effectiveShortcutsRef = useRef(effectiveShortcuts);
+  const saveFnRef = useRef<(() => void) | null>(null);
+  const insertTsFnRef = useRef<(() => void) | null>(null);
+  insertTsFnRef.current = insertCurrentTimestamp;
+
+  useEffect(() => {
+    effectiveShortcutsRef.current = effectiveShortcuts;
+  }, [effectiveShortcuts]);
+  useEffect(() => {
+    saveFnRef.current = saveLessonMarkdownNow;
+  });
+
+  useEffect(() => {
+    const runCommand = (commandId: string): void => {
+      if (commandId === 'notes.saveNote') saveFnRef.current?.();
+      else if (commandId === 'notes.insertTimestamp') insertTsFnRef.current?.();
+      else if (commandId === 'notes.toggleSourceMode') setSourceMode((prev) => !prev);
+    };
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      if ((window as unknown as { __studydeskShortcutCapture?: boolean }).__studydeskShortcutCapture) return;
+      if (event.target instanceof Element && event.target.closest('.vault-module')) return;
+      const bindings = effectiveShortcutsRef.current;
+      const command = resolveNoteEditorShortcutCommand(
+        event,
+        {
+          save: bindings['notes.saveNote'],
+          timestamp: bindings['notes.insertTimestamp'],
+          toggleSource: bindings['notes.toggleSourceMode']
+        },
+        { disableTimestamp: false }
+      );
+      if (!command) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (command === 'save') runCommand('notes.saveNote');
+      else if (command === 'timestamp') runCommand('notes.insertTimestamp');
+      else runCommand('notes.toggleSourceMode');
+    };
+    const onCustomCommand = (event: Event): void => {
+      const commandId = (event as CustomEvent<{ commandId?: string }>).detail?.commandId;
+      if (commandId) runCommand(commandId);
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('studydesk:shortcut-command', onCustomCommand);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('studydesk:shortcut-command', onCustomCommand);
+    };
+  }, []);
 
   const handleInsertCardToMarkdown = (card: CardDto): void => {
     const lines: string[] = [];
@@ -1502,7 +1576,7 @@ export function NotesPanel({
     const targetDocEpoch = originOverride?.docEpoch ?? docEpochRef.current;
     const anchorSeconds =
       originOverride?.anchorSeconds ??
-      (playback?.found ? Math.max(0, Math.floor(playback.currentTime)) : 0);
+      readCurrentSeconds();
     if (!targetCourseUrl || !targetLessonKey) {
       onToast('error', '先打开一个媒体页，再把图片内嵌进伴看笔记');
       return false;
@@ -1607,7 +1681,7 @@ export function NotesPanel({
       docEpoch: docEpochRef.current,
       courseUrl: currentCourseUrl,
       courseTitle: currentCourseTitle,
-      anchorSeconds: playback?.found ? Math.max(0, Math.floor(playback.currentTime)) : 0
+      anchorSeconds: readCurrentSeconds()
     };
     setImageBusy(true);
     try {
@@ -1637,7 +1711,7 @@ export function NotesPanel({
       docEpoch: docEpochRef.current,
       courseUrl: currentCourseUrl,
       courseTitle: currentCourseTitle,
-      anchorSeconds: playback?.found ? Math.max(0, Math.floor(playback.currentTime)) : 0
+      anchorSeconds: readCurrentSeconds()
     };
     setImageBusy(true);
     try {
@@ -2064,7 +2138,7 @@ export function NotesPanel({
             type="button"
             onClick={() => setActiveModal('afterclass')}
             disabled={!hasAfterClassContent}
-            title={`打开「${scopeLabel}」素材整理：导出素材包、提示词或送入待蒸馏队列`}
+            title={`打开「${scopeLabel}」素材整理：导出素材包、提示词或送入蒸馏池`}
             aria-label="打开素材整理"
             data-testid="btn-promote-quick"
           >
@@ -2174,6 +2248,7 @@ export function NotesPanel({
             onSeek={onSeek}
             currentCourseUrl={currentCourseUrl}
             currentTimeSeconds={playback?.found ? playback.currentTime : 0}
+            getCurrentTimeSeconds={readCurrentSeconds}
             cardsById={cardsById}
             sourceMode={sourceMode}
             resetKey={currentLessonKey}
@@ -2835,7 +2910,7 @@ export function NotesPanel({
       >
         <div className="notes-afterclass-quick">
           <p className="notes-modal-hint">
-            把「{scopeLabel}」的手动摘录与笔记送入待蒸馏队列，或导出素材包与提示词：
+            把「{scopeLabel}」的手动摘录与笔记送入蒸馏池，或导出素材包与提示词：
           </p>
           <button
             type="button"
@@ -2845,7 +2920,7 @@ export function NotesPanel({
             data-testid="btn-promote-from-modal"
           >
             <DistillQueueIcon size={13} />
-            送入待蒸馏队列并前往整理
+            送入蒸馏池并前往整理
           </button>
         </div>
         <AfterClassPanel

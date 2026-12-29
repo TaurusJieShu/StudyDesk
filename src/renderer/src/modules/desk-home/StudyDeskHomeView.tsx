@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -11,8 +12,10 @@ import {
 import type { AppState } from '../../../../shared/ipc';
 import { isModuleVisible, type ModuleId, type OptionalModuleId } from '../../../../shared/modules';
 import type { PluginHealth } from '../../../../shared/plugin';
-import { desktopShortcutLabels } from '../../../../shared/shortcutLabels';
+import { desktopShortcutLabels, desktopSystemLabels } from '../../../../shared/shortcutLabels';
 import { analyzeIntakeText, isValidIsoDate, resolveWindowDeskHomeClient } from './client';
+import { getTopModalCount } from '../../ui/topModalStack';
+import { isImeKeyEvent } from '../../ui/TaskMaterialDrawer';
 import {
   CheckIcon,
   CloseIcon,
@@ -46,6 +49,10 @@ import {
   type StudyProjectProgress
 } from './types';
 import './desk-home.css';
+import {
+  restoreScrollTop,
+  type HomeSessionState
+} from '../../features/studyDesk/moduleSessionCache';
 
 export interface StudyDeskHomeViewProps {
   state: AppState | null;
@@ -71,6 +78,7 @@ export interface StudyDeskHomeViewProps {
   initialProjectId?: string | null;
   initialProjectsExpanded?: boolean;
   today?: string;
+  sessionCache?: { home?: HomeSessionState };
 }
 
 export const DESK_FILTERS: readonly { id: DeskFilter; label: string }[] = [
@@ -95,6 +103,209 @@ export const PROJECT_COLORS: readonly {
 ];
 
 export const MAX_VISIBLE_PROJECTS = 4;
+const INITIAL_GROUP_ROWS = 12;
+export const GROUP_PAGE_STEP = 24;
+export const DESK_REFRESH_MERGE_WINDOW_MS = 120;
+
+export interface DeskGroupNode {
+  key: string;
+  projectId: string;
+  path: string;
+  label: string;
+  fullTitle: string;
+  depth: number;
+  items: StudyDeskItem[];
+  directItems: StudyDeskItem[];
+  doneCount: number;
+  totalCount: number;
+  children: DeskGroupNode[];
+}
+
+export interface DeskGroupTreeIndex {
+  roots: DeskGroupNode[];
+  nodesByKey: Map<string, DeskGroupNode>;
+  nextVideoByGroupKey: Map<string, Map<string, StudyDeskItem>>;
+}
+
+export function buildDeskGroupTree(
+  filteredItems: readonly StudyDeskItem[]
+): DeskGroupTreeIndex {
+  const roots: DeskGroupNode[] = [];
+  const nodesByKey = new Map<string, DeskGroupNode>();
+  const nextVideoByGroupKey = new Map<string, Map<string, StudyDeskItem>>();
+  const byProject = new Map<string, StudyDeskItem[]>();
+  for (const item of filteredItems) {
+    const pid = item.projectId ?? '';
+    const list = byProject.get(pid);
+    if (list) list.push(item);
+    else byProject.set(pid, [item]);
+  }
+
+  for (const [projectId, projectItems] of byProject) {
+    const sorted = [...projectItems].sort((a, b) => a.sortOrder - b.sortOrder);
+    const label = sorted[0]?.projectName ?? '未归类';
+    const root: DeskGroupNode = {
+      key: `${projectId}:`,
+      projectId,
+      path: '',
+      label,
+      fullTitle: label,
+      depth: 0,
+      items: sorted,
+      directItems: [],
+      doneCount: sorted.filter((item) => item.completed).length,
+      totalCount: sorted.length,
+      children: []
+    };
+    nodesByKey.set(root.key, root);
+    roots.push(root);
+
+    const subtreeMap = new Map<string, StudyDeskItem[]>();
+    subtreeMap.set('', sorted);
+    for (const item of sorted) {
+      const parts = (item.relativeDir ?? '').split('/').filter(Boolean);
+      for (let depth = 0; depth <= parts.length; depth += 1) {
+        const pathKey = `${projectId}:${parts.slice(0, depth).join('/')}`;
+        let arr = subtreeMap.get(pathKey);
+        if (!arr) {
+          arr = [];
+          subtreeMap.set(pathKey, arr);
+        }
+        arr.push(item);
+      }
+    }
+
+    const populate = (node: DeskGroupNode): void => {
+      const nodeItems = subtreeMap.get(`${projectId}:${node.path}`) ?? [];
+      node.items = nodeItems;
+      node.doneCount = nodeItems.filter((item) => item.completed).length;
+      node.totalCount = nodeItems.length;
+      node.directItems = nodeItems.filter(
+        (item) =>
+          (item.relativeDir ?? '').split('/').filter(Boolean).length === node.depth
+      );
+      const nextMap = new Map<string, StudyDeskItem>();
+      const videos = node.directItems.filter((item) => item.kind !== 'todo');
+      videos.forEach((video, index) => {
+        const next = videos[index + 1];
+        if (next) nextMap.set(video.id, next);
+      });
+      nextVideoByGroupKey.set(node.key, nextMap);
+
+      const childParts = new Set<string>();
+      for (const item of nodeItems) {
+        const part = (item.relativeDir ?? '').split('/').filter(Boolean)[node.depth];
+        if (part) childParts.add(part);
+      }
+      for (const part of childParts) {
+        const childPath = node.path ? `${node.path}/${part}` : part;
+        const childKey = `${projectId}:${childPath}`;
+        let child = nodesByKey.get(childKey);
+        if (!child) {
+          child = {
+            key: childKey,
+            projectId,
+            path: childPath,
+            label: part,
+            fullTitle: `${label} / ${childPath}`,
+            depth: node.depth + 1,
+            items: [],
+            directItems: [],
+            doneCount: 0,
+            totalCount: 0,
+            children: []
+          };
+          nodesByKey.set(childKey, child);
+        }
+        node.children.push(child);
+      }
+      for (const child of node.children) populate(child);
+    };
+    populate(root);
+  }
+
+  return { roots, nodesByKey, nextVideoByGroupKey };
+}
+
+export function createDeskRefreshCoalescer<T>(options: {
+  fetch: () => Promise<T>;
+  apply: (snapshot: T) => void;
+  onError: (error: unknown, silent: boolean) => void;
+  windowMs?: number;
+  schedule?: (fn: () => void, ms: number) => unknown;
+  cancel?: (handle: unknown) => void;
+}): { request: (silent?: boolean, immediate?: boolean) => Promise<void>; dispose: () => void } {
+  const windowMs = options.windowMs ?? DESK_REFRESH_MERGE_WINDOW_MS;
+  const schedule = options.schedule ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
+  const cancel =
+    options.cancel ??
+    ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+  let inFlight = false;
+  let timer: unknown = null;
+  let disposed = false;
+  let pendingSilent = true;
+  let pendingWaiters: Array<() => void> = [];
+
+  const settleBatch = (list: Array<() => void>): void => {
+    for (const resolve of list) resolve();
+  };
+
+  const startBatch = async (): Promise<void> => {
+    inFlight = true;
+    const silent = pendingSilent;
+    const activeWaiters = pendingWaiters;
+    pendingSilent = true;
+    pendingWaiters = [];
+    try {
+      const next = await options.fetch();
+      if (disposed) return;
+      options.apply(next);
+    } catch (error) {
+      if (!disposed) options.onError(error, silent);
+    } finally {
+      inFlight = false;
+      settleBatch(activeWaiters);
+      if (!disposed && pendingWaiters.length > 0 && !timer) {
+        void startBatch();
+      }
+    }
+  };
+
+  const flushScheduled = (): void => {
+    timer = null;
+    if (disposed) return;
+    if (!inFlight) {
+      void startBatch();
+    }
+  };
+
+  const request = (silent = false, immediate = false): Promise<void> => {
+    if (disposed) return Promise.resolve();
+    const p = new Promise<void>((resolve) => {
+      pendingSilent = pendingSilent && silent;
+      pendingWaiters.push(resolve);
+    });
+    if (!inFlight && !timer) {
+      if (immediate) {
+        void startBatch();
+      } else {
+        timer = schedule(flushScheduled, windowMs);
+      }
+    }
+    return p;
+  };
+
+  return {
+    request,
+    dispose: () => {
+      disposed = true;
+      if (timer) cancel(timer);
+      timer = null;
+      settleBatch(pendingWaiters);
+      pendingWaiters = [];
+    }
+  };
+}
 
 export const BATCH_OUTCOME_LABELS: Readonly<Record<DeskBatchOutcome, string>> = {
   added: '新增',
@@ -237,35 +448,12 @@ export function resolveItemPrimaryAction(
       disabledReason: null
     };
   }
-  switch (item.status) {
-    case 'video_waiting':
-      return { kind: 'distill', label: '一键蒸馏', disabled: false, disabledReason: null };
-    case 'video_failed':
-    case 'video_cancelled':
-      return { kind: 'distill', label: '重新蒸馏', disabled: false, disabledReason: null };
-    case 'video_queued':
-    case 'video_preparing':
-    case 'video_ready_for_agent':
-      return { kind: 'open-source', label: '去学习', disabled: false, disabledReason: null };
-    case 'video_distilled':
-      return { kind: 'open-note', label: '看成品笔记', disabled: false, disabledReason: null };
-    case 'video_distilled_note_missing':
-      return {
-        kind: 'open-note',
-        label: '看成品笔记',
-        disabled: true,
-        disabledReason: '已蒸馏 · 笔记待找回'
-      };
-    case 'video_distilled_conflict':
-      return {
-        kind: 'open-note',
-        label: '看成品笔记',
-        disabled: true,
-        disabledReason: '已蒸馏 · 笔记待核对'
-      };
-    default:
-      return { kind: 'open-source', label: '去学习', disabled: false, disabledReason: null };
-  }
+  return {
+    kind: 'open-source',
+    label: item.kind === 'local_video' ? '打开播放' : '打开学习',
+    disabled: false,
+    disabledReason: null
+  };
 }
 
 export function projectColorHex(color: DeskProjectColor | null | undefined): string {
@@ -548,6 +736,18 @@ export function ProjectDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || event.defaultPrevented || isImeKeyEvent(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!busy) onClose();
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [busy, onClose]);
+
   const handleSubmit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault();
     if (busy) return;
@@ -727,6 +927,18 @@ export function ItemEditDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || event.defaultPrevented || isImeKeyEvent(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!busy) onClose();
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [busy, onClose]);
+
   const handleSubmit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault();
     if (busy) return;
@@ -868,8 +1080,15 @@ export function StudyDeskHomeView({
   initialFilter = 'open',
   initialProjectId = null,
   initialProjectsExpanded = false,
-  today
+  today,
+  sessionCache
 }: StudyDeskHomeViewProps): ReactElement {
+  const initialHomeCacheRef = useRef<HomeSessionState | undefined>(
+    !initialSnapshot ? sessionCache?.home : undefined
+  );
+  const homeCache = initialHomeCacheRef.current;
+  const initialSnapshotResolved =
+    initialSnapshot ?? (homeCache?.snapshot as StudyDeskSnapshot | undefined) ?? null;
   const baseId = useId();
   const listHeadingId = `${baseId}-list`;
   const projectsHeadingId = `${baseId}-projects`;
@@ -883,10 +1102,10 @@ export function StudyDeskHomeView({
   const continueTarget = useMemo(() => resolveContinueTarget(state), [state]);
 
   const [client, setClient] = useState<DeskHomeClient | null>(() => clientProp ?? null);
-  const [snapshot, setSnapshot] = useState<StudyDeskSnapshot | null>(initialSnapshot ?? null);
-  const snapshotRef = useRef<StudyDeskSnapshot | null>(initialSnapshot ?? null);
+  const [snapshot, setSnapshot] = useState<StudyDeskSnapshot | null>(initialSnapshotResolved);
+  const snapshotRef = useRef<StudyDeskSnapshot | null>(initialSnapshotResolved);
   const [loadState, setLoadState] = useState<ViewLoadState>(() =>
-    initialSnapshot
+    initialSnapshotResolved
       ? 'ready'
       : clientProp
         ? 'loading'
@@ -896,15 +1115,38 @@ export function StudyDeskHomeView({
   );
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  const [filter, setFilter] = useState<DeskFilter>(initialFilter);
-  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(initialProjectId);
-  const [showAllProjects, setShowAllProjects] = useState(initialProjectsExpanded);
+  const [filter, setFilter] = useState<DeskFilter>(homeCache?.filter ?? initialFilter);
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(
+    homeCache?.selectedProjectId ?? initialProjectId
+  );
+  const [showAllProjects, setShowAllProjects] = useState(
+    homeCache?.showAllProjects ?? initialProjectsExpanded
+  );
   const [highlightedItemId, setHighlightedItemId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [flash, setFlash] = useState<FlashMessage | null>(null);
 
   const [intakeText, setIntakeText] = useState('');
   const [intakeProjectId, setIntakeProjectId] = useState('');
+  const [newProjectName, setNewProjectName] = useState('');
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(
+    () => new Set(homeCache?.expandedGroups ?? [])
+  );
+  const [groupVisibleLimits, setGroupVisibleLimits] = useState<Record<string, number>>(
+    () => ({ ...(homeCache?.groupVisibleLimits ?? {}) })
+  );
+  const [selecting, setSelecting] = useState(false);
+  const [selectedItems, setSelectedItems] = useState<Set<string>>(new Set());
+  const [moveProjectId, setMoveProjectId] = useState('');
+  const [itemErrors, setItemErrors] = useState<Record<string, string>>({});
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const toggleSelection = (id: string): void =>
+    setSelectedItems((previous) => {
+      const next = new Set(previous);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
   const [pendingLocalTokens, setPendingLocalTokens] = useState<
     { token: string; fileCount: number }[]
   >([]);
@@ -927,6 +1169,43 @@ export function StudyDeskHomeView({
     | null
   >(null);
   const [itemEdit, setItemEdit] = useState<StudyDeskItem | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const scrollPortRef = useRef<HTMLDivElement | null>(null);
+  const scrollTopRef = useRef<number>(homeCache?.scrollTop ?? 0);
+  const latestHomeStateRef = useRef<HomeSessionState | null>(null);
+  latestHomeStateRef.current = {
+    filter,
+    selectedProjectId,
+    showAllProjects,
+    expandedGroups: [...expandedGroups],
+    groupVisibleLimits: { ...groupVisibleLimits },
+    scrollTop: scrollTopRef.current,
+    snapshot: snapshot ?? undefined
+  };
+
+  useLayoutEffect(() => {
+    if (!sessionCache || !homeCache) return;
+    const scrollEl = scrollPortRef.current;
+    const applyScroll = (): void => {
+      const target = homeCache.scrollTop;
+      if (scrollEl) restoreScrollTop(scrollEl, target);
+      scrollTopRef.current = target;
+    };
+    applyScroll();
+    const raf = window.requestAnimationFrame(applyScroll);
+    return () => window.cancelAnimationFrame(raf);
+  }, [homeCache, sessionCache]);
+
+  useEffect(() => {
+    return () => {
+      if (!sessionCache || !latestHomeStateRef.current) return;
+      const scrollEl = scrollPortRef.current;
+      sessionCache.home = {
+        ...latestHomeStateRef.current,
+        scrollTop: scrollEl ? scrollEl.scrollTop : scrollTopRef.current
+      };
+    };
+  }, [sessionCache]);
 
   const showFlash = useCallback((tone: FlashMessage['tone'], message: string): void => {
     setFlash({ tone, message });
@@ -950,23 +1229,63 @@ export function StudyDeskHomeView({
     }
   }, [clientProp]);
 
-  const refreshSnapshot = useCallback(async (): Promise<void> => {
-    if (!client) return;
-    try {
-      const next = await client.getSnapshot();
-      snapshotRef.current = next;
-      setSnapshot(next);
-      setLoadState('ready');
-      setLoadError(null);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : '读取案头失败';
-      if (snapshotRef.current) showFlash('error', message);
-      else {
-        setLoadError(message);
-        setLoadState('error');
-      }
+  const refreshCoalescerRef = useRef<ReturnType<typeof createDeskRefreshCoalescer<StudyDeskSnapshot>> | null>(null);
+  const refreshSnapshot = useCallback(
+    (silent = false, immediate = false): Promise<void> => {
+      if (!client || !refreshCoalescerRef.current) return Promise.resolve();
+      return refreshCoalescerRef.current.request(silent, immediate);
+    },
+    [client]
+  );
+
+  useEffect(() => {
+    if (!client) {
+      refreshCoalescerRef.current?.dispose();
+      refreshCoalescerRef.current = null;
+      return;
     }
+    const coalescer = createDeskRefreshCoalescer<StudyDeskSnapshot>({
+      fetch: () => client.getSnapshot(),
+      apply: (next) => {
+        snapshotRef.current = next;
+        setSnapshot(next);
+        setLoadState('ready');
+        setLoadError(null);
+      },
+      onError: (error, silent) => {
+        if (silent) return;
+        const message = error instanceof Error ? error.message : '读取案头失败';
+        if (snapshotRef.current) showFlash('error', message);
+        else {
+          setLoadError(message);
+          setLoadState('error');
+        }
+      }
+    });
+    refreshCoalescerRef.current = coalescer;
+    return () => {
+      coalescer.dispose();
+      if (refreshCoalescerRef.current === coalescer) refreshCoalescerRef.current = null;
+    };
   }, [client, showFlash]);
+
+  const toggleGroup = (key: string, expanded: boolean): void => {
+    setExpandedGroups((previous) => {
+      const next = new Set(previous);
+      if (expanded) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+    if (expanded) {
+      setGroupVisibleLimits((previous) => {
+        const next = { ...previous };
+        delete next[key];
+        return next;
+      });
+    } else {
+      void refreshSnapshot(true, true);
+    }
+  };
 
   useEffect(() => {
     if (!client) return;
@@ -1043,28 +1362,46 @@ export function StudyDeskHomeView({
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || event.defaultPrevented || isImeKeyEvent(event)) return;
       if (itemMenu) {
+        event.preventDefault();
+        event.stopPropagation();
         setItemMenu(null);
         return;
       }
       if (projectMenuId) {
+        event.preventDefault();
+        event.stopPropagation();
         setProjectMenuId(null);
         return;
       }
       if (vaultOpen) {
+        event.preventDefault();
+        event.stopPropagation();
         setVaultOpen(false);
         return;
       }
-      if (projectDialog) {
-        setProjectDialog(null);
-        return;
+      const upperOpen =
+        getTopModalCount() > 0 ||
+        projectDialog !== null ||
+        itemEdit !== null ||
+        (typeof document !== 'undefined' &&
+          typeof document.querySelector === 'function' &&
+          Boolean(
+            document.querySelector(
+              '[role="dialog"][aria-modal="true"], [role="alertdialog"], [data-top-modal="true"]'
+            )
+          ));
+      if (upperOpen) return;
+      if (selecting) {
+        event.preventDefault();
+        setSelectedItems(new Set());
+        setSelecting(false);
       }
-      if (itemEdit) setItemEdit(null);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [itemMenu, projectMenuId, vaultOpen, projectDialog, itemEdit]);
+  }, [itemMenu, projectMenuId, vaultOpen, projectDialog, itemEdit, selecting]);
 
   useEffect(() => {
     if (!highlightedItemId || typeof window === 'undefined') return;
@@ -1085,6 +1422,10 @@ export function StudyDeskHomeView({
           })
         : [],
     [snapshot, filter, selectedProjectId, currentToday]
+  );
+  const deskGroupTree = useMemo(
+    () => buildDeskGroupTree(filteredItems),
+    [filteredItems]
   );
   const timelineScale = useMemo(() => projectTimelineScale(activeProjects), [activeProjects]);
   const visibleProjects = showAllProjects
@@ -1129,6 +1470,45 @@ export function StudyDeskHomeView({
           setFilter('all');
           setSelectedProjectId(null);
         }
+      }
+      if (target) {
+        const prefix = target.projectId ?? '';
+        const parts = (target.relativeDir ?? '').split('/').filter(Boolean);
+        const groupKey = `${prefix}:${parts.join('/')}`;
+        const precedingRows = current?.items.filter(
+          (item) =>
+            item.projectId === target.projectId &&
+            item.relativeDir === target.relativeDir &&
+            item.id !== target.id &&
+            item.sortOrder <= target.sortOrder
+        );
+        if (precedingRows && precedingRows.length >= INITIAL_GROUP_ROWS) {
+          const orderedDirect = current?.items
+            .filter(
+              (item) =>
+                (item.projectId ?? '') === prefix &&
+                item.relativeDir === target.relativeDir
+            )
+            .sort((a, b) => a.sortOrder - b.sortOrder);
+          const targetIdx = orderedDirect ? orderedDirect.findIndex((item) => item.id === target.id) : -1;
+          const needed =
+            targetIdx >= 0
+              ? Math.max(
+                  INITIAL_GROUP_ROWS,
+                  Math.ceil((targetIdx + 1) / GROUP_PAGE_STEP) * GROUP_PAGE_STEP
+                )
+              : GROUP_PAGE_STEP + INITIAL_GROUP_ROWS;
+          setGroupVisibleLimits((previous) => ({
+            ...previous,
+            [groupKey]: Math.max(previous[groupKey] ?? INITIAL_GROUP_ROWS, needed)
+          }));
+        }
+        setExpandedGroups((previous) => {
+          const next = new Set(previous);
+          next.add(`${prefix}:`);
+          parts.forEach((_, index) => next.add(`${prefix}:${parts.slice(0, index + 1).join('/')}`));
+          return next;
+        });
       }
       setItemMenu(null);
       setHighlightedItemId(itemId);
@@ -1212,6 +1592,11 @@ export function StudyDeskHomeView({
       if (!result.ok) showFlash('error', result.error);
       return;
     }
+  };
+
+  const handleDistill = async (item: StudyDeskItem): Promise<void> => {
+    if (busyId) return;
+    setItemMenu(null);
     const activeClient = requireClient();
     if (!activeClient) return;
     setBusyId(item.id);
@@ -1234,22 +1619,34 @@ export function StudyDeskHomeView({
           showFlash('error', result.error ?? '开始蒸馏失败');
         }
       } else {
+        setItemErrors((previous) => ({
+          ...previous,
+          [item.id]:
+            String(result.code) === 'YTDLP_MISSING'
+              ? '未安装 yt-dlp'
+              : (result.error ?? '开始蒸馏失败')
+        }));
         showFlash('error', result.error ?? '开始蒸馏失败');
       }
       return;
     }
+    setItemErrors((previous) => {
+      const next = { ...previous };
+      delete next[item.id];
+      return next;
+    });
     await refreshSnapshot();
     showFlash('info', result.reused ? '已挂接已有蒸馏任务' : '已开始蒸馏');
     if (result.taskId) onOpenDistillTask?.(result.taskId);
   };
 
-  const handlePickLocal = async (): Promise<void> => {
+  const handlePickLocal = async (mode: 'files' | 'directory'): Promise<void> => {
     if (pickingLocal) return;
     const activeClient = requireClient();
     if (!activeClient) return;
     setIntakeError(null);
     setPickingLocal(true);
-    const result = await activeClient.pickLocal();
+    const result = await activeClient.pickLocal({ mode });
     setPickingLocal(false);
     if (!result.ok) {
       if (result.canceled) return;
@@ -1317,7 +1714,14 @@ export function StudyDeskHomeView({
     setFlash(null);
     const input: DeskBatchAddInput = {};
     if (text) input.text = text;
-    if (intakeProjectId) input.projectId = intakeProjectId;
+    if (intakeProjectId === '__new__') {
+      if (!newProjectName.trim()) {
+        setIntakeBusy(false);
+        setIntakeError('请输入项目名');
+        return;
+      }
+      input.newProjectName = newProjectName.trim();
+    } else if (intakeProjectId) input.projectId = intakeProjectId;
     if (pendingLocalTokens.length > 0) {
       input.localPickTokens = pendingLocalTokens.map((entry) => entry.token);
     }
@@ -1332,6 +1736,8 @@ export function StudyDeskHomeView({
       return;
     }
     setIntakeText('');
+    setNewProjectName('');
+    setIntakeProjectId('');
     setPendingLocalTokens([]);
     setPendingVaultVideos([]);
     setVaultOpen(false);
@@ -1499,8 +1905,22 @@ export function StudyDeskHomeView({
           }}
           disabled={intakeBusy}
         />
-        <div className="sdh-intake-foot">
-          {inlineInvalidLines.length > 0 ? (
+        <div
+          className="sdh-intake-foot"
+          title={
+            intakeError ??
+            (inlineInvalidLines.length
+              ? inlineInvalidLines
+                  .map((line) => `第 ${line.lineNumber} 行：${line.message ?? '链接格式无效'}`)
+                  .join('\n')
+              : undefined)
+          }
+        >
+          {intakeError ? (
+            <p className="sdh-intake-error" role="alert">
+              {intakeError}
+            </p>
+          ) : inlineInvalidLines.length > 0 ? (
             <ul className="sdh-intake-errors" role="alert">
               {inlineInvalidLines.slice(0, 3).map((line) => (
                 <li key={`${line.lineNumber}-${line.raw}`}>
@@ -1517,14 +1937,9 @@ export function StudyDeskHomeView({
             </p>
           ) : (
             <p className="sdh-intake-summary sdh-intake-summary--quiet">
-              多行粘贴会自动拆成视频与待办；短链请替换为完整链接。
+              多行粘贴会自动拆成视频与待办；未选项目且新增视频超过 3 条时自动建项目。
             </p>
           )}
-          {intakeError ? (
-            <p className="sdh-intake-error" role="alert">
-              {intakeError}
-            </p>
-          ) : null}
         </div>
         <div className="sdh-intake-controls">
           <div className="sdh-intake-picks">
@@ -1536,22 +1951,45 @@ export function StudyDeskHomeView({
               disabled={intakeBusy}
             >
               <option value="">归属项目：未归类</option>
+              <option value="__new__">新建项目…</option>
               {activeForSelect.map((project) => (
                 <option key={project.id} value={project.id}>
                   归属项目：{project.name}
                 </option>
               ))}
             </select>
+            {intakeProjectId === '__new__' ? (
+              <div className="sdh-new-project-popover" role="dialog" aria-label="新建项目">
+                <label>
+                  新项目名称
+                  <input
+                    className="sdh-select"
+                    aria-label="新项目名称"
+                    placeholder="输入项目名"
+                    value={newProjectName}
+                    onChange={(event) => setNewProjectName(event.target.value)}
+                  />
+                </label>
+              </div>
+            ) : null}
             <button
               type="button"
               className="sdh-btn sdh-btn--quiet sdh-pick-btn"
-              onClick={() => void handlePickLocal()}
+              onClick={() => void handlePickLocal('files')}
               disabled={intakeBusy || pickingLocal}
               data-testid="desk-pick-local"
               title="调用系统文件选择器；仅传递一次性令牌"
             >
               <LocalVideoIcon size={15} />
-              <span>{pickingLocal ? '选择中…' : '本机视频'}</span>
+              <span>{pickingLocal ? '选择中…' : '选择视频（多选）'}</span>
+            </button>
+            <button
+              type="button"
+              className="sdh-btn sdh-btn--quiet sdh-pick-btn"
+              disabled={intakeBusy || pickingLocal}
+              onClick={() => void handlePickLocal('directory')}
+            >
+              选择文件夹（递归导入）
             </button>
             <div className="sdh-vault-pick" data-sdh-float-root>
               <button
@@ -1626,31 +2064,35 @@ export function StudyDeskHomeView({
                 </div>
               ) : null}
             </div>
-            {pendingLocalTokens.length > 0 ? (
-              <span className="sdh-pick-chip">
-                本机视频 · {pendingLocalTokens.reduce((sum, entry) => sum + entry.fileCount, 0)}
-                <button
-                  type="button"
-                  className="sdh-chip-remove"
-                  aria-label="移除已选本机视频"
-                  onClick={() => setPendingLocalTokens([])}
-                >
-                  <CloseIcon size={11} />
-                </button>
-              </span>
-            ) : null}
-            {pendingVaultVideos.length > 0 ? (
-              <span className="sdh-pick-chip">
-                Vault · {pendingVaultVideos.length}
-                <button
-                  type="button"
-                  className="sdh-chip-remove"
-                  aria-label="移除已选 Vault 视频"
-                  onClick={() => setPendingVaultVideos([])}
-                >
-                  <CloseIcon size={11} />
-                </button>
-              </span>
+            {pendingLocalTokens.length > 0 || pendingVaultVideos.length > 0 ? (
+              <div className="sdh-pick-summary" aria-label="已选择的视频">
+                {pendingLocalTokens.length > 0 ? (
+                  <span className="sdh-pick-chip">
+                    本机视频 · {pendingLocalTokens.reduce((sum, entry) => sum + entry.fileCount, 0)}
+                    <button
+                      type="button"
+                      className="sdh-chip-remove"
+                      aria-label="移除已选本机视频"
+                      onClick={() => setPendingLocalTokens([])}
+                    >
+                      <CloseIcon size={11} />
+                    </button>
+                  </span>
+                ) : null}
+                {pendingVaultVideos.length > 0 ? (
+                  <span className="sdh-pick-chip">
+                    Vault · {pendingVaultVideos.length}
+                    <button
+                      type="button"
+                      className="sdh-chip-remove"
+                      aria-label="移除已选 Vault 视频"
+                      onClick={() => setPendingVaultVideos([])}
+                    >
+                      <CloseIcon size={11} />
+                    </button>
+                  </span>
+                ) : null}
+              </div>
             ) : null}
           </div>
           <button
@@ -1707,24 +2149,47 @@ export function StudyDeskHomeView({
     );
   };
 
-  const renderItemRow = (item: StudyDeskItem): ReactElement => {
+  const renderItemRow = (item: StudyDeskItem, nextVideo?: StudyDeskItem): ReactElement => {
     const status = describeItemStatus(item, currentToday);
     const primary = resolveItemPrimaryAction(item);
     const menuOpen = itemMenu?.itemId === item.id;
     const highlighted = highlightedItemId === item.id;
     const busy = busyId === item.id;
+    const rawItemError = itemErrors[item.id] ?? item.linkedTaskError;
+    const itemError = rawItemError
+      ?.replace(/https?:\/\/[^\s]+/g, '[链接]')
+      .replace(/(?:[A-Za-z]:\\|\/)(?:[^\s:]+[\\/])+[^\s:]*/g, '[路径]');
+    const isMissingTool =
+      !!itemError && /yt-dlp/i.test(itemError) && /未安装|not found|missing/i.test(itemError);
     const isTodoDone = item.kind === 'todo' && (item.completed || item.status === 'todo_done');
     return (
       <li
         key={item.id}
-        className={`sdh-item${highlighted ? ' is-highlighted' : ''}`}
+        className={`sdh-item${highlighted ? ' is-highlighted' : ''}${selecting ? ' is-selecting' : ''}`}
         data-item-id={item.id}
         data-kind={item.kind}
         data-status={item.status}
         data-highlighted={highlighted ? 'true' : undefined}
+        onClick={() => {
+          if (selecting) toggleSelection(item.id);
+        }}
       >
         <div className="sdh-item-row">
-          {item.kind === 'todo' ? (
+          {selecting ? (
+            <button
+              type="button"
+              role="checkbox"
+              aria-label={`选择：${item.title}`}
+              aria-checked={selectedItems.has(item.id)}
+              className={`sdh-check${selectedItems.has(item.id) ? ' is-checked' : ''}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                toggleSelection(item.id);
+              }}
+            >
+              {selectedItems.has(item.id) ? <CheckIcon size={13} /> : null}
+            </button>
+          ) : item.kind === 'todo' ? (
             <button
               type="button"
               role="checkbox"
@@ -1732,7 +2197,10 @@ export function StudyDeskHomeView({
               aria-label={item.completed ? `恢复待办：${item.title}` : `完成待办：${item.title}`}
               className={`sdh-check${item.completed ? ' is-checked' : ''}`}
               disabled={busy}
-              onClick={() => void toggleTodo(item)}
+              onClick={(event) => {
+                event.stopPropagation();
+                void toggleTodo(item);
+              }}
               data-sdh-slot="type"
               data-sdh-primary-action="toggle"
             >
@@ -1749,13 +2217,22 @@ export function StudyDeskHomeView({
           )}
           <div className="sdh-item-body">
             <div className="sdh-item-line">
-              <span
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (selecting) toggleSelection(item.id);
+                  else void handlePrimaryAction(item);
+                }}
+                disabled={!!busyId && !selecting}
                 className={`sdh-item-title${isTodoDone ? ' is-done' : ''}`}
-                title={item.title}
+                title={[item.title, item.sourceUrl ? item.sourceUrl.split(/[?#]/)[0] : null]
+                  .filter(Boolean)
+                  .join('\n')}
                 data-sdh-slot="title"
               >
                 {item.title}
-              </span>
+              </button>
               {item.projectName ? (
                 <span
                   className="sdh-item-project"
@@ -1777,24 +2254,73 @@ export function StudyDeskHomeView({
                 data-sdh-slot="status"
                 data-tone={status.tone}
               >
-                {status.label}
+                {itemError ? '蒸馏失败' : status.label}
               </span>
+              {itemError ? (
+                <span
+                  className="sdh-item-error"
+                  title={itemError.replace(/https?:\/\/[^\s]+/g, '[链接]')}
+                >
+                  {isMissingTool
+                    ? '未安装 yt-dlp'
+                    : itemError.replace(/https?:\/\/[^\s]+/g, '[链接]')}
+                </span>
+              ) : null}
+              {isMissingTool ? (
+                <>
+                  <button
+                    type="button"
+                    className="sdh-error-action"
+                    disabled={selecting}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void navigator.clipboard
+                        .writeText(desktopSystemLabels().ytDlp)
+                        .then(() => {
+                          setCopiedId(item.id);
+                          window.setTimeout(() => setCopiedId(null), 2000);
+                        })
+                        .catch(() => showFlash('error', '复制失败'));
+                    }}
+                  >
+                    {copiedId === item.id ? '已复制' : '复制安装命令'}
+                  </button>
+                  <button
+                    type="button"
+                    className="sdh-error-action"
+                    disabled={selecting}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void handlePrimaryAction(item);
+                    }}
+                  >
+                    学习台打开
+                  </button>
+                </>
+              ) : null}
             </div>
           </div>
           {item.kind !== 'todo' ? (
             <button
               type="button"
               className={`sdh-btn sdh-btn--sm sdh-primary-action sdh-primary-action--${primary.kind}`}
-              disabled={primary.disabled || busy}
+              disabled={primary.disabled || !!busyId || selecting}
               title={primary.disabled ? (primary.disabledReason ?? undefined) : undefined}
-              onClick={() => void handlePrimaryAction(item)}
+              onClick={(event) => {
+                event.stopPropagation();
+                void handlePrimaryAction(item);
+              }}
               data-sdh-slot="primary"
               data-sdh-primary-action={primary.kind}
             >
               {primary.label}
             </button>
           ) : null}
-          <div className="sdh-item-more" data-sdh-float-root>
+          <div
+            className="sdh-item-more"
+            data-sdh-float-root
+            onClick={(event) => event.stopPropagation()}
+          >
             <button
               type="button"
               className="sdh-icon-btn sdh-item-more-btn"
@@ -1808,7 +2334,7 @@ export function StudyDeskHomeView({
                   current?.itemId === item.id ? null : { itemId: item.id, mode: 'main' }
                 );
               }}
-              disabled={busy}
+              disabled={!!busyId || selecting}
             >
               <MoreIcon size={16} />
             </button>
@@ -1845,6 +2371,62 @@ export function StudyDeskHomeView({
                   </>
                 ) : (
                   <>
+                    {item.kind !== 'todo' ? (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="sdh-menu-item"
+                          onClick={() => void handleDistill(item)}
+                        >
+                          {item.status === 'video_failed' || item.status === 'video_cancelled'
+                            ? '重新蒸馏'
+                            : '一键蒸馏'}
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="sdh-menu-item"
+                          disabled={!item.noteRelPath || item.noteMissing || item.noteConflict}
+                          onClick={() => {
+                            setItemMenu(null);
+                            void openNoteForItem(item);
+                          }}
+                        >
+                          查看笔记
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="sdh-menu-item"
+                          disabled={!nextVideo}
+                          onClick={() => {
+                            setItemMenu(null);
+                            if (nextVideo) void handlePrimaryAction(nextVideo);
+                          }}
+                        >
+                          下一条
+                        </button>
+                        {item.kind === 'web_video' ? (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="sdh-menu-item"
+                            onClick={() => {
+                              setItemMenu(null);
+                              if (client?.refreshTitle)
+                                void client.refreshTitle({ itemId: item.id }).then((result) => {
+                                  if (!result.ok) showFlash('error', result.error);
+                                  else showFlash('info', '已请求刷新标题');
+                                });
+                              else showFlash('error', '标题刷新服务尚未就绪');
+                            }}
+                          >
+                            刷新标题
+                          </button>
+                        ) : null}
+                      </>
+                    ) : null}
                     <button
                       type="button"
                       role="menuitem"
@@ -1888,13 +2470,144 @@ export function StudyDeskHomeView({
         <h2 id={listHeadingId} className="sdh-pane-title">
           案头清单
         </h2>
+        <button
+          type="button"
+          className="sdh-btn sdh-btn--xs sdh-btn--quiet sdh-select-mode"
+          aria-pressed={selecting}
+          onClick={() => {
+            setItemMenu(null);
+            setSelecting(!selecting);
+            setSelectedItems(new Set());
+          }}
+        >
+          {selecting ? '取消多选' : '多选'}
+        </button>
       </div>
-      {renderFilterBar()}
-      {renderProjectFilter()}
+      <div className="sdh-list-tools">
+        {renderFilterBar()}
+        {renderProjectFilter()}
+      </div>
+      {selecting ? (
+        <div className="sdh-selection-bar" role="region" aria-label="批量归组">
+          <span>已选择 {selectedItems.size} 条</span>
+          <select
+            className="sdh-select"
+            aria-label="目标项目"
+            value={moveProjectId}
+            onChange={(event) => setMoveProjectId(event.target.value)}
+          >
+            <option value="">未归类</option>
+            {activeForSelect.map((project) => (
+              <option key={project.id} value={project.id}>
+                {project.name}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="sdh-btn sdh-btn--xs sdh-btn--quiet"
+            disabled={!selectedItems.size || !!busyId}
+            onClick={() => {
+              if (!client?.moveItems) {
+                showFlash('error', '批量归组服务尚未就绪');
+                return;
+              }
+              setBusyId('move');
+              void client
+                .moveItems({ itemIds: [...selectedItems], projectId: moveProjectId || null })
+                .then(async (result) => {
+                  if (!result.ok) showFlash('error', result.error);
+                  else {
+                    setSelectedItems(new Set());
+                    setSelecting(false);
+                    await refreshSnapshot();
+                  }
+                })
+                .finally(() => setBusyId(null));
+            }}
+          >
+            移入项目
+          </button>
+        </div>
+      ) : null}
       {filteredItems.length > 0 ? (
-        <ul className="sdh-items" data-testid="desk-item-list">
-          {filteredItems.map((item) => renderItemRow(item))}
-        </ul>
+        <div className="sdh-groups" data-testid="desk-item-list">
+          {deskGroupTree.roots.map(function renderGroup(node: DeskGroupNode): ReactElement {
+            const key = node.key;
+            const expanded = expandedGroups.has(key);
+            const limit = groupVisibleLimits[key] ?? INITIAL_GROUP_ROWS;
+            const direct = node.directItems;
+            const visibleRows = direct.slice(0, limit);
+            const remainingRows = Math.max(0, direct.length - visibleRows.length);
+            const nextMap = deskGroupTree.nextVideoByGroupKey.get(key);
+            return (
+              <div className="sdh-group" key={key}>
+                <button
+                  type="button"
+                  className="sdh-group-head"
+                  aria-expanded={expanded}
+                  title={node.fullTitle}
+                  onClick={() => toggleGroup(key, expanded)}
+                >
+                  <span className="sdh-group-label" title={node.fullTitle}>
+                    <span
+                      className={`sdh-group-chevron${expanded ? ' is-expanded' : ''}`}
+                      aria-hidden="true"
+                    >
+                      <svg
+                        viewBox="0 0 16 16"
+                        width="13"
+                        height="13"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.7"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path d="M6 3.5 10.5 8 6 12.5" />
+                      </svg>
+                    </span>
+                    <span className="sdh-group-name" title={node.label}>
+                      {node.label}
+                    </span>
+                  </span>
+                  <span className="sdh-group-count">
+                    {node.doneCount}/{node.totalCount}
+                  </span>
+                </button>
+                {expanded ? (
+                  <div className="sdh-group-content">
+                    {visibleRows.length > 0 ? (
+                      <ul className="sdh-items">
+                        {visibleRows.map((item) =>
+                          renderItemRow(
+                            item,
+                            item.kind === 'todo' ? undefined : nextMap?.get(item.id)
+                          )
+                        )}
+                      </ul>
+                    ) : null}
+                    {node.children.map((child) => renderGroup(child))}
+                    {remainingRows > 0 ? (
+                      <button
+                        type="button"
+                        className="sdh-group-more"
+                        onClick={() =>
+                          setGroupVisibleLimits((previous) => ({
+                            ...previous,
+                            [key]: (previous[key] ?? INITIAL_GROUP_ROWS) + GROUP_PAGE_STEP
+                          }))
+                        }
+                      >
+                        展开其余 {remainingRows} 条
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
       ) : (
         <div className="sdh-empty" data-testid="desk-list-empty">
           <p className="sdh-empty-title">
@@ -2085,21 +2798,22 @@ export function StudyDeskHomeView({
         <div className="sdh-empty sdh-empty--projects" data-testid="desk-projects-empty">
           <p className="sdh-empty-title">还没有项目</p>
           <p className="sdh-empty-copy">用一个项目，把相关的视频与待办收在一起。</p>
-          <button
-            type="button"
-            className="sdh-btn sdh-btn--xs sdh-btn--quiet"
-            onClick={() => setProjectDialog({ mode: 'create' })}
-          >
-            新建项目
-          </button>
         </div>
       )}
     </aside>
   );
 
   return (
-    <div className="sdh-root" data-testid="studydesk-home">
-      <div className="sdh-scroll">
+    <div ref={rootRef} className="sdh-root" data-testid="studydesk-home">
+      <div
+        ref={(node) => {
+          scrollPortRef.current = node;
+        }}
+        className="sdh-scroll"
+        onScroll={(event) => {
+          scrollTopRef.current = event.currentTarget.scrollTop;
+        }}
+      >
         <div className="sdh-page">
           <header className="sdh-header">
             <h1 className="sdh-title" data-testid="desk-page-title">
@@ -2162,7 +2876,7 @@ export function StudyDeskHomeView({
               </button>
               <span aria-hidden="true">·</span>
               <button type="button" onClick={() => onNavigate?.('tasks')}>
-                待蒸馏
+                蒸馏池
               </button>
               <span aria-hidden="true">·</span>
               <button type="button" onClick={() => onNavigate?.('vault')}>

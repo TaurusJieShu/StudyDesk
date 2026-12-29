@@ -1,3 +1,4 @@
+import { desktopSystemLabels } from '../../../../../shared/shortcutLabels';
 import {
   useEffect,
   useRef,
@@ -428,7 +429,7 @@ function FastCaptureDialog({
               快速录入错题
             </h2>
             <p className="practice-v2__modal-subtitle">
-              题干与参考答案优先 · 当前输入区 ⌘V 可贴 PNG/JPEG 截图
+              题干与参考答案优先 · 当前输入区 {desktopSystemLabels().paste} 可贴 PNG/JPEG 截图
             </p>
           </div>
           <button
@@ -647,7 +648,7 @@ function FastCaptureDialog({
         </form>
 
         <footer className="practice-v2__modal-foot">
-          <span className="practice-v2__hint-row">⌘↵ 保存 · ⌘⇧↵ 保存并继续</span>
+          <span className="practice-v2__hint-row">{desktopSystemLabels().save} 保存 · {desktopSystemLabels().saveContinue} 保存并继续</span>
           <div className="practice-v2__modal-actions">
             <button className="practice-v2__btn" type="button" onClick={onClose} disabled={busy}>
               取消
@@ -660,7 +661,7 @@ function FastCaptureDialog({
               aria-busy={saveMode === 'continue'}
               data-testid="practice-v2-capture-save-continue"
             >
-              {saveMode === 'continue' ? '保存中…' : '保存并继续 ⌘⇧↵'}
+              {saveMode === 'continue' ? '保存中…' : `保存并继续 ${desktopSystemLabels().saveContinue}`}
             </button>
             <button
               className="practice-v2__btn practice-v2__btn--primary practice-v2__btn--fixed-save"
@@ -670,7 +671,7 @@ function FastCaptureDialog({
               aria-busy={saveMode === 'close'}
               data-testid="practice-v2-capture-save"
             >
-              {saveMode === 'close' ? '保存中…' : '保存 ⌘↵'}
+              {saveMode === 'close' ? '保存中…' : `保存 ${desktopSystemLabels().save}`}
             </button>
           </div>
         </footer>

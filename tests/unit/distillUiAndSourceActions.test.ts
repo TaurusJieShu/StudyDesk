@@ -11,7 +11,12 @@ import {
   saveSettings,
   toSettingsSummary
 } from '../../src/main/settingsStore';
-import { DistillQueueModule } from '../../src/renderer/src/modules/DistillQueueModule';
+import {
+  DistillQueueModule,
+  isPausedInterruptedTask,
+  taskStatusBadgeLabel,
+  taskStatusBucket
+} from '../../src/renderer/src/modules/DistillQueueModule';
 import { TaskMaterialDrawer } from '../../src/renderer/src/ui/TaskMaterialDrawer';
 import { buildQuickTaskSummary } from '../../src/renderer/src/ui/taskHumanSummary';
 import type { AppState } from '../../src/shared/ipc';
@@ -96,6 +101,7 @@ function makeSnapshot(
     packId: task.packId,
     kind: task.kind,
     status: task.status,
+    interruptedAt: task.interruptedAt ?? null,
     summary,
     stats: summary.stats,
     videoStorage: task.videoStorage ?? 'external',
@@ -417,6 +423,22 @@ describe('DistillQueueModule / TaskMaterialDrawer Phase 3 UI contracts', () => {
     expect(html).not.toContain('material-tech-details');
   });
 
+  it('shows manual marks on all frames without hiding the discarded image', () => {
+    const frame = { cardId: 'a', anchorSeconds: 1, anchorLabel: '0:01', imageUrl: 'asset://a', imageRelPath: 'a.png', sourceLabel: '截图', track: 'distill' as const, note: '', createdAt: '', fileExists: true };
+    const html = renderToStaticMarkup(createElement(TaskMaterialDrawer, {
+      open: true, loading: false, snapshot: makeSnapshot(BASE_TASK, { frames: [{ ...frame, userFrameValue: 'useful' }, { ...frame, cardId: 'b', userFrameValue: 'unnecessary' }, { ...frame, cardId: 'c' }] }),
+      coverage: null, runningAsr: false, onClose: noop, onDeleteFrame: async () => true
+    }));
+    expect(html.match(/data-testid="gallery-frame-card"/g)).toHaveLength(3);
+    expect(html).toContain('frame-mark-label useful');
+    expect(html).toContain('frame-mark-label unnecessary');
+    expect(html).toContain('is-unnecessary');
+    expect(html).toContain('从素材中删除这张画面');
+    const css = readSource('src/renderer/src/styles/distill-subview.css');
+    expect(css).toMatch(/\.is-unnecessary \.material-frame-img\s*\{\s*opacity:\s*0?\.68/);
+    expect(css).toContain('.material-frame-card.is-unnecessary.is-selected .material-frame-img');
+  });
+
   it('renders a missing-video warning with relink action instead of open', () => {
     const html = renderToStaticMarkup(
       createElement(TaskMaterialDrawer, {
@@ -469,9 +491,149 @@ describe('DistillQueueModule / TaskMaterialDrawer Phase 3 UI contracts', () => {
     );
     expect(html).toContain('网页视频 · bilibili.com');
     expect(html).toContain('data-testid="inspector-open-web"');
-    expect(html).toContain('打开原网页');
-    expect(html).toContain('在工作台打开网页');
+    expect(html).toContain('在工作台打开');
+    expect(html).toContain('在外部浏览器打开');
     expect(html).not.toContain('data-testid="inspector-open-video"');
     expect(html).not.toContain('在 Finder 显示原视频');
+  });
+});
+
+describe('queue status and failed task affordances', () => {
+  it('assigns every status to exactly one visible bucket', () => {
+    const statuses: DistillTask['status'][] = [
+      'queued',
+      'preparing',
+      'ready_for_agent',
+      'distilled',
+      'failed',
+      'cancelled'
+    ];
+    const buckets = ['preparing', 'ready_for_agent', 'distilled', 'failed', 'cancelled'];
+    expect(
+      buckets.reduce(
+        (sum, bucket) =>
+          sum + statuses.filter((status) => taskStatusBucket(status) === bucket).length,
+        0
+      )
+    ).toBe(statuses.length);
+  });
+  it('renders a failed empty web task with a direct title control and a workbench action', () => {
+    const failed: DistillTask = {
+      ...BASE_TASK,
+      kind: 'web_distill',
+      status: 'failed',
+      sourceUrl: 'https://example.com/video',
+      frameCount: 0,
+      segmentCount: 0,
+      audioChunkCount: 0,
+      hasAudio: false,
+      error: 'download failed'
+    };
+    const html = renderToStaticMarkup(
+      createElement(DistillQueueModule, {
+        state: makeAppState([failed]),
+        surfaceMode: 'focused',
+        onPickLocalVideo: asyncNoop as never,
+        onSubmitLocalVideo: asyncNoop as never,
+        onStartWebDistill: asyncNoop as never,
+        onStopWebDistill: asyncNoop as never,
+        onPromoteManual: asyncNoop as never,
+        onUpdateTask: asyncNoop as never,
+        onDeleteTask: async () => true,
+        onCopyText: async () => true,
+        onToast: noop,
+        onOpenCourse: async () => true,
+        onInspectTask: asyncNoop as never
+      })
+    );
+    expect(html).toContain('查看错误详情');
+    expect(html).not.toContain('title="点击查看素材"');
+    expect(html).toContain('在学习台打开');
+    expect(html).toContain('查看错误详情');
+    expect(html).toContain('失败 (1)');
+    expect(html).not.toContain('>查看素材</span>');
+  });
+});
+
+describe('item 301 · interrupted preparation affordances', () => {
+  const pausedTask: DistillTask = {
+    ...BASE_TASK,
+    id: 'task-paused',
+    kind: 'web_distill',
+    status: 'preparing',
+    title: '06 矩阵计算 【动手学深度学习v2】',
+    sourceUrl: 'https://www.bilibili.com/video/BV1eK4y1U7Qy?p=6',
+    frameCount: 10,
+    pendingAudioChunks: 18,
+    audioChunkCount: 18,
+    progress: 40,
+    progressLabel: '已暂停 · 已保留 10 帧 · 18 段音频待转写，可继续蒸馏或直接结束备料',
+    interruptedAt: '2026-12-29T10:20:00.000Z',
+    error: null
+  };
+
+  it('labels the same preparing enum as「已暂停」only when the interruption marker exists', () => {
+    expect(isPausedInterruptedTask(pausedTask)).toBe(true);
+    expect(taskStatusBadgeLabel(pausedTask)).toBe('已暂停');
+    expect(taskStatusBadgeLabel({ ...pausedTask, interruptedAt: null })).toBe('备料中');
+    expect(taskStatusBadgeLabel({ ...pausedTask, archivedAt: '2026-12-29T11:00:00Z' })).toBe(
+      '备料中'
+    );
+  });
+
+  it('renders 已暂停 + honest counts and keeps the card head to one primary + one overflow', () => {
+    const html = renderToStaticMarkup(
+      createElement(DistillQueueModule, {
+        state: makeAppState([pausedTask]),
+        surfaceMode: 'focused',
+        onPickLocalVideo: asyncNoop as never,
+        onSubmitLocalVideo: asyncNoop as never,
+        onStartWebDistill: asyncNoop as never,
+        onStopWebDistill: asyncNoop as never,
+        onPromoteManual: asyncNoop as never,
+        onUpdateTask: asyncNoop as never,
+        onDeleteTask: async () => true,
+        onCopyText: async () => true,
+        onToast: noop,
+        onOpenCourse: async () => true,
+        onFinishPreparation: asyncNoop as never
+      })
+    );
+    expect(html).toContain('已暂停');
+    expect(html).toContain('已保留 10 帧');
+    expect(html).toContain('18 段音频待转写');
+    expect(html).not.toContain('>备料中<');
+    expect(html).not.toContain('task-primary-btn');
+    expect(html.match(/class="[^"]*task-overflow-btn/g)?.length).toBe(1);
+    const queueSnippet = readSource('src/renderer/src/modules/DistillQueueModule.tsx');
+    expect(queueSnippet).toContain('data-testid="menu-resume-distill"');
+    expect(queueSnippet).toContain('data-testid="menu-finish-preparation"');
+  });
+
+  it('keeps the IPC / preload / policy wiring for finish and explicit resume', () => {
+    const ipcSource = readSource('src/shared/ipc.ts');
+    const preloadSource = readSource('src/preload/app.ts');
+    const mainSource = readSource('src/main/main.ts');
+    const trustedSource = readSource('src/main/trustedIpc.ts');
+    expect(ipcSource).toContain("TasksFinishPreparation: 'tasks:finish-preparation'");
+    expect(preloadSource).toContain('IPC.TasksFinishPreparation');
+    expect(mainSource).toContain('IPC.TasksFinishPreparation');
+    expect(trustedSource).toContain('[IPC.TasksFinishPreparation]');
+    expect(ipcSource).toContain("TasksStartWebDistill: 'tasks:start-web-distill'");
+    expect(preloadSource).toContain('IPC.TasksStartWebDistill');
+    expect(mainSource).toContain('TasksStartWebDistill');
+    expect(readSource('src/shared/tasks.ts')).toContain('resumeTaskId?: string;');
+  });
+
+  it('uses the fixed-size badge styling without inserting inline panels', () => {
+    const cssSource = readSource('src/renderer/src/styles/distill-subview.css');
+    const queueSource = readSource('src/renderer/src/modules/DistillQueueModule.tsx');
+    expect(cssSource).toMatch(
+      /\.task-status-badge\.is-paused[\s\S]*?background:\s*var\(--color-surface-subtle\)/
+    );
+    expect(cssSource).toContain('.progress-fill.is-paused');
+    expect(queueSource).toContain('menu-resume-distill');
+    expect(queueSource).toContain('menu-finish-preparation');
+    expect(queueSource).not.toContain('task-paused-inline-panel');
   });
 });

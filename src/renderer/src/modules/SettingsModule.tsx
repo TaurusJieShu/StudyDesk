@@ -1,5 +1,39 @@
+import { FrameFeedbackSettings } from './FrameFeedbackSettings';
+import { ShortcutSettingsPanel } from './settings/ShortcutSettingsPanel';
+import { PaperSelect, SegmentedControl, SwitchOptionRow, ToggleSwitch } from './settings/PaperControls';
+import {
+  SETTINGS_NAV_GROUPS,
+  SETTINGS_SECTIONS,
+  filterSettingsSections,
+  type SettingsSectionId,
+  type SettingsSectionMeta
+} from './settings/settingsNavigation';
+import {
+  BackArrowIcon,
+  CloseIcon,
+  DatabaseIcon as NavDatabaseIcon,
+  KeyboardIcon as NavKeyboardIcon,
+  LinkIcon as NavLinkIcon,
+  PaletteIcon as NavPaletteIcon,
+  PulseIcon as NavPulseIcon,
+  SearchIcon as NavSearchIcon,
+  SlidersIcon as NavSlidersIcon,
+  SparklesIcon as NavSparklesIcon,
+  WaveIcon as NavWaveIcon
+} from './settings/settingsIcons';
+import type { ShortcutOverrides } from '../../../shared/shortcutRegistry';
+import { setShortcutOverrides } from '../features/shortcuts/effectiveShortcuts';
+import { VaultDirectoryActions, pickVaultDirectory } from './VaultDirectoryActions';
 import { updateHiddenModuleIntent } from '../features/studyDesk/useStudyDesk';
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactElement } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+  type ReactElement
+} from 'react';
 import '../styles/settings-polish.css';
 import type {
   AgentCheckResult,
@@ -35,25 +69,19 @@ import type {
 import { mergeSettingsFields } from '../../../shared/settingsMerge';
 import {
   desktopShortcutLabels,
-  noteShortcutLabels,
+  desktopSystemLabels,
   resolveDesktopPlatform
 } from '../../../shared/shortcutLabels';
 import { BRAND_LOGO_OPTIONS, BrandLogo } from '../ui/BrandLogo';
 import { EndpointSettingsForm } from '../ui/EndpointSettingsForm';
 import { StableActionButton } from '../ui/StableActionButton';
-import {
-  AgentIcon,
-  BookVaultIcon,
-  DatabaseIcon,
-  GlobeCookieIcon,
-  RefreshIcon,
-  SettingsIcon,
-  ShieldCheckIcon,
-  SparklesIcon,
-  WaveIcon
-} from '../ui/Icons';
+import { GlobeCookieIcon, RefreshIcon, ShieldCheckIcon } from '../ui/Icons';
+import { useResizablePane } from '../ui/useResizablePane';
 
-type SettingsTab = 'asr' | 'ai' | 'kb' | 'connections' | 'system';
+const SETTINGS_SIDEBAR_STORAGE_KEY = 'studydesk.settingsSidebarWidth';
+const SETTINGS_SIDEBAR_DEFAULT_WIDTH = 220;
+const SETTINGS_SIDEBAR_MIN_WIDTH = 180;
+const SETTINGS_SIDEBAR_MAX_WIDTH = 320;
 
 interface AiPolicyFormValues {
   defaultDetectionMode: WebDistillDetectionMode;
@@ -190,7 +218,9 @@ function EndpointFooterActions({
 
 interface SettingsModuleProps {
   state: AppState | null;
-  uiZoomFactor: number;
+  onBack?: () => void;
+  initialSection?: SettingsSectionId;
+  uiZoomFactor?: number;
   onGetSettings: () => Promise<PublicStudyDeskSettings | null>;
   onUpdateSettings: (input: UpdateSettingsInput) => Promise<SettingsUpdateResult>;
   onTestEndpoint: (
@@ -233,7 +263,9 @@ interface SettingsModuleProps {
 
 export function SettingsModule({
   state,
-  uiZoomFactor,
+  onBack,
+  initialSection = 'general',
+  uiZoomFactor = 1,
   onGetSettings,
   onUpdateSettings,
   onTestEndpoint,
@@ -251,9 +283,26 @@ export function SettingsModule({
   onEnsureVideoGitignore,
   onToast
 }: SettingsModuleProps): ReactElement {
-  const [tab, setTab] = useState<SettingsTab>('asr');
+  const [activeSection, setActiveSection] = useState<SettingsSectionId>(initialSection);
+  const [settingsQuery, setSettingsQuery] = useState('');
+  const settingsSearchRef = useRef<HTMLInputElement>(null);
+  const settingsShellRef = useRef<HTMLElement>(null);
+  const settingsSidebar = useResizablePane({
+    storageKey: SETTINGS_SIDEBAR_STORAGE_KEY,
+    defaultWidth: SETTINGS_SIDEBAR_DEFAULT_WIDTH,
+    minWidth: SETTINGS_SIDEBAR_MIN_WIDTH,
+    maxWidth: SETTINGS_SIDEBAR_MAX_WIDTH,
+    label: '调整设置导航栏宽度',
+    cssVariable: '--settings-sidebar-width',
+    targetRef: settingsShellRef
+  });
   const [settings, setSettings] = useState<PublicStudyDeskSettings | null>(null);
   const [saving, setSaving] = useState(false);
+  const [pickingVault, setPickingVault] = useState(false);
+  const [pendingVault, setPendingVault] = useState<string | null>(null);
+  const [shortcutOverrides, setShortcutOverridesState] = useState<ShortcutOverrides>(
+    () => ({ ...(state?.settingsSummary?.shortcuts ?? {}) })
+  );
 
   // ASR draft state
   const [asrMode, setAsrMode] = useState<AsrMode>('realtime');
@@ -386,6 +435,7 @@ export function SettingsModule({
   const hydrateFromSettings = useCallback(
     (loaded: PublicStudyDeskSettings, scope: 'all' | 'asr' | 'ai' | 'kb' | 'system' = 'all') => {
       setSettings(loaded);
+      if (loaded.shortcuts) setShortcutOverridesState({ ...loaded.shortcuts });
       if (scope === 'all' || scope === 'asr') {
         setAsrMode(loaded.asr.mode);
         setAsrProvider(loaded.asr.provider);
@@ -896,7 +946,7 @@ export function SettingsModule({
   }, [showAdvancedDistill, showMcpConfig, showPluginHealth, confirmRotateToken]);
 
   useEffect(() => {
-    if (tab !== 'connections' || !onGetPairingToken) return;
+    if (activeSection !== 'connections' || !onGetPairingToken) return;
     let alive = true;
     setShowPairingToken(false);
     setConfirmRotateToken(false);
@@ -916,7 +966,7 @@ export function SettingsModule({
     return () => {
       alive = false;
     };
-  }, [tab, onGetPairingToken]);
+  }, [activeSection, onGetPairingToken]);
 
   const handleCopyPairingToken = async (): Promise<void> => {
     let token = pairingInfo?.token ?? '';
@@ -1022,90 +1072,464 @@ export function SettingsModule({
     }
   };
 
+  const handleSaveShortcutOverrides = useCallback(
+    async (next: ShortcutOverrides): Promise<boolean> => {
+      // Optimistic in-memory update so keycaps & live listeners respond immediately.
+      setShortcutOverridesState(next);
+      setShortcutOverrides(next);
+      const res = await onUpdateSettings({ shortcuts: next });
+      if (res.ok && res.settings) {
+        const savedMap = { ...(res.settings.shortcuts ?? next) };
+        setShortcutOverridesState(savedMap);
+        setShortcutOverrides(savedMap);
+        setSettings(res.settings);
+        return true;
+      }
+      onToast('error', res.error ?? '快捷键保存失败，已保留原设置');
+      if (res.settings?.shortcuts) {
+        setShortcutOverridesState({ ...res.settings.shortcuts });
+        setShortcutOverrides(res.settings.shortcuts);
+      } else {
+        const fresh = await onGetSettings();
+        if (fresh?.shortcuts) {
+          setShortcutOverridesState({ ...fresh.shortcuts });
+          setShortcutOverrides(fresh.shortcuts);
+        }
+      }
+      return false;
+    },
+    [onUpdateSettings, onGetSettings, onToast]
+  );
+
   const plugins = state?.plugins ?? [];
   const bridge = state?.chromeBridge;
   const vaultPath = settings?.vaultPath || state?.vaultPath || '';
   const courseZoom = state?.browserNav.zoomFactor ?? 1;
   const platform = resolveDesktopPlatform();
   const shortcuts = desktopShortcutLabels(platform);
-  const noteShortcutHint = noteShortcutLabels();
   const isMacDesktop = shortcuts.isMac;
   const platformName = shortcuts.isMac ? 'macOS' : shortcuts.isWindows ? 'Windows' : 'Linux';
   const appBundleLabel = isMacDesktop ? 'StudyDesk.app' : 'StudyDesk';
 
+  const renderSectionIcon = (icon: SettingsSectionMeta['icon'], size = 15): ReactElement => {
+    switch (icon) {
+      case 'palette':
+        return <NavPaletteIcon size={size} />;
+      case 'keyboard':
+        return <NavKeyboardIcon size={size} />;
+      case 'database':
+        return <NavDatabaseIcon size={size} />;
+      case 'wave':
+        return <NavWaveIcon size={size} />;
+      case 'sparkles':
+        return <NavSparklesIcon size={size} />;
+      case 'link':
+        return <NavLinkIcon size={size} />;
+      case 'pulse':
+        return <NavPulseIcon size={size} />;
+      default:
+        return <NavSlidersIcon size={size} />;
+    }
+  };
+
+  const dirtyBySection: Record<SettingsSectionId, boolean> = {
+    general: false,
+    shortcuts: false,
+    samples: false,
+    asr: dirtySections.asr,
+    ai: dirtySections.ai,
+    kb: dirtySections.kb,
+    connections: false,
+    system: false
+  };
+
+  const searchResults = filterSettingsSections(settingsQuery);
+  const isSearching = settingsQuery.trim().length > 0;
+  const activeMeta =
+    SETTINGS_SECTIONS.find((item) => item.id === activeSection) ?? SETTINGS_SECTIONS[0]!;
+
   return (
     <section
-      className="page-module settings-module"
+      ref={settingsShellRef}
+      className="page-module settings-module settings-shell-module"
       aria-label="学习台设置中心"
       data-testid="settings-module"
+      data-section={activeSection}
+      style={{ '--settings-sidebar-width': `${settingsSidebar.width}px` } as CSSProperties}
     >
-      <header className="page-header">
-        <div>
-          <h1 className="page-title">设置</h1>
-          <p className="page-subtitle">
-            配置项统一收纳在这里，学习主界面保持干净。所有 API
-            密钥仅存于本机私有目录，默认零内置密钥。
-          </p>
-        </div>
-      </header>
-
-      {settings?.parseWarning || settings?.persistError || state?.configWarning ? (
-        <div
-          className="paper-card config-warning-card"
-          role="alert"
-          data-testid="settings-diagnostic-banner"
-        >
-          <strong>配置文件需要注意</strong>
-          {settings?.parseWarning ? <p>{settings.parseWarning}</p> : null}
-          {settings?.persistError ? <p>{settings.persistError}</p> : null}
-          {state?.configWarning ? <p>{state.configWarning}</p> : null}
-          {settings?.backupPath ? (
+      <div className="settings-layout">
+        <aside className="settings-sidebar" aria-label="设置导航">
+          <div className="settings-sidebar-top">
             <button
               type="button"
-              className="ghost-button compact"
-              onClick={() => onRevealPath(settings.backupPath!)}
+              className="settings-back-btn"
+              onClick={() => {
+                if (onBack) onBack();
+                else setActiveSection('general');
+              }}
+              data-testid="settings-back-button"
             >
-              {shortcuts.revealViewBackup}
+              <BackArrowIcon size={15} />
+              <span>返回应用</span>
             </button>
-          ) : null}
-        </div>
-      ) : null}
+          </div>
 
-      <div className="settings-tabs" role="tablist" aria-label="设置分类">
-        {(
-          [
-            ['asr', 'ASR 与转写', <WaveIcon key="i" size={13} />, dirtySections.asr],
-            ['ai', 'AI 模型与蒸馏', <SparklesIcon key="i" size={13} />, dirtySections.ai],
-            ['kb', '知识库与 Embedding', <DatabaseIcon key="i" size={13} />, dirtySections.kb],
-            ['connections', '外部连接（MCP / Chrome）', <AgentIcon key="i" size={13} />, false],
-            ['system', '外观与系统', <SettingsIcon key="i" size={13} />, false]
-          ] as const
-        ).map(([id, label, icon, isDirty]) => (
-          <button
-            key={id}
-            type="button"
-            role="tab"
-            aria-selected={tab === id}
-            className={`pill-tab${tab === id ? ' is-active' : ''}`}
-            onClick={() => setTab(id)}
-            data-testid={`settings-tab-${id}`}
-          >
-            {icon}
-            {label}
-            {isDirty ? (
-              <span className="tab-dirty-dot" title="有未保存改动" aria-label="未保存" />
+          <div className="settings-nav-search-wrap">
+            <NavSearchIcon size={14} className="settings-nav-search-icon" />
+            <input
+              ref={settingsSearchRef}
+              type="text"
+              className="settings-nav-search-input"
+              placeholder="搜索设置…"
+              aria-label="搜索设置"
+              value={settingsQuery}
+              onChange={(event) => setSettingsQuery(event.target.value)}
+              data-testid="settings-search-input"
+            />
+            {settingsQuery ? (
+              <button
+                type="button"
+                className="settings-nav-search-clear"
+                aria-label="清空设置搜索"
+                onClick={() => {
+                  setSettingsQuery('');
+                  settingsSearchRef.current?.focus();
+                }}
+              >
+                <CloseIcon size={12} />
+              </button>
             ) : null}
-          </button>
-        ))}
-      </div>
+          </div>
 
-      {/* TAB 1: ASR */}
-      {tab === 'asr' ? (
-        <form
-          className="paper-card has-top-rule settings-section"
-          onSubmit={(e) => void handleSaveAsr(e)}
-        >
-          <div className="settings-block">
+          <nav className="settings-nav-tree" aria-label="设置分类导航">
+            {isSearching ? (
+              searchResults.length === 0 ? (
+                <div className="settings-search-empty" data-testid="settings-search-empty">
+                  <p>没有找到与「{settingsQuery.trim()}」相关的设置</p>
+                  <button
+                    type="button"
+                    className="settings-search-reset-btn"
+                    onClick={() => setSettingsQuery('')}
+                  >
+                    清除搜索
+                  </button>
+                </div>
+              ) : (
+                searchResults.map(({ section, matchedEntryTitles }) => (
+                  <div className="settings-search-result-wrap" key={section.id}>
+                    <button
+                      type="button"
+                      className={`settings-nav-item settings-search-result-item${activeSection === section.id ? ' is-active' : ''}`}
+                      onClick={() => setActiveSection(section.id)}
+                      data-testid={`settings-nav-${section.id}`}
+                      aria-current={activeSection === section.id ? 'page' : undefined}
+                    >
+                      <span className="settings-nav-icon">{renderSectionIcon(section.icon)}</span>
+                      <span className="settings-nav-item-text">
+                        <span className="settings-nav-label">{section.label}</span>
+                        <span className="settings-nav-group-hint">{section.groupLabel}</span>
+                      </span>
+                    </button>
+                    {matchedEntryTitles.length > 0 ? (
+                      <div className="settings-search-matched-entries">
+                        {matchedEntryTitles.map((title) => (
+                          <button
+                            key={title}
+                            type="button"
+                            className="settings-search-entry-link"
+                            onClick={() => setActiveSection(section.id)}
+                          >
+                            {title}
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                ))
+              )
+            ) : (
+              SETTINGS_NAV_GROUPS.map((group) => (
+                <div className="settings-nav-group" key={group.id}>
+                  <div className="settings-nav-group-title">{group.label}</div>
+                  <div className="settings-nav-group-items" role="tablist" aria-label={group.label}>
+                    {group.items.map((id) => {
+                      const section = SETTINGS_SECTIONS.find((item) => item.id === id)!;
+                      const active = activeSection === id;
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          className={`settings-nav-item${active ? ' is-active' : ''}`}
+                          onClick={() => setActiveSection(id)}
+                          data-testid={id === 'asr' || id === 'ai' || id === 'kb' || id === 'connections' || id === 'system' ? `settings-tab-${id}` : `settings-nav-${id}`}
+                        >
+                          <span className="settings-nav-icon">{renderSectionIcon(section.icon)}</span>
+                          <span className="settings-nav-label">{section.label}</span>
+                          {dirtyBySection[id] ? (
+                            <span className="tab-dirty-dot" title="有未保存改动" aria-label="未保存" />
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))
+            )}
+          </nav>
+
+          <div className="settings-sidebar-footer">
+            <span className="settings-sidebar-status-dot" aria-hidden="true" />
+            <span>配置保存在本机 YAML</span>
+          </div>
+          <div
+            className="pane-resize-handle settings-resize-handle"
+            data-testid="settings-sidebar-resize-handle"
+            {...settingsSidebar.handleProps}
+          />
+        </aside>
+
+        <div className="settings-main-scroll" data-testid="settings-main-scroll">
+          <div className="settings-scroll-top-mask" aria-hidden="true" />
+          <div className="settings-canvas">
+            <header className="settings-canvas-header">
+              <div className="settings-breadcrumb" aria-label="当前位置">
+                <span>设置</span>
+                <span className="settings-breadcrumb-sep" aria-hidden="true">›</span>
+                <span>{activeMeta.groupLabel}</span>
+                <span className="settings-breadcrumb-sep" aria-hidden="true">›</span>
+                <strong>{activeMeta.label}</strong>
+              </div>
+              <h1 className="settings-page-title">{activeMeta.label}</h1>
+              <p className="settings-page-subtitle">{activeMeta.subtitle}</p>
+            </header>
+
+            {settings?.parseWarning || settings?.persistError || state?.configWarning ? (
+              <div
+                className="paper-card config-warning-card"
+                role="alert"
+                data-testid="settings-diagnostic-banner"
+              >
+                <strong>配置文件需要注意</strong>
+                {settings?.parseWarning ? <p>{settings.parseWarning}</p> : null}
+                {settings?.persistError ? <p>{settings.persistError}</p> : null}
+                {state?.configWarning ? <p>{state.configWarning}</p> : null}
+                {settings?.backupPath ? (
+                  <button
+                    type="button"
+                    className="ghost-button compact"
+                    onClick={() => onRevealPath(settings.backupPath!)}
+                  >
+                    {shortcuts.revealViewBackup}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+
+            {activeSection === 'shortcuts' ? (
+              <ShortcutSettingsPanel
+                overrides={shortcutOverrides}
+                saving={saving}
+                onSaveOverrides={handleSaveShortcutOverrides}
+                platform={platform}
+              />
+            ) : null}
+
+            {activeSection === 'general' ? (
+              <div className="settings-stack" data-testid="settings-section-general">
+                <section className="paper-card settings-section">
+                  <div className="settings-card-head">
+                    <span className="settings-card-icon">{renderSectionIcon('palette')}</span>
+                    <div>
+                      <h2 className="settings-h2">品牌动物图标</h2>
+                      <p className="settings-hint">同步用于左侧导航与桌面应用标识，随时一键切换。</p>
+                    </div>
+                  </div>
+                  <div className="logo-picker-grid">
+                    {BRAND_LOGO_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={`logo-option-card${brandLogo === opt.id ? ' is-selected' : ''}`}
+                        onClick={() => void handlePickLogo(opt.id)}
+                        data-testid={`logo-pick-${opt.id}`}
+                      >
+                        <BrandLogo variant={opt.id} size={38} />
+                        <strong>{opt.name}</strong>
+                        <span>{opt.tagline}</span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+
+                <section className="paper-card settings-section">
+                  <div className="settings-card-head">
+                    <span className="settings-card-icon">{renderSectionIcon('palette')}</span>
+                    <div>
+                      <h2 className="settings-h2">显示与分栏</h2>
+                      <p className="settings-hint">调整学习台默认排版方向、界面缩放与内嵌媒体页缩放。</p>
+                    </div>
+                  </div>
+                  <div className="settings-row-item">
+                    <div>
+                      <strong>默认工作台分栏</strong>
+                      <p className="settings-hint">
+                        横屏 16:9 视频推荐「上下宽屏」，普通宽屏可用「左右分栏」（快捷键 {shortcuts.toggleSplit}）。
+                      </p>
+                    </div>
+                    <SegmentedControl
+                      ariaLabel="默认工作台分栏"
+                      value={defaultSplit}
+                      onChange={(next) => void handleChangeSplit(next)}
+                      options={[
+                        { value: 'horizontal', label: '左右分栏' },
+                        { value: 'vertical', label: '上下宽屏' }
+                      ]}
+                    />
+                  </div>
+
+                  <div className="settings-row-item">
+                    <div>
+                      <strong>界面缩放</strong>
+                      <p className="settings-hint">
+                        点击百分比复位 100%；缩放提示会短暂浮现，悬停暂停、点击复位。
+                      </p>
+                    </div>
+                    <div className="zoom-pill">
+                      <button
+                        type="button"
+                        className="zoom-step-btn"
+                        aria-label="缩小界面"
+                        onClick={() => void onAdjustZoom({ target: 'ui', action: 'out' })}
+                      >
+                        −
+                      </button>
+                      <StableActionButton
+                        className="zoom-reset-btn mono"
+                        idleLabel={`${Math.round(uiZoomFactor * 100)}%`}
+                        reserveLabels={['67%', '75%', '80%', '90%', '100%', '110%', '125%', '150%', '175%', '200%']}
+                        onClick={() => void onAdjustZoom({ target: 'ui', action: 'reset' })}
+                      />
+                      <button
+                        type="button"
+                        className="zoom-step-btn"
+                        aria-label="放大界面"
+                        onClick={() => void onAdjustZoom({ target: 'ui', action: 'in' })}
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="settings-row-item">
+                    <div>
+                      <strong>媒体页缩放</strong>
+                      <p className="settings-hint">仅缩放内嵌媒体页，不影响学习台外框排版。</p>
+                    </div>
+                    <div className="zoom-pill">
+                      <button
+                        type="button"
+                        className="zoom-step-btn"
+                        aria-label="缩小媒体页"
+                        onClick={() => void onAdjustZoom({ target: 'course', action: 'out' })}
+                      >
+                        −
+                      </button>
+                      <StableActionButton
+                        className="zoom-reset-btn mono"
+                        idleLabel={`${Math.round(courseZoom * 100)}%`}
+                        reserveLabels={['67%', '75%', '80%', '90%', '100%', '110%', '125%', '150%', '175%', '200%']}
+                        onClick={() => void onAdjustZoom({ target: 'course', action: 'reset' })}
+                      />
+                      <button
+                        type="button"
+                        className="zoom-step-btn"
+                        aria-label="放大媒体页"
+                        onClick={() => void onAdjustZoom({ target: 'course', action: 'in' })}
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+                </section>
+
+                <section className="paper-card settings-section" data-testid="optional-modules-section">
+                  <div className="settings-card-head">
+                    <span className="settings-card-icon"><NavSlidersIcon size={15} /></span>
+                    <div>
+                      <h2 className="settings-h2">可选模块显示</h2>
+                      <p className="settings-hint">隐藏仅收起侧栏与快捷入口，不会删除已保存的本地数据。</p>
+                    </div>
+                  </div>
+                  {OPTIONAL_HIDEABLE_MODULES.map((moduleId) => {
+                    const copy = HIDEABLE_MODULE_COPY[moduleId];
+                    const visible = !hiddenModules.includes(moduleId);
+                    return (
+                      <div className="settings-row-item" key={moduleId}>
+                        <div>
+                          <strong>{copy.label}</strong>
+                          <p className="settings-hint">{copy.hint}</p>
+                        </div>
+                        <div className="settings-switch-row">
+                          <span className="settings-hint">{visible ? '已显示' : '已隐藏'}</span>
+                          <button
+                            type="button"
+                            role="switch"
+                            className={`settings-switch${visible ? ' is-on' : ''}`}
+                            aria-checked={visible}
+                            aria-label={`${copy.label}显示开关`}
+                            onClick={() => void handleToggleHiddenModule(moduleId)}
+                            data-testid={`toggle-module-${moduleId}`}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </section>
+              </div>
+            ) : null}
+
+            {activeSection === 'samples' ? (
+              <div className="settings-stack" data-testid="settings-section-samples">
+                {settings && typeof window !== 'undefined' && window.studydesk?.frameFeedback ? (
+                  <FrameFeedbackSettings
+                    bridge={window.studydesk.frameFeedback}
+                    settings={settings}
+                    saving={saving}
+                    onSave={(patch) => applyPatch(patch, '样本库设置已保存', 'preserve')}
+                    onToast={onToast}
+                  />
+                ) : (
+                  <section className="paper-card settings-section" data-testid="frame-feedback-fallback">
+                    <h2 className="settings-h2">本机有用帧样本库</h2>
+                    <p className="settings-hint">
+                      仅在桌面应用中读取本机样本库统计；所有样本完全离线保存，绝不上传网络或写入笔记库。
+                    </p>
+                    <div className="settings-row-item">
+                      <div>
+                        <strong>收集有用帧样本</strong>
+                        <p className="settings-hint">用于后续训练个人关键帧筛选器</p>
+                      </div>
+                      <ToggleSwitch
+                        checked={Boolean(settings?.frameFeedbackEnabled)}
+                        onChange={(next) => void applyPatch({ frameFeedbackEnabled: next }, '样本库设置已保存', 'preserve')}
+                        label="收集有用帧样本"
+                        disabled={!settings}
+                        testId="frame-feedback-enable-fallback"
+                      />
+                    </div>
+                  </section>
+                )}
+              </div>
+            ) : null}
+
+            {activeSection === 'asr' ? (
+              <form
+                className="settings-stack settings-form-section"
+                onSubmit={(e) => void handleSaveAsr(e)}
+              >
+          <section className="paper-card settings-section">
             <h2 className="settings-h2">转写模式</h2>
             <p className="settings-hint">
               蒸馏的本质是自动化纯净截帧 +
@@ -1134,12 +1558,12 @@ export function SettingsModule({
                 data-testid="asr-mode-offline"
               >
                 <strong>离线提交 ASR</strong>
-                <span>观看时只无感录存音频零转写负载，之后在「待蒸馏」一键批量转写。</span>
+                <span>观看时只无感录存音频零转写负载，之后在「蒸馏池」一键批量转写。</span>
               </button>
             </div>
-          </div>
+          </section>
 
-          <div className="settings-block">
+          <section className="paper-card settings-section">
             <h2 className="settings-h2">ASR 引擎</h2>
             <div className="pill-tabs">
               {(
@@ -1252,9 +1676,9 @@ export function SettingsModule({
                 </label>
               </div>
             ) : null}
-          </div>
+          </section>
 
-          <div className="settings-block">
+          <section className="paper-card settings-section">
             <label className="settings-field">
               <span>专业术语提示词（可选，用逗号分隔，提升 Whisper 识别准确度）</span>
               <input
@@ -1268,8 +1692,8 @@ export function SettingsModule({
                 placeholder="例如：专有名词、缩写或行业术语"
               />
             </label>
-          </div>
-
+          </section>
+                <div className="paper-card settings-footer-card">
           <EndpointFooterActions
             testId="endpoint-test-button-asr"
             idleLabel="测试连接"
@@ -1291,61 +1715,55 @@ export function SettingsModule({
               data-testid="save-asr-settings"
             />
           </EndpointFooterActions>
-        </form>
-      ) : null}
+                </div>
+              </form>
+            ) : null}
 
-      {/* TAB 2: AI & DISTILL */}
-      {tab === 'ai' ? (
-        <form
-          className="paper-card has-top-rule settings-section"
-          onSubmit={(e) => void handleSaveAi(e)}
-        >
-          <div className="settings-block">
+            {activeSection === 'ai' ? (
+              <form
+                className="settings-stack settings-form-section"
+                onSubmit={(e) => void handleSaveAi(e)}
+              >
+          <section className="paper-card settings-section">
             <h2 className="settings-h2">后台自动蒸馏默认策略</h2>
             <p className="settings-hint">
               点击顶栏「后台蒸馏」时默认采用以下配置。后台抓帧与音频全程静默入池，绝不刷屏前台
               Markdown 笔记。
             </p>
-            <div className="settings-checks">
-              <label className="checkbox-label">
-                <input
-                  type="checkbox"
-                  checked={captureAudio}
-                  onChange={(e) => {
-                    setAiPolicy((prev) => ({ ...prev, captureAudio: e.target.checked }));
-                    markDirty('ai');
-                  }}
-                  data-testid="setting-capture-audio"
-                />
-                后台蒸馏默认同步采集媒体音频
-              </label>
-              <label className="checkbox-label">
-                <input
-                  type="checkbox"
-                  checked={autoStartOnPlay}
-                  onChange={(e) => {
-                    setAiPolicy((prev) => ({ ...prev, autoStartOnPlay: e.target.checked }));
-                    markDirty('ai');
-                  }}
-                  data-testid="setting-auto-start-on-play"
-                />
-                打开媒体页并开始播放时默认自动开启后台蒸馏（本次手动停止后不再自动重启）
-              </label>
-              <label className="checkbox-label">
-                <input
-                  type="checkbox"
-                  checked={autoFinalize}
-                  onChange={(e) => {
-                    setAiPolicy((prev) => ({
-                      ...prev,
-                      autoFinalizeOnLessonSwitch: e.target.checked
-                    }));
-                    markDirty('ai');
-                  }}
-                  data-testid="setting-auto-finalize-on-lesson-switch"
-                />
-                切换到下一个来源时自动安全封口上一段后台蒸馏任务（防串来源）
-              </label>
+            <div className="qoder-switch-list">
+              <SwitchOptionRow
+                checked={captureAudio}
+                onChange={(next) => {
+                  setAiPolicy((prev) => ({ ...prev, captureAudio: next }));
+                  markDirty('ai');
+                }}
+                title="同步采集媒体音频"
+                description="后台蒸馏时同步录制媒体声音并进入转写队列。"
+                testId="setting-capture-audio"
+              />
+              <SwitchOptionRow
+                checked={autoStartOnPlay}
+                onChange={(next) => {
+                  setAiPolicy((prev) => ({ ...prev, autoStartOnPlay: next }));
+                  markDirty('ai');
+                }}
+                title="播放时自动开启后台蒸馏"
+                description="打开媒体页并开始播放时自动启动（本次手动停止后不再自动重启）。"
+                testId="setting-auto-start-on-play"
+              />
+              <SwitchOptionRow
+                checked={autoFinalize}
+                onChange={(next) => {
+                  setAiPolicy((prev) => ({
+                    ...prev,
+                    autoFinalizeOnLessonSwitch: next
+                  }));
+                  markDirty('ai');
+                }}
+                title="切换来源时自动封口任务"
+                description="切换到下一个视频或课程时自动安全封口上一段蒸馏任务，防止串来源。"
+                testId="setting-auto-finalize-on-lesson-switch"
+              />
             </div>
             <StableActionButton
               className="ghost-button compact settings-advanced-trigger"
@@ -1372,43 +1790,28 @@ export function SettingsModule({
               onClick={() => setShowAdvancedDistill(true)}
               data-testid="open-advanced-distill"
             />
-          </div>
+          </section>
 
-          <div className="settings-block" data-testid="settings-local-video-hosting">
+          <section className="paper-card settings-section" data-testid="settings-local-video-hosting">
             <h2 className="settings-h2">本地视频托管方式</h2>
             <p className="settings-hint">
               提交本地视频时默认托管到 <code>&lt;Vault&gt;/media/videos/</code>。选择「移动到 Vault
-              专用目录」会把原位置文件安全移入系统废纸篓，不会重复占用磁盘空间；「复制到
+              专用目录」会把原位置文件安全移入系统{desktopSystemLabels(platform).trash}，不会重复占用磁盘空间；「复制到
               Vault」则保留原文件。
             </p>
-            <div className="settings-checks" role="radiogroup" aria-label="本地视频托管方式">
-              <label className="checkbox-label">
-                <input
-                  type="radio"
-                  name="local-video-hosting-mode"
-                  checked={localVideoHostingMode === 'move'}
-                  onChange={() => {
-                    setAiPolicy((prev) => ({ ...prev, localVideoHostingMode: 'move' }));
-                    markDirty('ai');
-                  }}
-                  data-testid="setting-local-video-hosting-move"
-                />
-                移动到 Vault 专用目录（默认，不重复占空间）
-              </label>
-              <label className="checkbox-label">
-                <input
-                  type="radio"
-                  name="local-video-hosting-mode"
-                  checked={localVideoHostingMode === 'copy'}
-                  onChange={() => {
-                    setAiPolicy((prev) => ({ ...prev, localVideoHostingMode: 'copy' }));
-                    markDirty('ai');
-                  }}
-                  data-testid="setting-local-video-hosting-copy"
-                />
-                复制到 Vault（保留原文件）
-              </label>
-            </div>
+            <SegmentedControl
+              ariaLabel="本地视频托管方式"
+              value={localVideoHostingMode}
+              onChange={(next) => {
+                setAiPolicy((prev) => ({ ...prev, localVideoHostingMode: next }));
+                markDirty('ai');
+              }}
+              options={[
+                { value: 'move', label: '移动到 Vault（默认不占双份空间）' },
+                { value: 'copy', label: '复制到 Vault（保留原文件）' }
+              ]}
+              testIdPrefix="setting-local-video-hosting"
+            />
             <p className="settings-hint">
               目标目录：<code>&lt;Vault&gt;/media/videos/</code>。如果 Vault 使用 Git
               同步，可一键写入排除规则，避免大视频进入版本历史。
@@ -1423,22 +1826,20 @@ export function SettingsModule({
               onClick={() => void handleEnsureVideoGitignore()}
               data-testid="ensure-video-gitignore"
             />
-          </div>
+          </section>
 
-          <div className="settings-block">
+          <section className="paper-card settings-section">
             <div className="settings-block-head">
               <h2 className="settings-h2">可选 OpenAI 兼容 AI 模型（预留自动化整理）</h2>
-              <label className="checkbox-label">
-                <input
-                  type="checkbox"
-                  checked={llmEnabled}
-                  onChange={(e) => {
-                    setLlmEnabled(e.target.checked);
-                    markDirty('ai');
-                  }}
-                />
-                启用配置
-              </label>
+              <ToggleSwitch
+                checked={llmEnabled}
+                onChange={(next) => {
+                  setLlmEnabled(next);
+                  markDirty('ai');
+                }}
+                label="启用配置"
+                testId="setting-llm-enabled"
+              />
             </div>
             <p className="settings-hint">
               不配置也可完整使用本机 + 外部 Agent（MCP +
@@ -1466,8 +1867,8 @@ export function SettingsModule({
               onClearKey={() => void handleClearKey('llm')}
               onTest={() => void handleTest('llm')}
             />
-          </div>
-
+          </section>
+                <div className="paper-card settings-footer-card">
           <EndpointFooterActions
             testId="endpoint-test-button-llm"
             idleLabel="测试连接"
@@ -1488,13 +1889,14 @@ export function SettingsModule({
               data-testid="save-ai-settings"
             />
           </EndpointFooterActions>
-        </form>
-      ) : null}
+                </div>
+              </form>
+            ) : null}
 
-      {/* TAB 3: KB & EMBEDDING */}
-      {tab === 'kb' ? (
-        <div className="settings-stack">
-          <div className="paper-card has-top-rule settings-section">
+            {activeSection === 'kb' ? (
+              <div className="settings-stack" data-testid="settings-section-kb">
+
+          <div className="paper-card settings-section">
             <div className="settings-block-head">
               <div>
                 <h2 className="settings-h2">本地知识库状态（供 MCP 检索）</h2>
@@ -1628,17 +2030,15 @@ export function SettingsModule({
           >
             <div className="settings-block-head">
               <h2 className="settings-h2">OpenAI 兼容 Embedding 配置（可选）</h2>
-              <label className="checkbox-label">
-                <input
-                  type="checkbox"
-                  checked={embEnabled}
-                  onChange={(e) => {
-                    setEmbEnabled(e.target.checked);
-                    markDirty('kb');
-                  }}
-                />
-                启用向量语义检索
-              </label>
+              <ToggleSwitch
+                checked={embEnabled}
+                onChange={(next) => {
+                  setEmbEnabled(next);
+                  markDirty('kb');
+                }}
+                label="启用向量语义检索"
+                testId="setting-embedding-enabled"
+              />
             </div>
             <EndpointSettingsForm
               kind="embedding"
@@ -1688,16 +2088,19 @@ export function SettingsModule({
               />
             </EndpointFooterActions>
           </form>
-        </div>
-      ) : null}
+        
+              </div>
+            ) : null}
 
-      {/* TAB 4: CONNECTIONS (MCP + CHROME) */}
-      {tab === 'connections' ? (
-        <div className="settings-stack">
-          <div className="paper-card has-top-rule settings-section">
+            {activeSection === 'connections' ? (
+              <div className="settings-stack" data-testid="settings-section-connections">
+
+          <div className="paper-card settings-section">
             <div className="settings-block-head">
               <div>
-                <h2 className="settings-h2">连接外部 Agent（本机 MCP · 40 工具）</h2>
+                <h2 className="settings-h2">
+                  连接外部 Agent（本机 MCP · 46 核心工具；开启样本收集后 48）
+                </h2>
                 <p className="settings-hint">
                   Codex / Claude / Cursor 通过本机 stdio MCP
                   读取待蒸馏包、缺口覆盖率、闪卡、伴看笔记与 FTS5 知识库，并把成品笔记写回
@@ -1871,265 +2274,135 @@ export function SettingsModule({
               <li>打开媒体页，点扩展图标即可同步登录态或直接录制抓帧。</li>
             </ol>
           </div>
-        </div>
-      ) : null}
+        
+              </div>
+            ) : null}
 
-      {/* TAB 5: APPEARANCE & SYSTEM */}
-      {tab === 'system' ? (
-        <div className="settings-stack">
-          <div className="paper-card has-top-rule settings-section">
-            <h2 className="settings-h2">品牌动物图标（同步用于侧栏与未来桌面 App）</h2>
-            <div className="logo-picker-grid">
-              {BRAND_LOGO_OPTIONS.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  className={`logo-option-card${brandLogo === opt.id ? ' is-selected' : ''}`}
-                  onClick={() => void handlePickLogo(opt.id)}
-                  data-testid={`logo-pick-${opt.id}`}
-                >
-                  <BrandLogo variant={opt.id} size={42} />
-                  <strong>{opt.name}</strong>
-                  <span>{opt.tagline}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="paper-card settings-section" data-testid="optional-modules-section">
-            <h2 className="settings-h2">可选模块显示</h2>
-            <p className="settings-hint">隐藏仅收起侧栏与快捷入口，不会删除已保存的本地数据。</p>
-            {OPTIONAL_HIDEABLE_MODULES.map((moduleId) => {
-              const copy = HIDEABLE_MODULE_COPY[moduleId];
-              const visible = !hiddenModules.includes(moduleId);
-              return (
-                <div className="settings-row-item" key={moduleId}>
-                  <div>
-                    <strong>{copy.label}</strong>
-                    <p className="settings-hint">{copy.hint}</p>
+            {activeSection === 'system' ? (
+              <div className="settings-stack" data-testid="settings-section-system">
+                <section className="paper-card settings-section" data-testid="local-ocr-capability">
+                  <div className="settings-card-head">
+                    <span className="settings-card-icon">{renderSectionIcon('pulse')}</span>
+                    <div>
+                      <h2 className="settings-h2">本地 OCR 能力状态</h2>
+                    </div>
                   </div>
-                  <div className="settings-switch-row">
-                    <span className="settings-hint">{visible ? '已显示' : '已隐藏'}</span>
-                    <button
-                      type="button"
-                      role="switch"
-                      className="settings-switch"
-                      aria-checked={visible}
-                      aria-label={`${copy.label}显示开关`}
-                      onClick={() => void handleToggleHiddenModule(moduleId)}
-                      data-testid={`toggle-module-${moduleId}`}
+                  {isMacDesktop ? (
+                    <p className="settings-hint">
+                      macOS Vision：内置原生 OCR（随包提供 ocr-macos 助手，最低 macOS 14），可离线识别媒体画面文字；也可选配环境变量 <code>STUDYDESK_OCR_BIN</code> 覆盖。
+                    </p>
+                  ) : (
+                    <p className="settings-hint">
+                      {shortcuts.isWindows
+                        ? 'Windows 首版暂未内置本机免密钥 OCR，视频/文档画面仍可由外部 Agent 直接看图核证；可通过环境变量 STUDYDESK_OCR_BIN 接入自定义 .exe OCR 工具。'
+                        : 'Linux 暂未内置本机 OCR，可安装 tesseract 等外部工具并通过 STUDYDESK_OCR_BIN 接入，或交由 Agent 直接看图核证。'}
+                    </p>
+                  )}
+                  <p className="settings-hint mono">
+                    STUDYDESK_OCR_BIN = {isMacDesktop ? 'macOS Vision（ocr-macos）' : '未配置（Agent 直看原图）'}
+                  </p>
+                </section>
+
+                <section className="paper-card settings-section">
+                  <div className="settings-card-head">
+                    <span className="settings-card-icon">{renderSectionIcon('database')}</span>
+                    <div>
+                      <h2 className="settings-h2">目录与配置文件</h2>
+                      <p className="settings-hint">管理 Vault 成品笔记目录、升级保留的 YAML 配置与登录态分区。</p>
+                    </div>
+                  </div>
+                  <div className="settings-row-item vault-directory-row">
+                    <div>
+                      <strong>Obsidian Vault 成品笔记目录</strong>
+                      <p className="settings-hint mono">{vaultPath || '默认应用 Vault 目录'}</p>
+                    </div>
+                    <VaultDirectoryActions
+                      pending={pendingVault || settings?.pendingVaultDir || null}
+                      revealLabel={shortcuts.revealOpen}
+                      onReveal={vaultPath ? () => onRevealPath(vaultPath) : undefined}
+                      disabled={pickingVault}
+                      onRestart={() => void window.studydesk?.relaunchApp?.()}
+                      onPick={() => {
+                        void (async () => {
+                          if (!window.studydesk?.pickVaultDir) {
+                            onToast('error', '无法选择目录');
+                            return;
+                          }
+                          setPickingVault(true);
+                          try {
+                            await pickVaultDirectory(
+                              () => window.studydesk.pickVaultDir!(),
+                              (dir) => setPendingVault(dir === vaultPath ? null : dir),
+                              (message) => onToast('error', message)
+                            );
+                            const fresh = await onGetSettings();
+                            if (fresh) setSettings(fresh);
+                          } finally {
+                            setPickingVault(false);
+                          }
+                        })();
+                      }}
                     />
                   </div>
-                </div>
-              );
-            })}
-          </div>
 
-          <div className="paper-card settings-section" data-testid="local-ocr-capability">
-            <h2 className="settings-h2">本地 OCR 能力状态</h2>
-            {isMacDesktop ? (
-              <p className="settings-hint">
-                macOS Vision：内置原生 OCR（随包提供 ocr-macos 助手，最低 macOS
-                14），可离线识别媒体画面文字；也可选配环境变量 <code>STUDYDESK_OCR_BIN</code> 覆盖。
-              </p>
-            ) : (
-              <p className="settings-hint">
-                {shortcuts.isWindows
-                  ? 'Windows 首版暂未内置本机免密钥 OCR，视频/文档画面仍可由外部 Agent 直接看图核证；可通过环境变量 STUDYDESK_OCR_BIN 接入自定义 .exe OCR 工具。'
-                  : 'Linux 暂未内置本机 OCR，可安装 tesseract 等外部工具并通过 STUDYDESK_OCR_BIN 接入，或交由 Agent 直接看图核证。'}
-              </p>
-            )}
-            <p className="settings-hint mono">
-              STUDYDESK_OCR_BIN ={' '}
-              {isMacDesktop ? 'macOS Vision（ocr-macos）' : '未配置（Agent 直看原图）'}
-            </p>
-          </div>
+                  {settings?.configPath ? (
+                    <div className="settings-row-item">
+                      <div>
+                        <strong>用户配置文件（YAML · 升级保留）</strong>
+                        <p className="settings-hint mono" data-testid="settings-config-path">{settings.configPath}</p>
+                      </div>
+                      <button
+                        type="button"
+                        className="paper-button compact"
+                        onClick={() => onRevealPath(settings.configPath!)}
+                      >
+                        {shortcuts.revealShow}
+                      </button>
+                    </div>
+                  ) : null}
 
-          <div className="paper-card settings-section">
-            <h2 className="settings-h2">界面显示、缩放与 Vault 目录</h2>
-            <div className="settings-row-item">
-              <div>
-                <strong>默认工作台分栏</strong>
-                <p className="settings-hint">
-                  横屏 16:9 视频推荐「上下宽屏」，普通宽屏可用「左右分栏」（快捷键{' '}
-                  {shortcuts.toggleSplit}）。
-                </p>
-              </div>
-              <div className="pill-tabs">
-                <button
-                  type="button"
-                  className={`pill-tab${defaultSplit === 'horizontal' ? ' is-active' : ''}`}
-                  onClick={() => void handleChangeSplit('horizontal')}
-                >
-                  左右分栏
-                </button>
-                <button
-                  type="button"
-                  className={`pill-tab${defaultSplit === 'vertical' ? ' is-active' : ''}`}
-                  onClick={() => void handleChangeSplit('vertical')}
-                >
-                  上下宽屏
-                </button>
-              </div>
-            </div>
+                  {settings?.courseSessionDir ? (
+                    <div className="settings-row-item">
+                      <div>
+                        <strong>媒体页登录态分区（Cookie 安全隔离）</strong>
+                        <p className="settings-hint">
+                          遵循安全规范，已登录站点的 Cookie 保留在 Chromium 原生隔离分区（重装/重打包 <code>{appBundleLabel}</code> 自动保留），不会明文写入 YAML 配置。
+                        </p>
+                        <p className="settings-hint mono">{settings.courseSessionDir}</p>
+                      </div>
+                      <button
+                        type="button"
+                        className="ghost-button compact"
+                        onClick={() => onRevealPath(settings.courseSessionDir!)}
+                      >
+                        打开目录
+                      </button>
+                    </div>
+                  ) : null}
+                </section>
 
-            <div className="settings-row-item">
-              <div>
-                <strong>
-                  界面缩放（{noteShortcutHint.mod}+ / {noteShortcutHint.mod}- /{' '}
-                  {noteShortcutHint.mod}0）
-                </strong>
-                <p className="settings-hint">
-                  缩放变更后右上角会短暂浮现提示（1.5 秒自动淡出，悬停暂停，点击恢复 100%）。
-                </p>
-              </div>
-              <div className="zoom-pill">
-                <button
-                  type="button"
-                  className="zoom-step-btn"
-                  onClick={() => void onAdjustZoom({ target: 'ui', action: 'out' })}
-                >
-                  −
-                </button>
-                <StableActionButton
-                  className="zoom-reset-btn mono"
-                  idleLabel={`${Math.round(uiZoomFactor * 100)}%`}
-                  reserveLabels={[
-                    '67%',
-                    '75%',
-                    '80%',
-                    '90%',
-                    '100%',
-                    '110%',
-                    '125%',
-                    '150%',
-                    '175%',
-                    '200%'
-                  ]}
-                  onClick={() => void onAdjustZoom({ target: 'ui', action: 'reset' })}
-                />
-                <button
-                  type="button"
-                  className="zoom-step-btn"
-                  onClick={() => void onAdjustZoom({ target: 'ui', action: 'in' })}
-                >
-                  +
-                </button>
-              </div>
-            </div>
-
-            <div className="settings-row-item">
-              <div>
-                <strong>
-                  媒体页缩放（{shortcuts.courseZoomIn} / {shortcuts.courseZoomOut} /{' '}
-                  {shortcuts.courseZoomReset}）
-                </strong>
-                <p className="settings-hint">仅缩放内嵌媒体页，不影响学习台外框排版。</p>
-              </div>
-              <div className="zoom-pill">
-                <button
-                  type="button"
-                  className="zoom-step-btn"
-                  onClick={() => void onAdjustZoom({ target: 'course', action: 'out' })}
-                >
-                  −
-                </button>
-                <StableActionButton
-                  className="zoom-reset-btn mono"
-                  idleLabel={`${Math.round(courseZoom * 100)}%`}
-                  reserveLabels={[
-                    '67%',
-                    '75%',
-                    '80%',
-                    '90%',
-                    '100%',
-                    '110%',
-                    '125%',
-                    '150%',
-                    '175%',
-                    '200%'
-                  ]}
-                  onClick={() => void onAdjustZoom({ target: 'course', action: 'reset' })}
-                />
-                <button
-                  type="button"
-                  className="zoom-step-btn"
-                  onClick={() => void onAdjustZoom({ target: 'course', action: 'in' })}
-                >
-                  +
-                </button>
-              </div>
-            </div>
-
-            <div className="settings-row-item">
-              <div>
-                <strong>Obsidian Vault 成品笔记目录</strong>
-                <p className="settings-hint mono">{vaultPath || '默认应用 Vault 目录'}</p>
-              </div>
-              {vaultPath ? (
-                <button
-                  type="button"
-                  className="paper-button compact"
-                  onClick={() => onRevealPath(vaultPath)}
-                >
-                  <BookVaultIcon size={13} />
-                  {shortcuts.revealOpen}
-                </button>
-              ) : null}
-            </div>
-
-            {settings?.configPath ? (
-              <div className="settings-row-item">
-                <div>
-                  <strong>用户配置文件（YAML · 升级保留）</strong>
-                  <p className="settings-hint mono" data-testid="settings-config-path">
-                    {settings.configPath}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  className="paper-button compact"
-                  onClick={() => onRevealPath(settings.configPath!)}
-                >
-                  {shortcuts.revealShow}
-                </button>
+                <section className="paper-card settings-section">
+                  <div className="settings-row-item">
+                    <div>
+                      <strong>微内核插件健康状态</strong>
+                      <p className="settings-hint">
+                        当前 {plugins.filter((p) => p.state === 'active').length}/{plugins.length} 个插件运行中，单个插件异常只降级自身。
+                      </p>
+                    </div>
+                    <StableActionButton
+                      className="paper-button compact"
+                      idleLabel="查看诊断详情"
+                      icon={<ShieldCheckIcon size={14} />}
+                      onClick={() => setShowPluginHealth(true)}
+                      data-testid="open-plugin-health"
+                    />
+                  </div>
+                </section>
               </div>
             ) : null}
-
-            {settings?.courseSessionDir ? (
-              <div className="settings-row-item">
-                <div>
-                  <strong>媒体页登录态分区（Cookie 安全隔离）</strong>
-                  <p className="settings-hint">
-                    遵循安全规范，已登录站点的 Cookie 保留在 Chromium 原生隔离分区（重装/重打包{' '}
-                    <code>{appBundleLabel}</code> 自动保留），不会明文写入 YAML 配置。
-                  </p>
-                  <p className="settings-hint mono">{settings.courseSessionDir}</p>
-                </div>
-                <button
-                  type="button"
-                  className="ghost-button compact"
-                  onClick={() => onRevealPath(settings.courseSessionDir!)}
-                >
-                  打开目录
-                </button>
-              </div>
-            ) : null}
-          </div>
-
-          <div className="paper-card settings-section">
-            <StableActionButton
-              className="ghost-button compact"
-              idleLabel={`诊断：微内核插件健康状态（${
-                plugins.filter((p) => p.state === 'active').length
-              }/${plugins.length} 运行中）`}
-              icon={<ShieldCheckIcon size={14} />}
-              onClick={() => setShowPluginHealth(true)}
-              data-testid="open-plugin-health"
-            />
           </div>
         </div>
-      ) : null}
+      </div>
 
       {showAdvancedDistill ? (
         <div
@@ -2160,42 +2433,46 @@ export function SettingsModule({
               />
             </div>
             <div className="sa-overlay-body">
-              <label className="settings-field">
+              <div className="settings-field">
                 <span>画面抓帧算法</span>
-                <select
-                  className="paper-select"
+                <PaperSelect<WebDistillDetectionMode>
+                  ariaLabel="画面抓帧算法"
                   value={detectMode}
-                  onChange={(e) => {
+                  onChange={(next) => {
                     setAiPolicy((prev) => ({
                       ...prev,
-                      defaultDetectionMode: e.target.value as WebDistillDetectionMode
+                      defaultDetectionMode: next
                     }));
                     markDirty('ai');
                   }}
-                >
-                  <option value="scene">智能帧跳（推荐·翻页即抓）</option>
-                  <option value="hybrid">混合（帧跳 + 45s 保底）</option>
-                  <option value="interval">固定间隔（{defaultInterval}s）</option>
-                </select>
-              </label>
-              <label className="settings-field">
+                  options={[
+                    { value: 'scene', label: '智能帧跳（推荐·翻页即抓）' },
+                    { value: 'hybrid', label: '混合（帧跳 + 45s 保底）' },
+                    { value: 'interval', label: `固定间隔（${defaultInterval}s）` }
+                  ]}
+                  testId="advanced-detect-mode"
+                />
+              </div>
+              <div className="settings-field">
                 <span>帧跳灵敏度</span>
-                <select
-                  className="paper-select"
+                <PaperSelect<SceneSensitivity>
+                  ariaLabel="帧跳灵敏度"
                   value={sensitivity}
-                  onChange={(e) => {
+                  onChange={(next) => {
                     setAiPolicy((prev) => ({
                       ...prev,
-                      defaultSensitivity: e.target.value as SceneSensitivity
+                      defaultSensitivity: next
                     }));
                     markDirty('ai');
                   }}
-                >
-                  <option value="low">低（仅大换页）</option>
-                  <option value="medium">标准（平衡去重）</option>
-                  <option value="high">高（PPT 逐行/板书变化）</option>
-                </select>
-              </label>
+                  options={[
+                    { value: 'low', label: '低（仅大换页）' },
+                    { value: 'medium', label: '标准（平衡去重）' },
+                    { value: 'high', label: '高（逐行/板书变化）' }
+                  ]}
+                  testId="advanced-sensitivity"
+                />
+              </div>
               <label className="settings-field">
                 <span>固定间隔采样（秒）</span>
                 <input

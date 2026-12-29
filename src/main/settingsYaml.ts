@@ -105,6 +105,7 @@ interface ParseContext {
  * instead of being coerced to a number and silently dropped back to defaults.
  */
 const STRING_VALUE_KEYS = new Set([
+  'vaultDir',
   'mode',
   'provider',
   'baseUrl',
@@ -126,7 +127,11 @@ const STRING_SEQUENCE_KEYS = new Set(['customTerms', 'hiddenModules']);
  * Optional defaults stay in memory when omitted from YAML. Auto-serializing
  * them would make an old file round-trip into a different settings object.
  */
-const OMITTED_DEFAULT_KEYS = new Set(['contentUseAdvanced']);
+const OMITTED_DEFAULT_KEYS = new Set(['contentUseAdvanced', 'frameFeedbackEnabled']);
+
+function isNonEmptyShortcutsRecord(key: string, value: UnknownRecord): boolean {
+  return key === 'shortcuts' && Object.keys(value).length > 0;
+}
 
 function reportIssue(
   ctx: ParseContext | null,
@@ -242,6 +247,7 @@ function appendMapping(lines: string[], record: UnknownRecord, indent: number): 
       continue;
     }
     if (isRecord(value)) {
+      if (key === 'shortcuts' && !isNonEmptyShortcutsRecord(key, value)) continue;
       if (hasSerializableEntries(value)) {
         lines.push(head);
         appendMapping(lines, value, indent + 2);

@@ -587,9 +587,16 @@ describe('theater mode recovery (B04)', () => {
     expect(enterScript).toContain('__studydeskTheaterObserver');
 
     wc.setScriptResult({ active: false });
+    const scriptsBeforeNavigation = wc.scripts().length;
     wc.emit('did-navigate-in-page', {}, 'https://www.bilibili.com/video/BV1test?p=2');
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(wc.scripts().at(-1)).toContain('studydesk-theater-style');
+    const navigationScripts = wc.scripts().slice(scriptsBeforeNavigation);
+    expect(navigationScripts).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('studydesk-theater-style'),
+        expect.stringContaining('__studydeskRateController')
+      ])
+    );
     expect(plugin.getBrowserNavState().theaterActive).toBe(false);
 
     // Re-enter, then let the detached-node watcher announce itself.

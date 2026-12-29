@@ -1,4 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent
+} from 'react';
 import type { VaultDocument } from '../../../../shared/vaultWorkspace';
 import { buildVaultAssetProtocolUrl } from '../../../../shared/vaultWorkspace';
 import { LiveMarkdownEditor, type LiveMarkdownEditorHandle } from '../../ui/LiveMarkdownEditor';
@@ -6,6 +12,8 @@ import { extractMarkdownHeadings, renderPaperMarkdown } from '../../ui/MarkdownR
 import { VaultDocumentMenu } from './VaultDocumentMenu';
 import { VaultPropertiesPanel, type VaultPropertyPatchOp } from './VaultPropertiesPanel';
 import { desktopShortcutLabels } from '../../../../shared/shortcutLabels';
+import { resolveNoteEditorShortcutCommand } from '../../../../shared/shortcutRegistry';
+import { useEffectiveShortcuts } from '../../features/shortcuts/effectiveShortcuts';
 import { VaultOutlinePanel, type VaultHeading } from './VaultOutlinePanel';
 import type { VaultTabsAction, VaultTabsState } from './vaultTabsState';
 import {
@@ -95,6 +103,43 @@ export function VaultEditorPane(p: VaultEditorPaneProps) {
   const containers = useRef<Record<string, HTMLDivElement | null>>({});
   const [moreOpen, setMoreOpen] = useState(false);
   const active = p.state.tabs.find((t) => t.tabId === p.state.activeTabId);
+  const effectiveBindings = useEffectiveShortcuts();
+
+  // Pane-level keyboard owner (bubbling phase): editor textareas stop propagation on
+  // matched shortcuts, while non-text areas / toolbar buttons still trigger effective save
+  // and source-mode bindings. Timestamp stays disabled in Vault.
+  const handlePaneKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
+    if (p.active === false) return;
+    if (
+      event.defaultPrevented ||
+      event.nativeEvent.isComposing ||
+      event.keyCode === 229 ||
+      (window as unknown as { __studydeskShortcutCapture?: boolean }).__studydeskShortcutCapture
+    ) {
+      return;
+    }
+    const command = resolveNoteEditorShortcutCommand(
+      event.nativeEvent,
+      {
+        save: effectiveBindings['notes.saveNote'],
+        timestamp: effectiveBindings['notes.insertTimestamp'],
+        toggleSource: effectiveBindings['notes.toggleSourceMode']
+      },
+      { disableTimestamp: true }
+    );
+    if (!command || command === 'timestamp' || !active) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (command === 'save') {
+      p.onSave(active.tabId);
+    } else {
+      p.dispatch({
+        type: 'setTabViewMode',
+        tabId: active.tabId,
+        viewMode: active.viewMode === 'source' ? 'live' : 'source'
+      });
+    }
+  };
 
   useEffect(() => {
     setMoreOpen(false);
@@ -180,7 +225,7 @@ export function VaultEditorPane(p: VaultEditorPaneProps) {
   };
 
   return (
-    <div className="vault-workspace">
+    <div className="vault-workspace" onKeyDown={handlePaneKeyDown}>
       {active ? (
         <div className="vault-toolbar">
           <div className="vault-toolbar-nav">
@@ -395,10 +440,6 @@ export function VaultEditorPane(p: VaultEditorPaneProps) {
                           {locked && (
                             <span>
                               {doc.readOnlyReason || doc.protection.reason || '此笔记已锁定'}
-                              {doc.protection.lockingTaskId &&
-                                `（任务：${doc.protection.lockingTaskId}）`}
-                              {doc.protection.remediationHint &&
-                                ` ${doc.protection.remediationHint}`}
                             </span>
                           )}
                           {tab.missing && <span>文件已移除</span>}
@@ -470,6 +511,13 @@ export function VaultEditorPane(p: VaultEditorPaneProps) {
                             value={tab.body}
                             onChange={(body) => p.onDraftChange(tab.tabId, body)}
                             onSave={() => p.onSave(tab.tabId)}
+                            onToggleSourceMode={() =>
+                              p.dispatch({
+                                type: 'setTabViewMode',
+                                tabId: tab.tabId,
+                                viewMode: tab.viewMode === 'source' ? 'live' : 'source'
+                              })
+                            }
                             onCompositionStateChange={(composing) =>
                               p.onCompositionChange(tab.tabId, composing)
                             }

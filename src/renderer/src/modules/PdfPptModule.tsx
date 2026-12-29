@@ -7,7 +7,8 @@ import {
   type DragEvent as ReactDragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
-  type ReactElement
+  type ReactElement,
+  type RefObject
 } from 'react';
 import type { ModuleSurfaceMode } from '../../../shared/modules';
 import type {
@@ -18,6 +19,10 @@ import type {
   SaveDocumentExcerptInput
 } from '../../../shared/pdfPpt';
 import type { CreateQuestionInput } from '../../../shared/practice';
+import {
+  clampRestoredPage,
+  type PdfSessionState
+} from '../features/studyDesk/moduleSessionCache';
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
@@ -31,6 +36,7 @@ import {
   TrashIcon
 } from '../ui/Icons';
 import { StableActionButton } from '../ui/StableActionButton';
+import { trapTabKey } from '../ui/topModalStack';
 import { desktopShortcutLabels } from '../../../shared/shortcutLabels';
 import {
   EXCERPTS_WIDTH_MAX,
@@ -151,6 +157,7 @@ interface PdfPptModuleProps {
   onToast: (tone: 'info' | 'success' | 'error', text: string) => void;
   onCreateQuestionFromExcerpt?: (input: CreateQuestionInput) => Promise<boolean>;
   onDetachWindow?: () => void;
+  sessionCache?: { pdf?: PdfSessionState };
 }
 
 const MIN_PDF_ZOOM = 0.5;
@@ -220,15 +227,145 @@ function MoreIcon({ size = 15 }: { size?: number }): ReactElement {
   );
 }
 
-function InlineDeleteConfirm({
+export type PdfEscLayer = 'deleteConfirm' | 'moreMenu' | 'text' | 'kbdCrop';
+
+export interface PdfEscLayerState {
+  deleteConfirm: boolean;
+  moreMenu: boolean;
+  text: boolean;
+  kbdCrop: boolean;
+}
+
+export interface PdfEscLayerSequence {
+  deleteConfirm: number;
+  moreMenu: number;
+  text: number;
+  kbdCrop: number;
+}
+
+const PDF_ESC_LAYER_ORDER: readonly PdfEscLayer[] = [
+  'deleteConfirm',
+  'moreMenu',
+  'text',
+  'kbdCrop'
+];
+
+/** Picks the most recently opened layer that is still open (Astra B07). */
+export function resolvePdfEscLayer(
+  open: PdfEscLayerState,
+  openedAt: Readonly<PdfEscLayerSequence>
+): PdfEscLayer | null {
+  let top: PdfEscLayer | null = null;
+  let topSequence = -1;
+  for (const layer of PDF_ESC_LAYER_ORDER) {
+    if (!open[layer]) continue;
+    const sequence = openedAt[layer] ?? 0;
+    if (sequence > topSequence) {
+      topSequence = sequence;
+      top = layer;
+    }
+  }
+  return top;
+}
+
+/** Closes exactly one layer (the topmost) and leaves every other layer open. */
+export function closePdfEscLayer(
+  open: PdfEscLayerState,
+  openedAt: Readonly<PdfEscLayerSequence>
+): { layer: PdfEscLayer | null; nextOpen: PdfEscLayerState } {
+  const layer = resolvePdfEscLayer(open, openedAt);
+  if (!layer) return { layer: null, nextOpen: open };
+  const nextOpen: PdfEscLayerState = { ...open };
+  nextOpen[layer] = false;
+  return { layer, nextOpen };
+}
+
+export function shouldHandlePdfEscape(
+  event: { key: string; defaultPrevented?: boolean; isComposing?: boolean; keyCode?: number },
+  composing = false
+): boolean {
+  if (event.key !== 'Escape') return false;
+  if (event.defaultPrevented === true) return false;
+  if (composing || event.isComposing === true || event.keyCode === 229) return false;
+  return true;
+}
+
+export function isPdfPagingSuspended(open: {
+  deleteConfirm: boolean;
+  moreMenu: boolean;
+  text: boolean;
+}): boolean {
+  return open.deleteConfirm || open.moreMenu || open.text;
+}
+
+export interface PdfAnchorRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export const PDF_DELETE_CONFIRM_WIDTH = 288;
+export const PDF_DELETE_CONFIRM_HEIGHT = 104;
+
+/**
+ * Anchors the delete confirmation to its trigger (right-aligned, flipping
+ * above when the row is near the viewport bottom) so it never inserts a row
+ * into the list and pushes content down (Astra B02).
+ */
+export function placePdfDeleteConfirm(
+  anchor: PdfAnchorRect,
+  popover: { width: number; height: number },
+  viewport: { width: number; height: number }
+): { left: number; top: number; placement: 'below' | 'above' } {
+  const margin = 8;
+  const gap = 6;
+  const width = Math.max(0, popover.width);
+  const height = Math.max(0, popover.height);
+  const maxLeft = Math.max(margin, viewport.width - margin - width);
+  const left = Math.min(Math.max(margin, anchor.left + anchor.width - width), maxLeft);
+  let placement: 'below' | 'above' = 'below';
+  let top = anchor.top + anchor.height + gap;
+  if (top + height > viewport.height - margin) {
+    const above = anchor.top - gap - height;
+    if (above >= margin) {
+      top = above;
+      placement = 'above';
+    } else {
+      top = Math.max(margin, viewport.height - margin - height);
+    }
+  }
+  return { left: Math.round(left), top: Math.round(top), placement };
+}
+
+function PdfDeleteConfirm({
   onConfirm,
-  onCancel
+  onCancel,
+  placement,
+  popoverRef,
+  cancelRef
 }: {
   onConfirm: () => void;
   onCancel: () => void;
+  placement: { left: number; top: number; placement: 'below' | 'above' } | null;
+  popoverRef: RefObject<HTMLDivElement | null>;
+  cancelRef: RefObject<HTMLButtonElement | null>;
 }): ReactElement {
   return (
-    <div className="pdf-inline-confirm" role="alert" data-testid="pdf-inline-confirm">
+    <div
+      ref={popoverRef}
+      className={`pdf-inline-confirm pdf-delete-confirm${
+        placement ? ` is-anchored is-${placement.placement}` : ' is-centered'
+      }`}
+      role="alertdialog"
+      aria-modal="true"
+      aria-label="确认移除"
+      data-testid="pdf-inline-confirm"
+      style={placement ? { left: `${placement.left}px`, top: `${placement.top}px` } : undefined}
+      onKeyDown={(event) => {
+        if (event.key === 'Tab') trapTabKey(event, popoverRef.current);
+      }}
+    >
       <div className="pdf-inline-confirm-copy">
         <strong>确认移除？</strong>
         <span>仅从文档库移除记录，不删除原文件</span>
@@ -244,6 +381,7 @@ function InlineDeleteConfirm({
         </button>
         <button
           type="button"
+          ref={cancelRef}
           className="pdf-inline-confirm-btn"
           onClick={onCancel}
           data-testid="pdf-confirm-cancel"
@@ -293,19 +431,28 @@ export function PdfPptModule({
   openDocRequest = null,
   onToast,
   onCreateQuestionFromExcerpt,
-  onDetachWindow
+  onDetachWindow,
+  sessionCache
 }: PdfPptModuleProps): ReactElement {
   const shortcuts = desktopShortcutLabels();
+  const initialPdfCacheRef = useRef<PdfSessionState | undefined>(
+    openDocRequest ? undefined : sessionCache?.pdf
+  );
+  const pdfCache = initialPdfCacheRef.current;
   const [docs, setDocs] = useState<DocumentRecord[]>([]);
-  const [activeDocId, setActiveDocId] = useState<string | null>(null);
-  const [page, setPage] = useState(1);
+  const [activeDocId, setActiveDocId] = useState<string | null>(
+    pdfCache?.activeDocId ?? null
+  );
+  const [page, setPage] = useState(pdfCache?.page ?? 1);
   const [rendered, setRendered] = useState<DocumentPageRender | null>(null);
   const [loadingPage, setLoadingPage] = useState(false);
   const [excerpts, setExcerpts] = useState<DocumentExcerpt[]>([]);
   const [cropMode, setCropMode] = useState(true);
   const [showText, setShowText] = useState(false);
-  const [pdfZoom, setPdfZoom] = useState(1);
-  const [fitMode, setFitMode] = useState<'width' | 'page' | 'custom'>('width');
+  const [pdfZoom, setPdfZoom] = useState(pdfCache?.pdfZoom ?? 1);
+  const [fitMode, setFitMode] = useState<'width' | 'page' | 'custom'>(
+    pdfCache?.fitMode ?? 'width'
+  );
   const [showShelf, setShowShelf] = useState(true);
   const [showExcerpts, setShowExcerpts] = useState(true);
   const [paneWidths, setPaneWidths] = useState<PdfPaneWidths>(() => loadPaneWidths());
@@ -329,9 +476,22 @@ export function PdfPptModule({
   const [promoting, setPromoting] = useState(false);
   const [promotedDone, setPromotedDone] = useState(false);
   const [renderNonce, setRenderNonce] = useState(0);
+  const [deleteAnchor, setDeleteAnchor] = useState<PdfAnchorRect | null>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const readerStageRef = useRef<HTMLDivElement>(null);
   const moreMenuRef = useRef<HTMLDivElement>(null);
+  const moreTriggerRef = useRef<HTMLButtonElement>(null);
+  const deleteTriggerRef = useRef<HTMLElement | null>(null);
+  const confirmRef = useRef<HTMLDivElement>(null);
+  const confirmCancelRef = useRef<HTMLButtonElement>(null);
+  const pdfComposingRef = useRef(false);
+  const escLayerSequenceRef = useRef<PdfEscLayerSequence>({
+    deleteConfirm: 0,
+    moreMenu: 0,
+    text: 0,
+    kbdCrop: 0
+  });
+  const escLayerSeqCounterRef = useRef(0);
   const dragDepthRef = useRef(0);
   const paneDragCleanupRef = useRef<(() => void) | null>(null);
   const activeDocIdRef = useRef<string | null>(activeDocId);
@@ -340,6 +500,55 @@ export function PdfPptModule({
   const excerptsReqSeqByDocRef = useRef<Map<string, number>>(new Map());
   const draftRevRef = useRef(0);
   const lastRenderKeyRef = useRef<string | null>(null);
+
+  const markEscLayerOpened = useCallback((layer: PdfEscLayer): void => {
+    escLayerSeqCounterRef.current += 1;
+    escLayerSequenceRef.current[layer] = escLayerSeqCounterRef.current;
+  }, []);
+
+  const dismissPendingDelete = useCallback((): void => {
+    deleteTriggerRef.current = null;
+    setDeleteAnchor(null);
+    setPendingDelete(clearPendingDelete());
+  }, []);
+
+  const cancelPendingDelete = useCallback((): void => {
+    const trigger = deleteTriggerRef.current;
+    deleteTriggerRef.current = null;
+    setDeleteAnchor(null);
+    setPendingDelete(clearPendingDelete());
+    if (trigger && trigger.isConnected !== false) {
+      try {
+        trigger.focus();
+      } catch {
+        // Focus restore is best-effort if the row disappeared.
+      }
+    }
+  }, []);
+
+  const openDeleteConfirm = useCallback(
+    (next: PdfPendingDelete, trigger: HTMLElement | null): void => {
+      if (!next) {
+        cancelPendingDelete();
+        return;
+      }
+      deleteTriggerRef.current = trigger;
+      if (trigger && typeof trigger.getBoundingClientRect === 'function') {
+        const rect = trigger.getBoundingClientRect();
+        setDeleteAnchor({
+          left: rect.left,
+          top: rect.top,
+          width: rect.width,
+          height: rect.height
+        });
+      } else {
+        setDeleteAnchor(null);
+      }
+      markEscLayerOpened('deleteConfirm');
+      setPendingDelete(next);
+    },
+    [cancelPendingDelete, markEscLayerOpened]
+  );
 
   const activeDoc = docs.find((doc) => doc.id === activeDocId) ?? null;
   const visibleDocs = useMemo(() => filterDocuments(docs, docQuery), [docs, docQuery]);
@@ -388,6 +597,40 @@ export function PdfPptModule({
     void refreshDocs();
   }, [refreshDocs]);
 
+  // C06: background calibration after restoring cached activeDocId / page.
+  useEffect(() => {
+    if (!pdfCache?.activeDocId || !docs.length) return;
+    const found = docs.find((doc) => doc.id === pdfCache.activeDocId);
+    if (!found) {
+      if (activeDocId === pdfCache.activeDocId) {
+        setActiveDocId(null);
+        setPage(1);
+      }
+      return;
+    }
+    if (activeDocId === pdfCache.activeDocId) {
+      const maxPages =
+        rendered?.docId === found.id ? rendered.pageCount : (found.pageCount ?? pdfCache.page);
+      const clamped = clampRestoredPage(page, maxPages);
+      if (clamped !== page) setPage(clamped);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [docs]);
+
+  const latestPdfCacheRef = useRef<PdfSessionState>({
+    activeDocId,
+    page,
+    pdfZoom,
+    fitMode
+  });
+  latestPdfCacheRef.current = { activeDocId, page, pdfZoom, fitMode };
+  useEffect(() => {
+    return () => {
+      if (!sessionCache) return;
+      sessionCache.pdf = { ...latestPdfCacheRef.current };
+    };
+  }, [sessionCache]);
+
   useEffect(() => {
     if (!openDocRequest?.docId) return;
     const requestedPage =
@@ -395,11 +638,11 @@ export function PdfPptModule({
         ? Math.floor(openDocRequest.page)
         : 1;
     setMoreMenuOpen(false);
-    setPendingDelete(clearPendingDelete());
+    dismissPendingDelete();
     setActiveDocId(openDocRequest.docId);
     setPage(requestedPage);
     void refreshDocs();
-  }, [openDocRequest, refreshDocs]);
+  }, [openDocRequest, refreshDocs, dismissPendingDelete]);
 
   useEffect(() => {
     if (!openDocRequest?.docId || activeDocId !== openDocRequest.docId) return;
@@ -417,11 +660,11 @@ export function PdfPptModule({
   }, [activeDoc, activeDocId, docs, openDocRequest, page]);
 
   useEffect(() => {
-    setPendingDelete(clearPendingDelete());
+    dismissPendingDelete();
     setMoreMenuOpen(false);
     setExcerpts([]);
     if (activeDocId) void refreshExcerpts(activeDocId);
-  }, [activeDocId, refreshExcerpts]);
+  }, [activeDocId, refreshExcerpts, dismissPendingDelete]);
 
   useEffect(() => {
     if (!activeDocId || !activeDoc || !window.studydesk?.pdf) {
@@ -494,12 +737,12 @@ export function PdfPptModule({
     setShowText(false);
     setKbdCropOpen(false);
     setMoreMenuOpen(false);
-    setPendingDelete(clearPendingDelete());
-  }, []);
+    dismissPendingDelete();
+  }, [dismissPendingDelete]);
 
   const openDocument = (doc: DocumentRecord): void => {
     setMoreMenuOpen(false);
-    setPendingDelete(clearPendingDelete());
+    dismissPendingDelete();
     setShowText(false);
     setKbdCropOpen(false);
     setActiveDocId(doc.id);
@@ -558,7 +801,7 @@ export function PdfPptModule({
         if (refreshError) onToast('error', `文档列表刷新失败：${refreshError}`);
         if (first) {
           setDocQuery('');
-          setPendingDelete(clearPendingDelete());
+          dismissPendingDelete();
           setActiveDocId(first.id);
           setPage(1);
         }
@@ -575,7 +818,7 @@ export function PdfPptModule({
         setImportProgress('');
       }
     },
-    [onToast, refreshDocs]
+    [onToast, refreshDocs, dismissPendingDelete]
   );
 
   const importFromPaths = useCallback(
@@ -679,7 +922,7 @@ export function PdfPptModule({
   };
 
   const handleDeleteDoc = async (docId: string): Promise<void> => {
-    setPendingDelete(clearPendingDelete());
+    dismissPendingDelete();
     if (!window.studydesk?.pdf) return;
     try {
       const res = await window.studydesk.pdf.deleteDocument(docId);
@@ -699,7 +942,7 @@ export function PdfPptModule({
   };
 
   const handleDeleteExcerpt = async (excerptId: string): Promise<void> => {
-    setPendingDelete(clearPendingDelete());
+    dismissPendingDelete();
     if (!window.studydesk?.pdf) return;
     try {
       const res = await window.studydesk.pdf.deleteExcerpt(excerptId);
@@ -835,7 +1078,7 @@ export function PdfPptModule({
       if (res.ok) {
         setPromotedDone(true);
         window.setTimeout(() => setPromotedDone(false), 1600);
-        onToast('success', '已将文档摘录提交到待蒸馏池，可在「待蒸馏」交由 Agent 整理');
+        onToast('success', '已将文档摘录提交到蒸馏池，可在「蒸馏池」交由 Agent 整理');
       } else {
         onToast('error', res.error ?? '提交待蒸馏任务失败');
       }
@@ -918,6 +1161,15 @@ export function PdfPptModule({
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.defaultPrevented) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (
+        isPdfPagingSuspended({
+          deleteConfirm: pendingDelete !== null,
+          moreMenu: moreMenuOpen,
+          text: showText
+        })
+      ) {
+        return;
+      }
       const target = event.target as HTMLElement | null;
       if (
         target &&
@@ -944,21 +1196,80 @@ export function PdfPptModule({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeDoc, totalPages]);
+  }, [activeDoc, totalPages, pendingDelete, moreMenuOpen, showText]);
 
+  // Esc closes exactly the most recently opened layer (delete confirm →
+  // page text → more menu → keyboard crop), never all layers at once (B07).
   useEffect(() => {
-    if (!showText && !kbdCropOpen && !moreMenuOpen && !pendingDelete) return;
+    const onCompositionStart = (): void => {
+      pdfComposingRef.current = true;
+    };
+    const onCompositionEnd = (): void => {
+      pdfComposingRef.current = false;
+    };
+    const onWindowBlur = (): void => {
+      pdfComposingRef.current = false;
+    };
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape') return;
+      if (!shouldHandlePdfEscape(event, pdfComposingRef.current)) return;
+      const openLayers: PdfEscLayerState = {
+        deleteConfirm: pendingDelete !== null,
+        moreMenu: moreMenuOpen,
+        text: showText,
+        kbdCrop: kbdCropOpen
+      };
+      const { layer } = closePdfEscLayer(openLayers, escLayerSequenceRef.current);
+      if (!layer) return;
       event.preventDefault();
-      setShowText(false);
-      setKbdCropOpen(false);
-      setMoreMenuOpen(false);
-      setPendingDelete(clearPendingDelete());
+      event.stopPropagation();
+      if (layer === 'deleteConfirm') {
+        cancelPendingDelete();
+      } else if (layer === 'moreMenu') {
+        setMoreMenuOpen(false);
+        moreTriggerRef.current?.focus();
+      } else if (layer === 'text') {
+        setShowText(false);
+        moreTriggerRef.current?.focus();
+      } else {
+        setKbdCropOpen(false);
+        moreTriggerRef.current?.focus();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showText, kbdCropOpen, moreMenuOpen, pendingDelete]);
+    window.addEventListener('compositionstart', onCompositionStart, true);
+    window.addEventListener('compositionend', onCompositionEnd, true);
+    window.addEventListener('blur', onWindowBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('compositionstart', onCompositionStart, true);
+      window.removeEventListener('compositionend', onCompositionEnd, true);
+      window.removeEventListener('blur', onWindowBlur);
+    };
+  }, [showText, kbdCropOpen, moreMenuOpen, pendingDelete, cancelPendingDelete]);
+
+  // Focus the safer "取消" action when the delete confirmation opens, and
+  // keep the anchored popover attached to its trigger while scrolling/resizing.
+  useEffect(() => {
+    if (!pendingDelete) return;
+    confirmCancelRef.current?.focus();
+    const updateAnchor = (): void => {
+      const trigger = deleteTriggerRef.current;
+      if (!trigger || trigger.isConnected === false) return;
+      const rect = trigger.getBoundingClientRect();
+      setDeleteAnchor({
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height
+      });
+    };
+    window.addEventListener('scroll', updateAnchor, true);
+    window.addEventListener('resize', updateAnchor);
+    return () => {
+      window.removeEventListener('scroll', updateAnchor, true);
+      window.removeEventListener('resize', updateAnchor);
+    };
+  }, [pendingDelete]);
 
   useEffect(() => {
     if (!moreMenuOpen) return;
@@ -1041,6 +1352,14 @@ export function PdfPptModule({
   };
 
   const layoutClass = `pdf-layout${!showShelf && !showExcerpts ? ' no-both' : !showShelf ? ' no-left' : !showExcerpts ? ' no-right' : ''}`;
+  const deleteConfirmPlacement =
+    pendingDelete && deleteAnchor && typeof window !== 'undefined'
+      ? placePdfDeleteConfirm(
+          deleteAnchor,
+          { width: PDF_DELETE_CONFIRM_WIDTH, height: PDF_DELETE_CONFIRM_HEIGHT },
+          { width: window.innerWidth, height: window.innerHeight }
+        )
+      : null;
 
   return (
     <section
@@ -1216,8 +1535,16 @@ export function PdfPptModule({
               <div className="pdf-more-wrap" ref={moreMenuRef}>
                 <button
                   type="button"
+                  ref={moreTriggerRef}
                   className={`icon-button pdf-more-trigger${moreMenuOpen ? ' is-active' : ''}`}
-                  onClick={() => setMoreMenuOpen((open) => !open)}
+                  onClick={() => {
+                    if (moreMenuOpen) {
+                      setMoreMenuOpen(false);
+                      return;
+                    }
+                    markEscLayerOpened('moreMenu');
+                    setMoreMenuOpen(true);
+                  }}
                   aria-label="更多操作"
                   aria-haspopup="menu"
                   aria-expanded={moreMenuOpen}
@@ -1239,7 +1566,9 @@ export function PdfPptModule({
                       className="pdf-more-item"
                       onClick={() => {
                         setMoreMenuOpen(false);
+                        if (!kbdCropOpen) markEscLayerOpened('kbdCrop');
                         toggleKbdCrop();
+                        moreTriggerRef.current?.focus();
                       }}
                     >
                       <CrosshairIcon size={14} strokeWidth={1.6} />
@@ -1252,7 +1581,9 @@ export function PdfPptModule({
                       className="pdf-more-item"
                       onClick={() => {
                         setMoreMenuOpen(false);
+                        if (!showText) markEscLayerOpened('text');
                         setShowText((visible) => !visible);
+                        moreTriggerRef.current?.focus();
                       }}
                     >
                       <EyeIcon size={14} strokeWidth={1.6} />
@@ -1288,6 +1619,7 @@ export function PdfPptModule({
                           className="pdf-more-item"
                           onClick={() => {
                             setMoreMenuOpen(false);
+                            moreTriggerRef.current?.focus();
                             onDetachWindow?.();
                           }}
                         >
@@ -1359,8 +1691,11 @@ export function PdfPptModule({
                               <button
                                 type="button"
                                 className="icon-button danger doc-delete-btn"
-                                onClick={() =>
-                                  setPendingDelete((previous) => requestDocDelete(previous, doc.id))
+                                onClick={(event) =>
+                                  openDeleteConfirm(
+                                    requestDocDelete(pendingDelete, doc.id),
+                                    event.currentTarget
+                                  )
                                 }
                                 aria-label={`删除 ${doc.title}`}
                                 title="从文档库移除记录（不删除原文件）"
@@ -1368,12 +1703,6 @@ export function PdfPptModule({
                                 <TrashIcon size={12} strokeWidth={1.6} />
                               </button>
                             </div>
-                            {confirming ? (
-                              <InlineDeleteConfirm
-                                onConfirm={() => void handleDeleteDoc(doc.id)}
-                                onCancel={() => setPendingDelete(clearPendingDelete())}
-                              />
-                            ) : null}
                           </li>
                         );
                       })}
@@ -1666,7 +1995,15 @@ export function PdfPptModule({
                               onClick={() => setPage(item.page)}
                               title={`跳回第 ${item.page} 页`}
                             >
-                              <img src={item.imageUrl} alt={`P.${item.page} 摘录`} />
+                              <img
+                                src={item.imageUrl}
+                                alt={`P.${item.page} 摘录`}
+                                loading="lazy"
+                                decoding="async"
+                                width={320}
+                                height={180}
+                                draggable={false}
+                              />
                             </button>
                             <div className="excerpt-body">
                               <div className="card-meta">
@@ -1689,9 +2026,10 @@ export function PdfPptModule({
                                 <button
                                   type="button"
                                   className="icon-button danger card-delete-btn"
-                                  onClick={() =>
-                                    setPendingDelete((previous) =>
-                                      requestExcerptDelete(previous, item.id)
+                                  onClick={(event) =>
+                                    openDeleteConfirm(
+                                      requestExcerptDelete(pendingDelete, item.id),
+                                      event.currentTarget
                                     )
                                   }
                                   aria-label="删除摘录"
@@ -1700,12 +2038,6 @@ export function PdfPptModule({
                                   <TrashIcon size={11} strokeWidth={1.6} />
                                 </button>
                               </div>
-                              {confirming ? (
-                                <InlineDeleteConfirm
-                                  onConfirm={() => void handleDeleteExcerpt(item.id)}
-                                  onCancel={() => setPendingDelete(clearPendingDelete())}
-                                />
-                              ) : null}
                               {item.note ? <p className="excerpt-note">{item.note}</p> : null}
                             </div>
                           </li>
@@ -1834,20 +2166,17 @@ export function PdfPptModule({
                           <button
                             type="button"
                             className="icon-button danger pdf-doc-card-delete"
-                            onClick={() =>
-                              setPendingDelete((previous) => requestDocDelete(previous, doc.id))
+                            onClick={(event) =>
+                              openDeleteConfirm(
+                                requestDocDelete(pendingDelete, doc.id),
+                                event.currentTarget
+                              )
                             }
                             aria-label={`删除 ${doc.title}`}
                             title="从文档库移除记录（不删除原文件）"
                           >
                             <TrashIcon size={12} strokeWidth={1.6} />
                           </button>
-                          {confirming ? (
-                            <InlineDeleteConfirm
-                              onConfirm={() => void handleDeleteDoc(doc.id)}
-                              onCancel={() => setPendingDelete(clearPendingDelete())}
-                            />
-                          ) : null}
                         </article>
                       </li>
                     );
@@ -1858,6 +2187,26 @@ export function PdfPptModule({
           )}
         </div>
       )}
+      {pendingDelete ? (
+        <div
+          className="pdf-delete-confirm-layer"
+          data-testid="pdf-delete-confirm-layer"
+          onPointerDown={(event) => {
+            if (event.target === event.currentTarget) cancelPendingDelete();
+          }}
+        >
+          <PdfDeleteConfirm
+            placement={deleteConfirmPlacement}
+            popoverRef={confirmRef}
+            cancelRef={confirmCancelRef}
+            onConfirm={() => {
+              if (pendingDelete.kind === 'doc') void handleDeleteDoc(pendingDelete.docId);
+              else void handleDeleteExcerpt(pendingDelete.excerptId);
+            }}
+            onCancel={cancelPendingDelete}
+          />
+        </div>
+      ) : null}
     </section>
   );
 }

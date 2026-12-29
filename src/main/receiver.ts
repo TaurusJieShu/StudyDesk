@@ -1,3 +1,4 @@
+import { handleDeskReceiverRoute, type ReceiverDeskApi } from './deskReceiverRoutes';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -151,6 +152,7 @@ export interface ReceiverOptions {
   /** Persistent idempotency lookup (e.g. backed by SQLite operation_id) so retries survive restart. */
   findIdempotentCapture?: (operationId: string) => CaptureOutcome | null;
   notes?: ReceiverNotesApi;
+  desk?: ReceiverDeskApi;
   vpm?: ReceiverVpmApi;
   /** Routes registered by plugins through the kernel's `RouteRegistry`. */
   routes?: ReceiverRouteSource;
@@ -497,6 +499,9 @@ export function createReceiver(options: ReceiverOptions): Promise<ReceiverHandle
   const sanitizeErrorBody = (status: number, body: object): Record<string, unknown> => {
     if (status < 400) return body as Record<string, unknown>;
     const next: Record<string, unknown> = { ...(body as Record<string, unknown>) };
+    if (status === 503 && next.code === 'DESK_UNAVAILABLE') {
+      return { ok: false, code: 'DESK_UNAVAILABLE', error: 'Desk service is unavailable' };
+    }
     if (status >= 500) {
       const code =
         typeof next.code === 'string' && SAFE_5XX_ERROR_CODES.has(next.code)
@@ -671,12 +676,35 @@ export function createReceiver(options: ReceiverOptions): Promise<ReceiverHandle
           return;
         }
         if (!originAllowed(req.headers.origin)) {
-          json(res, 403, { ok: false, error: 'origin not allowed' });
+          json(res, 403, {
+            ok: false,
+            ...(pathname.startsWith('/api/desk/') ? { code: 'ORIGIN_NOT_ALLOWED' } : {}),
+            error: 'origin not allowed'
+          });
           return;
         }
         if (!authorized(req, url)) {
-          json(res, 401, { ok: false, error: 'missing or invalid token' });
+          json(res, 401, {
+            ok: false,
+            ...(pathname.startsWith('/api/desk/') ? { code: 'UNAUTHORIZED' } : {}),
+            error: 'missing or invalid token'
+          });
           return;
+        }
+        if (req.method === 'POST' && pathname.startsWith('/api/desk/')) {
+          const raw = await readBody(req, 2 * 1024 * 1024);
+          let body: unknown;
+          try {
+            body = JSON.parse(raw.toString('utf8') || '{}');
+          } catch {
+            json(res, 400, { ok: false, code: 'INVALID_JSON', error: 'Invalid JSON' });
+            return;
+          }
+          const result = await handleDeskReceiverRoute(pathname, body, options.desk);
+          if (result) {
+            json(res, result.status, result.body);
+            return;
+          }
         }
         if (options.routes) {
           let routeList: ReceiverRouteEntry[] = [];
@@ -881,6 +909,8 @@ export function createReceiver(options: ReceiverOptions): Promise<ReceiverHandle
               subject: body.subject,
               course: body.course,
               assetPath: body.assetPath,
+              cardId: typeof body.cardId === 'string' ? body.cardId : undefined,
+              artifactId: typeof body.artifactId === 'string' ? body.artifactId : undefined,
               buffer,
               overwrite: body.overwrite === true
             });

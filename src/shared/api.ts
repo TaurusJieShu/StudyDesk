@@ -1,3 +1,4 @@
+import type { FrameFeedbackExportResult, FrameFeedbackStats } from './frameFeedback';
 import type { VaultWorkspaceApi } from './vaultWorkspace';
 import type { Rect } from '../entities/card/geometry';
 import type { ModuleId, ViewportBounds } from './modules';
@@ -30,6 +31,7 @@ import type {
   CardDto,
   CardSeekInput,
   CardsPayload,
+  PlaybackTickPayload,
   CourseOpenRequest,
   CourseOpenResult,
   DistillAudioChunkPayload,
@@ -60,7 +62,12 @@ import type {
   TestEndpointResult,
   ToastPayload,
   TasksBridgeApi,
+  TaskAssignProjectInput,
+  TaskAssignProjectResult,
+  TaskSetArchivedInput,
+  TaskSetArchivedResult,
   UiShellCommand,
+  ShortcutTriggerPayload,
   UpdateDistillTaskInput,
   UpdateSettingsInput,
   InsertInlineImageCardInput,
@@ -90,18 +97,21 @@ export interface CardSaveNoteResult {
 export interface StudyDeskApi {
   getPathForFile?(file: File): string | null;
   vaultWorkspace?: VaultWorkspaceApi;
-  /** StudyDesk 「研习案头」 home desk bridge (11 typed methods + change/action events). */
+  /** StudyDesk 「研习案头」 home desk bridge (typed methods + change/action events). */
   desk: DeskBridgeApi;
   /** Task material inspector, source actions and local-video Vault maintenance. */
   tasks: TasksBridgeApi;
   getSnapshot(): Promise<SnapshotPayload>;
   onState(listener: (state: AppState) => void): () => void;
+  onPlaybackTick?(listener: (payload: PlaybackTickPayload) => void): () => void;
   onCards(listener: (payload: CardsPayload) => void): () => void;
   onFocusNote(listener: (payload: { cardId: string }) => void): () => void;
   onToast(listener: (payload: ToastPayload) => void): () => void;
   onAudioGrabRequest(listener: (payload: AudioGrabRequest) => void): () => void;
   onOpenUrlEditor(listener: () => void): () => void;
   onUiCommand?(listener: (command: UiShellCommand) => void): () => void;
+  onShortcutTriggered?(listener: (payload: ShortcutTriggerPayload) => void): () => void;
+  setShortcutCaptureActive?(active: boolean): Promise<void>;
   adjustZoom?(request: ZoomAdjustRequest): Promise<ZoomAdjustResult>;
   readVaultNote?(relPath: string): Promise<VaultNoteReadResult>;
   revealVaultNote(relPath: string): Promise<VaultNoteRevealResult>;
@@ -138,6 +148,8 @@ export interface StudyDeskApi {
   promoteManualSession(input: PromoteManualSessionInput): Promise<DistillTaskActionResult>;
   updateTask(input: UpdateDistillTaskInput): Promise<DistillTaskActionResult>;
   deleteTask(taskId: string): Promise<{ ok: boolean; error?: string }>;
+  assignTasksProject(input: TaskAssignProjectInput): Promise<TaskAssignProjectResult>;
+  setTasksArchived(input: TaskSetArchivedInput): Promise<TaskSetArchivedResult>;
   /** Configurable one-click distillation pipelines (schemes, validation, runs). */
   listPipelines?(): Promise<PipelineCatalog>;
   savePipeline?(input: PipelineSaveInput): Promise<PipelineMutationResult>;
@@ -153,6 +165,20 @@ export interface StudyDeskApi {
   revealChromeExtension(): void;
   /** Unified Settings (ASR realtime/offline, OpenAI-compatible APIs, Embedding KB, Appearance). */
   getSettings?(): Promise<PublicStudyDeskSettings>;
+  pickVaultDir?(): Promise<{
+    ok: boolean;
+    vaultDir?: string;
+    requiresRestart?: boolean;
+    canceled?: boolean;
+    error?: string;
+  }>;
+  relaunchApp?(): Promise<void>;
+  frameFeedback?: {
+    getStats(): Promise<FrameFeedbackStats>;
+    openDir(): Promise<string>;
+    exportDataset(): Promise<FrameFeedbackExportResult>;
+    clear(): Promise<void>;
+  };
   updateSettings?(input: UpdateSettingsInput): Promise<SettingsUpdateResult>;
   testEndpoint?(kind: EndpointTestKind, draft?: EndpointTestDraft): Promise<TestEndpointResult>;
   /** Per-lesson foreground Markdown notes (strictly isolated by canonical lesson URL). */
@@ -166,6 +192,8 @@ export interface StudyDeskApi {
   searchKb?(query: string, limit?: number): Promise<KbSearchResult>;
   /** Run batch offline ASR for an offline-recorded distill task. */
   runOfflineAsr?(taskId: string): Promise<DistillTaskActionResult>;
+  /** Item 301: seal an interrupted web-auto preparation (offline ASR when needed). */
+  finishPreparation?(taskId: string): Promise<DistillTaskActionResult>;
   /** Generate an optional AI pre-organized private draft note using user-configured OpenAI-compatible LLM. */
   generateAiDraft?(taskId: string): Promise<AiDraftResult>;
   /** Read a previously generated private AI draft for user review before publishing to Vault. */

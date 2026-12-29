@@ -316,7 +316,7 @@ test('设置冲突：主窗设置页与独立队列窗快捷弹层 56s 不被旧
     await page.getByTestId('nav-tasks').click({ timeout: 8000 });
     await page.getByTestId('open-distill-strategy').waitFor({ state: 'visible', timeout: 8000 });
     const detachPromise = app.waitForEvent('window', { timeout: 10_000 });
-    await page.getByRole('button', { name: '独立窗口打开待蒸馏页' }).click({ timeout: 8000 });
+    await page.getByRole('button', { name: '独立窗口打开蒸馏池页' }).click({ timeout: 8000 });
     const queueWin = await detachPromise;
     await queueWin.waitForLoadState('domcontentloaded');
     await queueWin.getByTestId('open-distill-strategy').waitFor({ state: 'visible' });

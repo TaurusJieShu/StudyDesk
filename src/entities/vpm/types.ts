@@ -1,4 +1,5 @@
 import type { CardWithMeta } from '../store/studyStore';
+import type { FrameFeedbackLabelKind } from '../../shared/frameFeedback';
 
 /**
  * `local` only when every non-caption source is a locally running engine
@@ -99,6 +100,7 @@ export interface PackManifest {
 }
 
 export interface VpmScene {
+  user_frame_value?: 'useful' | 'unnecessary';
   index: number;
   t0: number;
   t1: number;
@@ -113,6 +115,9 @@ export interface VpmScene {
   /** Actual capture provenance when the card recorded one. */
   capture_source?: string | null;
   frame_origin?: 'manual_crop' | 'auto_distill';
+  /** Read-only feedback annotation (only attached when frameFeedbackEnabled is on). */
+  frame_value?: 'useful' | 'unnecessary';
+  label_kind?: FrameFeedbackLabelKind;
 }
 
 export interface VpmSegment {

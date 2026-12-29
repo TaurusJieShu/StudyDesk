@@ -8,7 +8,9 @@ import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { buildIcoBuffer, readPngDimensions } from './build-win-icon.mjs';
+import * as PE from 'pe-library';
+import * as ResEdit from 'resedit';
+import { readPngDimensions, validateWindowsIco } from './build-win-icon.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const output = path.join(root, 'dist-app', 'win-x64');
@@ -23,6 +25,7 @@ export const PAYLOAD_ENTRIES = [
   'scripts/mcp-guide.mjs',
   'scripts/notes-mcp-server.mjs',
   'scripts/practice-mcp-tools.mjs',
+  'scripts/desk-mcp-tools.mjs',
   'scripts/vpm-pack-tools.mjs',
   'scripts/demo-pack.mjs',
   'docs/连接Agent.md',
@@ -214,6 +217,90 @@ export function readPortableArchiveEntryNames(archivePath) {
   return entries;
 }
 
+/** Read a bounded file from a ZIP central directory without extracting paths to disk. */
+export function readPortableArchiveFile(archivePath, target) {
+  const data = fs.readFileSync(archivePath);
+  const end = findZipEndOfCentralDirectory(data);
+  if (end < 0) throw new Error('Portable ZIP end-of-central-directory record is missing');
+  const { entryCount, centralSize, centralOffset } = readZipCentralDirectoryMetadata(data, end);
+  const centralEnd = centralOffset + centralSize;
+  let cursor = centralOffset,
+    result;
+  for (let i = 0; i < entryCount; i++) {
+    if (cursor + 46 > centralEnd || data.readUInt32LE(cursor) !== ZIP_CENTRAL_FILE_SIGNATURE)
+      throw new Error('Invalid ZIP central entry');
+    const flags = data.readUInt16LE(cursor + 8),
+      method = data.readUInt16LE(cursor + 10);
+    const compressed = data.readUInt32LE(cursor + 20),
+      size = data.readUInt32LE(cursor + 24);
+    const nameLength = data.readUInt16LE(cursor + 28),
+      extraLength = data.readUInt16LE(cursor + 30),
+      commentLength = data.readUInt16LE(cursor + 32);
+    const next = cursor + 46 + nameLength + extraLength + commentLength;
+    if (next > centralEnd) throw new Error('Truncated ZIP central entry');
+    const name = decodeZipEntryName(data.subarray(cursor + 46, cursor + 46 + nameLength), flags, i);
+    if (name === target) {
+      if (result) throw new Error(`Duplicate ZIP entry: ${target}`);
+      if (
+        flags & 1 ||
+        ![0, 8].includes(method) ||
+        size > 4 * 1024 * 1024 ||
+        compressed > 4 * 1024 * 1024
+      )
+        throw new Error('Unsupported ZIP icon entry');
+      const offset = data.readUInt32LE(cursor + 42);
+      if (offset + 30 > centralOffset || data.readUInt32LE(offset) !== ZIP_LOCAL_FILE_SIGNATURE)
+        throw new Error('Invalid ZIP local entry');
+      const start = offset + 30 + data.readUInt16LE(offset + 26) + data.readUInt16LE(offset + 28);
+      if (start + compressed > centralOffset) throw new Error('Truncated ZIP icon entry');
+      const bytes = data.subarray(start, start + compressed);
+      result =
+        method === 0
+          ? Buffer.from(bytes)
+          : zlib.inflateRawSync(bytes, { maxOutputLength: 4 * 1024 * 1024 });
+      if (result.length !== size) throw new Error('Invalid ZIP icon size');
+    }
+    cursor = next;
+  }
+  if (!result) throw new Error(`Portable ZIP missing ${target}`);
+  return result;
+}
+
+/** Embed the branded icon and version metadata in the renamed Electron executable. */
+export function embedWindowsExecutableResources(exePath, iconPath, version) {
+  const icon = fs.readFileSync(iconPath);
+  validateWindowsIco(icon);
+  const exe = PE.NtExecutable.from(fs.readFileSync(exePath), { ignoreCert: true });
+  const resources = PE.NtExecutableResource.from(exe);
+  const icons = ResEdit.Data.IconFile.from(icon).icons.map((item) => item.data);
+  const groups = ResEdit.Resource.IconGroupEntry.fromEntries(resources.entries);
+  for (const group of groups.length ? groups : [{ id: 1, lang: 1033 }]) {
+    ResEdit.Resource.IconGroupEntry.replaceIconsForResource(
+      resources.entries,
+      group.id,
+      group.lang,
+      icons
+    );
+  }
+  const versions = ResEdit.Resource.VersionInfo.fromEntries(resources.entries);
+  for (const info of versions.length ? versions : [ResEdit.Resource.VersionInfo.createEmpty()]) {
+    info.setFileVersion(version, 1033);
+    info.setProductVersion(version, 1033);
+    const translations = info.getAllLanguagesForStringValues();
+    if (!translations.length) translations.push({ lang: 1033, codepage: 1200 });
+    for (const translation of translations)
+      info.setStringValues(translation, {
+        ProductName: 'StudyDesk',
+        FileDescription: 'StudyDesk',
+        FileVersion: version,
+        ProductVersion: version
+      });
+    info.outputToResourceEntries(resources.entries);
+  }
+  resources.outputResource(exe);
+  fs.writeFileSync(exePath, Buffer.from(exe.generate()));
+}
+
 /** Every regular file below stagingDir as a POSIX relative path (symlinks refused). */
 export function collectStagingFilePaths(stagingDir) {
   const root = path.resolve(stagingDir);
@@ -232,6 +319,39 @@ export function collectStagingFilePaths(stagingDir) {
   };
   walk(root);
   return files.sort();
+}
+
+const PRIVATE_PAYLOAD_BASENAME = /^(?:frame-feedback|StudyDesk-frames-.+)$/i;
+const PRIVATE_PAYLOAD_SUFFIXES = ['.sqlite', '.sqlite-wal', '.sqlite-shm', 'config.yaml'];
+
+function privatePayloadMatch(rel) {
+  const parts = rel.split('/').filter(Boolean);
+  if (parts[0] !== 'resources') return null;
+  let dependencyTree = false;
+  for (let index = 1; index < parts.length; index += 1) {
+    const part = parts[index];
+    if (part === 'node_modules') {
+      dependencyTree = true;
+      continue;
+    }
+    const lower = part.toLowerCase();
+    if (PRIVATE_PAYLOAD_BASENAME.test(part)) return parts.slice(0, index + 1).join('/');
+    if (!dependencyTree && PRIVATE_PAYLOAD_SUFFIXES.some((suffix) => lower.endsWith(suffix)))
+      return parts.slice(0, index + 1).join('/');
+  }
+  return null;
+}
+
+export function assertNoPrivatePayloadArtifacts(stagingDir, label = 'portable staging') {
+  const matches = [];
+  for (const rel of collectStagingFilePaths(stagingDir)) {
+    const hit = privatePayloadMatch(rel);
+    if (hit && !matches.includes(hit)) matches.push(hit);
+  }
+  if (matches.length > 0) {
+    throw new Error(`${label} 拒绝打包本机样本或敏感配置：${matches.slice(0, 20).join(', ')}`);
+  }
+  return { ok: true };
 }
 
 /**
@@ -355,6 +475,14 @@ export function validateIcons(packageRoot = root) {
       throw new Error(`Icon ${path.basename(iconPath)} must be ${size}x${size}`);
     }
   }
+  const ico = path.join(packageRoot, 'resources', 'icons', 'StudyDesk.ico');
+  requireFile(ico);
+  validateWindowsIco(fs.readFileSync(ico));
+  const png = path.join(packageRoot, 'resources', 'icons', 'StudyDesk-256.png');
+  requireFile(png);
+  const dimensions = readPngDimensions(fs.readFileSync(png), { strict: true });
+  if (dimensions.width !== 256 || dimensions.height !== 256)
+    throw new Error('StudyDesk-256.png must be 256x256');
 }
 
 export function validatePayloadLicensePreflight(packageRoot = root) {
@@ -503,6 +631,12 @@ ${fileLines}
 Delete "$INSTDIR\\Uninstall.exe"
 Delete "$INSTDIR\\${installMarker}"
 ${directoryLines}
+Delete "$DESKTOP\\StudyDesk.lnk"
+Delete "$SMPROGRAMS\\StudyDesk\\StudyDesk.lnk"
+Delete "$SMPROGRAMS\\StudyDesk\\卸载 StudyDesk.lnk"
+RMDir "$SMPROGRAMS\\StudyDesk"
+DeleteRegKey HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\StudyDesk"
+DeleteRegKey HKCU "Software\\StudyDesk"
 ; Non-recursive only: the installer directory is removed solely when empty.
 RMDir "$INSTDIR"
 SectionEnd`;
@@ -600,18 +734,21 @@ export function renderPortableZipScript({ stagingDir, archivePath }) {
   ].join('\n');
 }
 
-function runDryRun() {
-  validateWindowsPackageAcceptance(root);
-  const version = readProductVersion(root);
+export function renderWindowsPackagingPlan(version) {
   const names = windowsArtifactNames(version);
-  console.log(`Windows x64 packaging plan (no files written):
+  return `Windows x64 packaging plan (no files written):
 Licenses: LICENSE (Electron), LICENSES.chromium.html, THIRD_PARTY_NOTICES.md, LICENSE.StudyDesk
 Exclude: .swift source files and separately bundled GPLv3 FFmpeg/ffprobe executables
 Electron's ffmpeg.dll remains part of the Electron distribution
 Per-user install path: $LOCALAPPDATA\\Programs\\StudyDesk
 Portable: dist-app/win-x64/${names.portableZip} (contains StudyDesk.exe and resources/app/)
 Installer: dist-app/win-x64/${names.installer} (when makensis is available)
-${names.sums}: SHA-256 checksums of the portable ZIP and NSIS installer`);
+${names.sums}: SHA-256 checksums of the portable ZIP and NSIS installer`;
+}
+
+function runDryRun() {
+  validateWindowsPackageAcceptance(root);
+  console.log(renderWindowsPackagingPlan(readProductVersion(root)));
 }
 
 function resetDir(dir) {
@@ -625,9 +762,55 @@ function sha256File(file) {
   return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 }
 
-/** npm executable cross-platform: Windows needs npm.cmd for spawnSync. */
-function npmCommand() {
-  return process.platform === 'win32' ? 'npm.cmd' : 'npm';
+const NPM_BUILD_ARGUMENTS = new Set([
+  'run',
+  'build:helper',
+  'build:main',
+  'build:renderer',
+  'build:win-icon'
+]);
+
+/**
+ * Run fixed npm build arguments cross-platform without invoking npm.cmd
+ * directly. Node 24 on Windows rejects shell-less .cmd spawns with EINVAL.
+ * Inside npm scripts, reuse the current npm entry with node. Outside one,
+ * Windows goes through a fixed cmd.exe command line; no input is interpolated.
+ */
+export function runNpmSync(args, options = {}) {
+  const invocation = resolveNpmInvocation(args, {
+    platform: process.platform,
+    npmExecPath: process.env.npm_execpath,
+    exists: (candidate) => fs.existsSync(candidate)
+  });
+  return spawnSync(invocation.command, invocation.args, options);
+}
+
+/**
+ * Pure command plan so the Node 24 Windows behavior can be unit-tested
+ * without spawning or depending on the host platform.
+ */
+export function resolveNpmInvocation(
+  args,
+  context = {
+    platform: process.platform,
+    npmExecPath: process.env.npm_execpath,
+    exists: (candidate) => fs.existsSync(candidate)
+  }
+) {
+  if (!Array.isArray(args) || !args.every((arg) => NPM_BUILD_ARGUMENTS.has(arg))) {
+    throw new Error(`Refusing unexpected npm arguments: ${JSON.stringify(args)}`);
+  }
+  const npmExecPath = context.npmExecPath;
+  if (npmExecPath && context.exists(npmExecPath)) {
+    return { command: process.execPath, args: [npmExecPath, ...args] };
+  }
+  if (context.platform === 'win32') {
+    return {
+      command: process.env.ComSpec || 'cmd.exe',
+      args: ['/d', '/s', '/c', ['npm', ...args].join(' ')]
+    };
+  }
+  return { command: 'npm', args };
 }
 
 function crc32(buffer) {
@@ -738,10 +921,12 @@ export function verifyPortableReleaseArtifacts(releaseDir = output) {
     'LICENSES.chromium.html',
     'THIRD_PARTY_NOTICES.md',
     'resources/app/package.json',
+    'resources/app/resources/icons/StudyDesk.ico',
     'resources/app/dist/main/main.js',
     'resources/app/dist/preload/app.js',
     'resources/app/dist/renderer/index.html',
     'resources/app/scripts/practice-mcp-tools.mjs',
+    'resources/app/scripts/desk-mcp-tools.mjs',
     'resources/app/docs/连接Agent.md',
     'resources/app/docs/笔记写回约定.md',
     'resources/app/docs/Chrome扩展使用指南.md'
@@ -755,6 +940,10 @@ export function verifyPortableReleaseArtifacts(releaseDir = output) {
       );
     }
   }
+
+  validateWindowsIco(
+    readPortableArchiveFile(portable, 'resources/app/resources/icons/StudyDesk.ico')
+  );
 
   const sumsText = fs.readFileSync(sums, 'utf8');
   for (const [label, file, name] of [
@@ -805,6 +994,7 @@ export function validatePortableStaging(stagingDir, options = {}) {
     'resources/app/scripts/mcp-guide.mjs',
     'resources/app/scripts/notes-mcp-server.mjs',
     'resources/app/scripts/practice-mcp-tools.mjs',
+    'resources/app/scripts/desk-mcp-tools.mjs',
     'resources/app/scripts/vpm-pack-tools.mjs',
     'resources/app/scripts/demo-pack.mjs',
     'resources/app/docs/连接Agent.md',
@@ -815,6 +1005,7 @@ export function validatePortableStaging(stagingDir, options = {}) {
   for (const rel of required) {
     requireFile(path.join(stagingDir, rel));
   }
+  assertNoPrivatePayloadArtifacts(stagingDir);
   const entry = fs.readFileSync(path.join(stagingDir, 'StudyDesk.exe'));
   const peOffset = entry.length >= 64 ? entry.readUInt32LE(60) : 0;
   if (
@@ -882,7 +1073,7 @@ export function run() {
       ['run', 'build:renderer'],
       ['run', 'build:win-icon']
     ]) {
-      const step = spawnSync(npmCommand(), command, {
+      const step = runNpmSync(command, {
         cwd: root,
         stdio: 'inherit',
         env: { ...process.env, STUDYDESK_REQUIRE_HELPERS: '1' },
@@ -933,6 +1124,11 @@ export function run() {
     filter: (source) => !/\.swift$/i.test(source)
   });
   fs.renameSync(path.join(staging, 'electron.exe'), path.join(staging, 'StudyDesk.exe'));
+  embedWindowsExecutableResources(
+    path.join(staging, 'StudyDesk.exe'),
+    path.join(root, 'resources', 'icons', 'StudyDesk.ico'),
+    version
+  );
   copyPayloadInto(staging);
   writeLicenses(staging);
   validateTreeInventory(staging, 'portable');
@@ -967,15 +1163,7 @@ function buildInstaller({ staging, names, sums }) {
       else installManifest.push(rel);
     }
   })(app);
-  const icon = path.join(output, 'StudyDesk.ico');
-  fs.writeFileSync(
-    icon,
-    buildIcoBuffer(
-      [16, 32, 48, 128].map((size) =>
-        fs.readFileSync(path.join(root, 'extension', 'icons', `icon${size}.png`))
-      )
-    )
-  );
+  const icon = path.join(root, 'resources', 'icons', 'StudyDesk.ico');
   const nsis = path.join(output, 'installer.nsi');
   const escape = (s) => s.replace(/\$/g, '$$').replace(/"/g, '$\\"');
   const installMarker = 'StudyDesk.installation';
@@ -984,9 +1172,64 @@ function buildInstaller({ staging, names, sums }) {
   if (!uninstallSection.includes('IfFileExists "$INSTDIR\\StudyDesk.installation" marker_found')) {
     throw new Error('Uninstall section lost its install-marker boundary check');
   }
+  const version = readProductVersion(root);
+  const versionParts = version.split('.').map((part) => Number.parseInt(part, 10) || 0);
+  const versionQuad = [...versionParts, 0, 0, 0, 0].slice(0, 4).join('.');
   fs.writeFileSync(
     nsis,
-    `Unicode true\nName "StudyDesk"\nIcon "${escape(icon)}"\nOutFile "${escape(installer)}"\nRequestExecutionLevel user\nInstallDir "$LOCALAPPDATA\\Programs\\StudyDesk"\nSection\nSetOutPath "$INSTDIR"\nFile /r "${escape(app)}\\*"\nFileOpen $0 "$INSTDIR\\${installMarker}" w\nFileWrite $0 "${markerContents}"\nFileClose $0\nWriteUninstaller "$INSTDIR\\Uninstall.exe"\nSectionEnd\n${uninstallSection}\n`
+    `\ufeffUnicode true
+!include "MUI2.nsh"
+Name "StudyDesk"
+OutFile "${escape(installer)}"
+RequestExecutionLevel user
+InstallDir "$LOCALAPPDATA\\Programs\\StudyDesk"
+InstallDirRegKey HKCU "Software\\StudyDesk" "InstallDir"
+!define MUI_ICON "${escape(icon)}"
+!define MUI_UNICON "${escape(icon)}"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\\StudyDesk.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "立即启动 StudyDesk"
+VIProductVersion "${versionQuad}"
+VIAddVersionKey "ProductName" "StudyDesk"
+VIAddVersionKey "FileDescription" "StudyDesk"
+VIAddVersionKey "FileVersion" "${version}"
+VIAddVersionKey "ProductVersion" "${version}"
+VIAddVersionKey "LegalCopyright" "StudyDesk"
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_COMPONENTS
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_LANGUAGE "SimpChinese"
+!insertmacro MUI_LANGUAGE "English"
+Section "StudyDesk 主程序" MainSection
+SectionIn RO
+SetOutPath "$INSTDIR"
+File /r "${escape(app)}\\*"
+FileOpen $0 "$INSTDIR\\${installMarker}" w
+FileWrite $0 "${markerContents}"
+FileClose $0
+WriteUninstaller "$INSTDIR\\Uninstall.exe"
+WriteRegStr HKCU "Software\\StudyDesk" "InstallDir" "$INSTDIR"
+WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\StudyDesk" "DisplayName" "StudyDesk"
+WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\StudyDesk" "DisplayVersion" "${version}"
+WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\StudyDesk" "DisplayIcon" "$INSTDIR\\resources\\app\\resources\\icons\\StudyDesk.ico"
+WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\StudyDesk" "UninstallString" '"$INSTDIR\\Uninstall.exe"'
+WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\StudyDesk" "InstallLocation" "$INSTDIR"
+WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\StudyDesk" "Publisher" "StudyDesk"
+WriteRegDWORD HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\StudyDesk" "NoModify" 1
+WriteRegDWORD HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\StudyDesk" "NoRepair" 1
+SectionEnd
+Section "创建桌面快捷方式"
+CreateShortCut "$DESKTOP\\StudyDesk.lnk" "$INSTDIR\\StudyDesk.exe" "" "$INSTDIR\\resources\\app\\resources\\icons\\StudyDesk.ico"
+SectionEnd
+Section "创建开始菜单快捷方式"
+CreateDirectory "$SMPROGRAMS\\StudyDesk"
+CreateShortCut "$SMPROGRAMS\\StudyDesk\\StudyDesk.lnk" "$INSTDIR\\StudyDesk.exe" "" "$INSTDIR\\resources\\app\\resources\\icons\\StudyDesk.ico"
+CreateShortCut "$SMPROGRAMS\\StudyDesk\\卸载 StudyDesk.lnk" "$INSTDIR\\Uninstall.exe" "" "$INSTDIR\\resources\\app\\resources\\icons\\StudyDesk.ico"
+SectionEnd
+${uninstallSection}
+`,
+    'utf8'
   );
   const result = spawnSync('makensis', [nsis], {
     stdio: 'inherit',

@@ -814,70 +814,51 @@ describe('Astra #06 P1-08: conflicting publish run mirrors stay locked', () => {
     expect(assessment).toEqual({ active: true, pending: true, malformed: true });
   });
 
-  it('re-hashes the target and rechecks intent identity immediately before archiving', () => {
+  it('archives a stale intent without touching the user-edited note and still blocks active writes', () => {
     const root = path.join(tmpRoot, 'p1-08-lock');
     const notesDir = path.join(root, 'notes');
     const draftsDir = path.join(root, 'drafts');
     fs.mkdirSync(notesDir, { recursive: true });
     fs.mkdirSync(path.join(draftsDir, 'publish-intents'), { recursive: true });
     const target = path.join(notesDir, 'a.md');
-    const body = 'AAAA';
-    const replacement = 'BBBB';
+    const body = '用户手动修改后的正文';
     fs.writeFileSync(target, body, 'utf8');
     const draftHash = sha256('draft');
-    fs.writeFileSync(
-      path.join(draftsDir, 'publish-intents', 't.json'),
-      JSON.stringify({
-        version: 1,
-        taskId: 't',
+    const intentPath = path.join(draftsDir, 'publish-intents', 't.json');
+    const staleIntent = JSON.stringify({
+      version: 1,
+      taskId: 't',
+      relPath: 'notes/a.md',
+      draftHash,
+      receipt: {
         relPath: 'notes/a.md',
-        draftHash,
-        receipt: {
-          relPath: 'notes/a.md',
-          fileHash: sha256(body),
-          bodyHash: sha256(body),
-          draftHash
-        }
-      }),
-      'utf8'
-    );
-    const stat = fs.lstatSync(target, { bigint: true });
-    const identity = {
-      dev: stat.dev.toString(),
-      ino: stat.ino.toString(),
-      birthtimeNs: stat.birthtimeNs.toString()
-    };
+        fileHash: sha256('old published body'),
+        bodyHash: sha256('old published body'),
+        draftHash
+      }
+    });
+    fs.writeFileSync(intentPath, staleIntent, 'utf8');
     const lock = new VaultPublishLock({
       draftsDir,
-      getTaskStatus: () => 'failed',
-      hasPendingRun: () => false
+      getTaskStatus: () => 'failed'
     });
-    expect(lock.inspectPathProtection('notes/a.md').canClearStaleLock).toBe(true);
-    const originalRead = fs.readFileSync.bind(fs) as typeof fs.readFileSync;
-    let injected = false;
-    const spy = vi.spyOn(fs, 'readFileSync').mockImplementation(((
-      file: unknown,
-      options?: unknown
-    ) => {
-      const result = (originalRead as (f: unknown, o?: unknown) => unknown)(file, options);
-      if (typeof file === 'number' && !injected && Buffer.isBuffer(result)) {
-        injected = true;
-        // Same inode, same size: only re-reading the bytes can detect this.
-        fs.writeFileSync(target, replacement, 'utf8');
-      }
-      return result;
-    }) as typeof fs.readFileSync);
-    try {
-      expect(() =>
-        lock.clearStalePublishLock('notes/a.md', Buffer.from(body), identity, target)
-      ).toThrow(/归档前发生变化/);
-      expect(injected).toBe(true);
-      expect(fs.existsSync(path.join(draftsDir, 'publish-intents', 't.json'))).toBe(true);
-      const archiveDir = path.join(draftsDir, 'publish-intents-archive');
-      expect(fs.existsSync(archiveDir) ? fs.readdirSync(archiveDir) : []).toHaveLength(0);
-    } finally {
-      spy.mockRestore();
-    }
+    expect(lock.inspectPathProtection('notes/a.md')).toEqual({ locked: false, state: 'none' });
+    expect(fs.readFileSync(target, 'utf8')).toBe(body);
+    expect(fs.existsSync(intentPath)).toBe(false);
+    const archiveDir = path.join(draftsDir, 'publish-intents-archive');
+    expect(fs.readdirSync(archiveDir)).toHaveLength(1);
+
+    fs.writeFileSync(intentPath, staleIntent, 'utf8');
+    const active = new VaultPublishLock({
+      draftsDir,
+      getTaskStatus: () => 'failed',
+      hasActiveRun: () => true
+    });
+    expect(active.inspectPathProtection('notes/a.md')).toMatchObject({
+      locked: true,
+      reason: '后台正在写入该笔记，请稍候片刻再操作'
+    });
+    expect(fs.existsSync(intentPath)).toBe(true);
   });
 });
 

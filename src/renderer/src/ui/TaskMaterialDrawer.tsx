@@ -1,3 +1,4 @@
+import { desktopShortcutLabels } from '../../../shared/shortcutLabels';
 import {
   useCallback,
   useEffect,
@@ -75,6 +76,220 @@ export const GALLERY_WINDOW_SIZE = 10;
 export const MAX_FRAME_UPLOAD_BYTES = 10 * 1024 * 1024;
 export const ALLOWED_FRAME_MIME_TYPES = ['image/png', 'image/jpeg', 'image/webp'] as const;
 export const MATERIAL_LIGHTBOX_MODAL_ID = 'material-lightbox';
+export const MATERIAL_OVERFLOW_MENU_ID = 'material-overflow-menu';
+
+export interface FloatingAnchorRect {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+  width: number;
+  height: number;
+}
+
+export interface FloatingPlacement {
+  placement: 'bottom' | 'top';
+  top: number | 'auto';
+  bottom: number | 'auto';
+  left: number;
+  width: number;
+  maxHeight: number;
+}
+
+export function isImeKeyEvent(event: {
+  isComposing?: boolean;
+  keyCode?: number;
+  nativeEvent?: { isComposing?: boolean; keyCode?: number } | null;
+  defaultPrevented?: boolean;
+}): boolean {
+  return Boolean(
+    event.defaultPrevented ||
+    event.isComposing ||
+    event.nativeEvent?.isComposing ||
+    event.keyCode === 229 ||
+    event.nativeEvent?.keyCode === 229
+  );
+}
+
+export function computeFloatingPlacement(
+  anchor: FloatingAnchorRect,
+  options: {
+    preferredWidth?: number;
+    minWidth?: number;
+    estimatedHeight?: number;
+    viewportWidth?: number;
+    viewportHeight?: number;
+    clipTop?: number;
+    clipBottom?: number;
+    margin?: number;
+    gap?: number;
+  } = {}
+): FloatingPlacement {
+  const viewportWidth =
+    options.viewportWidth ?? (typeof window !== 'undefined' ? window.innerWidth : 1280);
+  const viewportHeight =
+    options.viewportHeight ?? (typeof window !== 'undefined' ? window.innerHeight : 800);
+  const margin = options.margin ?? 8;
+  const gap = options.gap ?? 6;
+  const lowerBound = Math.max(margin, options.clipTop ?? 0);
+  const upperBound = Math.min(viewportHeight - margin, options.clipBottom ?? viewportHeight);
+  const width = Math.max(
+    options.minWidth ?? 0,
+    Math.min(options.preferredWidth ?? anchor.width, viewportWidth - margin * 2)
+  );
+  const spaceBelow = Math.max(0, upperBound - (anchor.bottom + gap));
+  const spaceAbove = Math.max(0, anchor.top - gap - lowerBound);
+  const estimated = Math.max(1, options.estimatedHeight ?? 240);
+  const placement: 'bottom' | 'top' =
+    spaceBelow >= estimated ? 'bottom' : spaceAbove > spaceBelow ? 'top' : 'bottom';
+  const maxHeight = Math.max(96, placement === 'bottom' ? spaceBelow : spaceAbove);
+  const left = Math.max(margin, Math.min(anchor.right - width, viewportWidth - width - margin));
+  const top = placement === 'bottom' ? anchor.bottom + gap : 'auto';
+  const bottom = placement === 'top' ? Math.max(margin, viewportHeight - anchor.top + gap) : 'auto';
+  return {
+    placement,
+    top,
+    bottom,
+    left,
+    width,
+    maxHeight
+  };
+}
+
+export function getScrollClippingBounds(element: HTMLElement | null): {
+  clipTop: number;
+  clipBottom: number;
+} {
+  const view = typeof window !== 'undefined' ? window : null;
+  let clipTop = 0;
+  let clipBottom = view?.innerHeight ?? 800;
+  let current = element?.parentElement ?? null;
+  while (current) {
+    if (view && typeof view.getComputedStyle === 'function') {
+      const overflowY = view.getComputedStyle(current).overflowY;
+      if (
+        overflowY === 'auto' ||
+        overflowY === 'scroll' ||
+        overflowY === 'hidden' ||
+        overflowY === 'overlay'
+      ) {
+        const rect = current.getBoundingClientRect();
+        clipTop = Math.max(clipTop, rect.top);
+        clipBottom = Math.min(clipBottom, rect.bottom);
+      }
+    }
+    current = current.parentElement;
+  }
+  return { clipTop, clipBottom };
+}
+
+export function isOutsideFloatingLayer(
+  target: EventTarget | null,
+  root: HTMLElement | null,
+  menu: HTMLElement | null
+): boolean {
+  if (!target || typeof (target as Node).nodeType !== 'number') return true;
+  const node = target as Node;
+  if (root && typeof root.contains === 'function' && root.contains(node)) return false;
+  if (menu && typeof menu.contains === 'function' && menu.contains(node)) return false;
+  return true;
+}
+
+export interface FloatingDismissHandlers {
+  onDismiss: (options: { restoreFocus: boolean }) => void;
+  onOutsidePointer?: () => void;
+  onEscape?: (event: KeyboardEvent) => boolean;
+  onScroll?: () => void;
+  isBlockedByTopLayer?: () => boolean;
+  closeOnScroll?: boolean;
+}
+
+export function bindFloatingDismissListeners(
+  win: Window,
+  doc: Document,
+  root: HTMLElement | null,
+  getMenu: () => HTMLElement | null,
+  handlers: FloatingDismissHandlers
+): () => void {
+  const isTopLayerOpen = (): boolean => {
+    if (handlers.isBlockedByTopLayer) return handlers.isBlockedByTopLayer();
+    const r = isCoveredByExternalModal(root, doc);
+    return r;
+  };
+  const onPointerDown = (event: PointerEvent): void => {
+    if (!isOutsideFloatingLayer(event.target, root, getMenu())) return;
+    if (isTopLayerOpen()) return;
+    handlers.onOutsidePointer?.();
+    handlers.onDismiss({ restoreFocus: false });
+  };
+  const onKeyDown = (event: KeyboardEvent): void => {
+    if (isImeKeyEvent(event)) return;
+    if (event.key !== 'Escape') return;
+    if (isTopLayerOpen()) return;
+    if (handlers.onEscape && handlers.onEscape(event) === false) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (typeof (event as KeyboardEvent).stopImmediatePropagation === 'function') {
+      event.stopImmediatePropagation();
+    }
+    handlers.onDismiss({ restoreFocus: true });
+  };
+  const onScrollCapture = (event: Event): void => {
+    if (!handlers.closeOnScroll) return;
+    const target = event.target as Node | null;
+    const menu = getMenu();
+    if (target && menu && typeof menu.contains === 'function' && menu.contains(target)) return;
+    handlers.onScroll?.();
+    handlers.onDismiss({ restoreFocus: false });
+  };
+  if (typeof win?.addEventListener === 'function') {
+    win.addEventListener('pointerdown', onPointerDown, true);
+    win.addEventListener('keydown', onKeyDown, true);
+  }
+  if (typeof doc?.addEventListener === 'function') {
+    doc.addEventListener('scroll', onScrollCapture, true);
+  }
+  return () => {
+    if (typeof win?.removeEventListener === 'function') {
+      win.removeEventListener('pointerdown', onPointerDown, true);
+      win.removeEventListener('keydown', onKeyDown, true);
+    }
+    if (typeof doc?.removeEventListener === 'function') {
+      doc.removeEventListener('scroll', onScrollCapture, true);
+    }
+  };
+}
+
+export function focusElementSafely(element: HTMLElement | null | undefined): void {
+  if (!element || typeof element.focus !== 'function') return;
+  if ((element as { isConnected?: boolean }).isConnected === false) return;
+  try {
+    element.focus();
+  } catch {
+    // Ignore synthetic or detached targets in non-DOM harnesses.
+  }
+}
+
+export function isCoveredByExternalModal(root: HTMLElement | null, doc: Document | null): boolean {
+  if (getTopModalCount() > 0) {
+    if (root && typeof root.closest === 'function' && root.closest('[data-top-modal="true"]')) {
+      return false;
+    }
+    return true;
+  }
+  if (!doc || typeof doc.querySelectorAll !== 'function') return false;
+  const dialogs = Array.from(
+    doc.querySelectorAll<HTMLElement>(
+      '[role="dialog"][aria-modal="true"], [role="alertdialog"], [data-top-modal="true"], [data-sdh-modal-root]'
+    )
+  );
+  return dialogs.some((dialog) => {
+    if (root && dialog.contains(root)) return false;
+    if (dialog.getAttribute?.('aria-hidden') === 'true') return false;
+    if (dialog.style && dialog.style.display === 'none') return false;
+    return true;
+  });
+}
 
 export interface GalleryWindowSlice<T> {
   windowStart: number;
@@ -304,6 +519,7 @@ export function getTasksAddFrameBridge():
 export interface BatchDeleteSummary {
   okCount: number;
   failCount: number;
+  failedCardIds?: string[];
   lastError?: string;
 }
 
@@ -764,15 +980,51 @@ export function TaskMaterialDrawer({
   onToast
 }: TaskMaterialDrawerProps): ReactElement | null {
   const [tab, setTab] = useState<InspectorTab>('frames');
+  const [markMenu, setMarkMenu] = useState<'batch' | 'single' | null>(null);
+  const [markOverrides, setMarkOverrides] = useState<
+    Record<string, 'useful' | 'unnecessary' | null>
+  >({});
+  const [markUndo, setMarkUndo] = useState<{
+    message: string;
+    changes: Array<{
+      cardId: string;
+      before: 'useful' | 'unnecessary' | null;
+      after: 'useful' | 'unnecessary' | null;
+    }>;
+  } | null>(null);
+  useEffect(() => {
+    if (!markUndo) return;
+    const timer = window.setTimeout(() => setMarkUndo(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [markUndo]);
+  useEffect(() => {
+    if (!markMenu) return;
+    const onEscape = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        setMarkMenu(null);
+      }
+    };
+    window.addEventListener('keydown', onEscape, true);
+    return () => window.removeEventListener('keydown', onEscape, true);
+  }, [markMenu]);
   const [windowStart, setWindowStart] = useState(0);
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [menuPlacement, setMenuPlacement] = useState<FloatingPlacement | null>(null);
   const [techModalOpen, setTechModalOpen] = useState(false);
   const [relinking, setRelinking] = useState(false);
   const [confirmDeleteCardId, setConfirmDeleteCardId] = useState<string | null>(null);
   const [deletingCardId, setDeletingCardId] = useState<string | null>(null);
   const [multiSelectMode, setMultiSelectMode] = useState(false);
   const selectionAnchorCardId = useRef<string | null>(null);
+  const checkboxShiftRef = useRef<boolean | null>(null);
+  const consumeCheckboxShift = useCallback((nativeShift: boolean): boolean => {
+    const fromClick = checkboxShiftRef.current;
+    checkboxShiftRef.current = null;
+    return fromClick ?? nativeShift;
+  }, []);
   const [selectedCardIds, setSelectedCardIds] = useState<Set<string>>(() => new Set());
   const [confirmBatchDelete, setConfirmBatchDelete] = useState(false);
   const [batchDeleting, setBatchDeleting] = useState(false);
@@ -802,6 +1054,83 @@ export function TaskMaterialDrawer({
   onToastRef.current = onToast;
   const lightboxRef = useRef<HTMLDivElement>(null);
   const lightboxBackdropRef = useRef<HTMLDivElement>(null);
+  const overflowWrapRef = useRef<HTMLDivElement>(null);
+  const overflowBtnRef = useRef<HTMLButtonElement>(null);
+  const overflowMenuRef = useRef<HTMLDivElement>(null);
+  const menuOpenRef = useRef(menuOpen);
+  menuOpenRef.current = menuOpen;
+
+  const computeOverflowPlacement = useCallback((): FloatingPlacement | null => {
+    const btn = overflowBtnRef.current;
+    if (!btn || typeof btn.getBoundingClientRect !== 'function') return null;
+    const rect = btn.getBoundingClientRect();
+    if (!rect || (!rect.width && !rect.height && !rect.top && !rect.bottom)) return null;
+    return computeFloatingPlacement(rect, {
+      preferredWidth: Math.max(rect.width, 212),
+      minWidth: 212,
+      estimatedHeight: Math.min(300, overflowMenuRef.current?.scrollHeight || 260),
+      ...getScrollClippingBounds(btn)
+    });
+  }, []);
+
+  const openOverflowMenu = useCallback((): void => {
+    setMenuPlacement(computeOverflowPlacement());
+    setMenuOpen(true);
+  }, [computeOverflowPlacement]);
+
+  const focusMenuItem = useCallback((direction: 'first' | 'last'): void => {
+    const menu = overflowMenuRef.current;
+    if (!menu || typeof menu.querySelectorAll !== 'function') return;
+    const items = Array.from(
+      menu.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)')
+    );
+    const target = direction === 'first' ? items[0] : items.at(-1);
+    if (target) focusElementSafely(target);
+  }, []);
+
+  const closeOverflowMenu = useCallback((restoreFocus = false): void => {
+    setMenuOpen(false);
+    if (restoreFocus) focusElementSafely(overflowBtnRef.current);
+  }, []);
+
+  useEffect(() => {
+    if (!menuOpen || typeof window === 'undefined' || typeof document === 'undefined') {
+      return undefined;
+    }
+    const updatePlacement = (): void => {
+      const next = computeOverflowPlacement();
+      if (next) setMenuPlacement(next);
+    };
+    updatePlacement();
+    const unbind = bindFloatingDismissListeners(
+      window,
+      document,
+      overflowWrapRef.current,
+      () => overflowMenuRef.current,
+      {
+        onDismiss: ({ restoreFocus }) => closeOverflowMenu(restoreFocus),
+        isBlockedByTopLayer: () =>
+          lightboxIdx !== null ||
+          addFormOpen ||
+          techModalOpen ||
+          confirmBatchDelete ||
+          isCoveredByExternalModal(overflowWrapRef.current, document)
+      }
+    );
+    window.addEventListener('resize', updatePlacement);
+    return () => {
+      unbind();
+      window.removeEventListener('resize', updatePlacement);
+    };
+  }, [
+    menuOpen,
+    computeOverflowPlacement,
+    closeOverflowMenu,
+    lightboxIdx,
+    addFormOpen,
+    techModalOpen,
+    confirmBatchDelete
+  ]);
 
   const snapshotTaskId = snapshot?.taskId ?? null;
   const snapshotFrameCount = snapshot?.frames.length ?? 0;
@@ -811,11 +1140,17 @@ export function TaskMaterialDrawer({
     open: lightboxOpen,
     getContainer: () => lightboxRef.current,
     getLayer: () => lightboxBackdropRef.current,
-    onClose: () => setLightboxIdx(null)
+    onClose: () => {
+      if (markMenu === 'single') setMarkMenu(null);
+      else setLightboxIdx(null);
+    }
   });
 
   useEffect(() => {
     setLightboxIdx(null);
+    setMarkMenu(null);
+    setMarkUndo(null);
+    setMarkOverrides({});
     setMenuOpen(false);
     setTechModalOpen(false);
     setConfirmDeleteCardId(null);
@@ -941,9 +1276,7 @@ export function TaskMaterialDrawer({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent): void => {
-      // Audit #07 Wave 1-B: an IME-composed Escape belongs to the input
-      // method, never to the drawer/modal close chain.
-      if (event.isComposing || event.keyCode === 229) return;
+      if (isImeKeyEvent(event)) return;
       if (event.key === 'Escape') {
         if (
           getTopModalCount() > 0 ||
@@ -952,6 +1285,10 @@ export function TaskMaterialDrawer({
           return;
         }
         event.preventDefault();
+        if (menuOpenRef.current) {
+          closeOverflowMenu(true);
+          return;
+        }
         if (lightboxIdx !== null) {
           setLightboxIdx(null);
           return;
@@ -969,10 +1306,6 @@ export function TaskMaterialDrawer({
           setMultiSelectMode(false);
           setSelectedCardIds(new Set());
           selectionAnchorCardId.current = null;
-          return;
-        }
-        if (menuOpen) {
-          setMenuOpen(false);
           return;
         }
         if (techModalOpen) {
@@ -1009,7 +1342,8 @@ export function TaskMaterialDrawer({
     multiSelectMode,
     techModalOpen,
     stepLightbox,
-    closeAddForm
+    closeAddForm,
+    closeOverflowMenu
   ]);
 
   const handleConfirmDeleteFrame = useCallback(
@@ -1055,17 +1389,17 @@ export function TaskMaterialDrawer({
         summary = await onDeleteFrames(snapshot.taskId, ids);
       } else if (onDeleteFrame) {
         let okCount = 0;
-        let failCount = 0;
+        const failedCardIds: string[] = [];
         for (const cardId of ids) {
           try {
             const ok = await onDeleteFrame(snapshot.taskId, cardId);
             if (ok) okCount += 1;
-            else failCount += 1;
+            else failedCardIds.push(cardId);
           } catch {
-            failCount += 1;
+            failedCardIds.push(cardId);
           }
         }
-        summary = { okCount, failCount };
+        summary = { okCount, failCount: failedCardIds.length, failedCardIds };
       } else {
         return;
       }
@@ -1075,10 +1409,20 @@ export function TaskMaterialDrawer({
           ? `批量删帧完成：成功 ${summary.okCount} 张，失败 ${summary.failCount} 张${summary.lastError ? `（${summary.lastError}）` : ''}`
           : `已批量移除 ${summary.okCount} 张画面`
       );
-      setSelectedCardIds(new Set());
-      selectionAnchorCardId.current = null;
+      const failedIds = new Set(
+        summary.failedCardIds ?? (summary.failCount > 0 && summary.okCount === 0 ? ids : [])
+      );
+      if (summary.failCount > 0 && failedIds.size > 0) {
+        // C02: keep failed frames selected so the user never has to re-find them.
+        setSelectedCardIds(failedIds);
+        setMultiSelectMode(true);
+        selectionAnchorCardId.current = [...failedIds][0] ?? null;
+      } else {
+        setSelectedCardIds(new Set());
+        selectionAnchorCardId.current = null;
+        setMultiSelectMode(false);
+      }
       setConfirmBatchDelete(false);
-      setMultiSelectMode(false);
       setLightboxIdx(null);
       const approxRemaining = Math.max(0, snapshotFrameCount - summary.okCount);
       setWindowStart((start) => clampWindowStart(start, approxRemaining));
@@ -1348,7 +1692,84 @@ export function TaskMaterialDrawer({
 
   if (!open) return null;
 
-  const frames = snapshot?.frames ?? [];
+  const frames = (snapshot?.frames ?? []).map((frame) => ({
+    ...frame,
+    userFrameValue: Object.prototype.hasOwnProperty.call(markOverrides, frame.cardId)
+      ? (markOverrides[frame.cardId] ?? undefined)
+      : frame.userFrameValue
+  }));
+  const applyMarks = async (
+    changes: Array<{ cardId: string; value: 'useful' | 'unnecessary' | null }>,
+    undo = false
+  ): Promise<void> => {
+    if (!snapshot || !window.studydesk?.tasks?.setFrameValues) return;
+    try {
+      const result = await window.studydesk.tasks.setFrameValues({
+        taskId: snapshot.taskId,
+        changes
+      });
+      if (!result.ok) {
+        onToast?.('error', result.error ?? '标记失败');
+        return;
+      }
+      setMarkOverrides((previous) => ({
+        ...previous,
+        ...Object.fromEntries(result.changed.map((entry) => [entry.cardId, entry.after]))
+      }));
+      setMarkMenu(null);
+      if (undo) setMarkUndo(null);
+      else if (result.changed.length) {
+        const value = changes[0]?.value;
+        const label =
+          value === 'useful' ? '已标为有用' : value === 'unnecessary' ? '已标为废帧' : '已清除标记';
+        setMarkUndo({
+          message: `${label} ${result.changed.length} 张（原图保留）`,
+          changes: result.changed
+        });
+      }
+    } catch (error) {
+      onToast?.('error', error instanceof Error ? error.message : '标记失败');
+    }
+  };
+  const renderMarkMenu = (
+    kind: 'batch' | 'single',
+    ids: string[],
+    current?: 'useful' | 'unnecessary'
+  ): ReactElement => (
+    <div className="frame-mark-wrap">
+      <button
+        type="button"
+        className="ghost-button compact frame-mark-button"
+        disabled={!ids.length}
+        aria-expanded={markMenu === kind}
+        onClick={() => setMarkMenu(markMenu === kind ? null : kind)}
+      >
+        标记
+      </button>
+      {markMenu === kind ? (
+        <div className="frame-mark-menu" role="menu">
+          {(
+            [
+              ['useful', '标为有用'],
+              ['unnecessary', '标为废帧'],
+              [null, '清除标记']
+            ] as const
+          ).map(([value, label]) => (
+            <button
+              key={label}
+              type="button"
+              role="menuitem"
+              disabled={kind === 'single' && value === null && !current}
+              onClick={() => void applyMarks(ids.map((cardId) => ({ cardId, value })))}
+            >
+              {label}
+              <span>{kind === 'single' && current === value ? '✓' : ''}</span>
+            </button>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
   const transcripts = snapshot?.transcripts ?? [];
   const summary = snapshot?.summary;
   const galleryWindow = computeGalleryWindow(frames, windowStart, GALLERY_WINDOW_SIZE);
@@ -1356,6 +1777,7 @@ export function TaskMaterialDrawer({
   const selectFrame = (index: number, shift: boolean): void => {
     const frame = frames[index];
     if (!frame) return;
+    if (!multiSelectMode) setMultiSelectMode(true);
     if (shift && selectionAnchorCardId.current !== null) {
       const anchorCardId = selectionAnchorCardId.current;
       setSelectedCardIds((previous) =>
@@ -1426,6 +1848,13 @@ export function TaskMaterialDrawer({
       (summary && summary.audioRecordedSeconds > 0 && transcripts.length === 0)
     );
   const statusText = (() => {
+    if (
+      snapshot?.status === 'preparing' &&
+      snapshot.kind === 'web_distill' &&
+      snapshot.interruptedAt
+    ) {
+      return '已暂停';
+    }
     switch (snapshot?.status) {
       case 'ready_for_agent':
         return '待蒸馏';
@@ -1469,7 +1898,13 @@ export function TaskMaterialDrawer({
               </h1>
               {snapshot ? (
                 <span
-                  className={`task-status-badge is-${snapshot.status}`}
+                  className={`task-status-badge is-${
+                    snapshot.status === 'preparing' &&
+                    snapshot.kind === 'web_distill' &&
+                    snapshot.interruptedAt
+                      ? 'paused'
+                      : snapshot.status
+                  }`}
                   data-testid="inspector-status-badge"
                 >
                   {statusText}
@@ -1481,19 +1916,19 @@ export function TaskMaterialDrawer({
                 {sourceInfoParts.join(' · ')}
               </p>
             ) : null}
+            {snapshot?.kind === 'local_video' && snapshot.sourceVideoMissing ? (
+              <span
+                className="material-source-warning"
+                role="status"
+                data-testid="source-video-missing"
+              >
+                <WarningIcon size={13} />
+                <span>原视频文件不可用</span>
+              </span>
+            ) : null}
           </div>
         </div>
         <div className="material-inspector-head-actions">
-          {snapshot?.kind === 'local_video' && snapshot.sourceVideoMissing ? (
-            <span
-              className="material-source-warning"
-              role="status"
-              data-testid="source-video-missing"
-            >
-              <WarningIcon size={13} />
-              <span>原视频文件不可用</span>
-            </span>
-          ) : null}
           {snapshot?.kind === 'local_video' && snapshot.sourceVideoMissing && onRelinkLocalVideo ? (
             <button
               type="button"
@@ -1519,82 +1954,124 @@ export function TaskMaterialDrawer({
               <PlayIcon size={14} />
               <span>打开原视频</span>
             </button>
-          ) : snapshot?.kind === 'web_distill' && snapshot.webJumpSupported && onOpenWebSource ? (
+          ) : snapshot?.kind === 'web_distill' && snapshot.sourceUrl && onOpenCourse ? (
             <button
               type="button"
               className="paper-button compact material-source-action"
-              onClick={() => void handleOpenWebSource()}
+              onClick={() => void handleOpenInWorkbench()}
               data-testid="inspector-open-web"
             >
               <OpenExternalIcon size={14} />
-              <span>打开原网页</span>
+              <span>在工作台打开</span>
             </button>
           ) : null}
 
-          {snapshot && onRunOfflineAsr && canRunAsr ? (
-            <button
-              type="button"
-              className="paper-button primary compact fixed-size-btn"
-              disabled={runningAsr}
-              aria-busy={runningAsr}
-              onClick={() => onRunOfflineAsr(snapshot.taskId)}
-              data-testid="inspector-run-asr"
-            >
-              <FixedLabelButtonContent
-                active={runningAsr}
-                idle={
-                  <>
-                    <WaveIcon size={13} />
-                    <span>立即转写</span>
-                  </>
-                }
-                busy={<span>转写中…</span>}
-              />
-            </button>
-          ) : snapshot && onCopyAgent && effectiveTaskStatus === 'ready_for_agent' ? (
-            <button
-              type="button"
-              className="paper-button primary compact fixed-size-btn"
-              onClick={onCopyAgent}
-              data-testid="inspector-copy-agent"
-            >
-              <span>复制给 Agent</span>
-            </button>
-          ) : null}
+          <button
+            type="button"
+            className={`icon-button material-refresh-btn${loading ? ' is-refreshing' : ''}`}
+            title="刷新快照"
+            aria-label="刷新快照"
+            disabled={!onRefresh || loading}
+            onClick={() => {
+              if (onRefresh) void onRefresh();
+            }}
+            data-testid="inspector-refresh"
+          >
+            <RefreshIcon size={15} />
+          </button>
 
-          <div className="task-overflow material-head-overflow">
+          <div className="task-overflow material-head-overflow" ref={overflowWrapRef}>
             <button
+              ref={overflowBtnRef}
               type="button"
               className={`icon-button task-overflow-btn${menuOpen ? ' is-open' : ''}`}
               aria-label="素材详情更多操作"
               aria-haspopup="menu"
               aria-expanded={menuOpen}
-              onClick={() => setMenuOpen((prev) => !prev)}
+              onClick={() => {
+                if (menuOpen) closeOverflowMenu(false);
+                else openOverflowMenu();
+              }}
+              onKeyDown={(event) => {
+                if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                  event.preventDefault();
+                  if (!menuOpen) openOverflowMenu();
+                  const direction = event.key === 'ArrowDown' ? 'first' : 'last';
+                  setTimeout(() => focusMenuItem(direction), 0);
+                }
+              }}
               data-testid="inspector-overflow-btn"
             >
               <MoreIcon size={15} />
             </button>
             <div
-              className={`task-overflow-menu${menuOpen ? ' is-open' : ''}`}
+              ref={overflowMenuRef}
+              className={`task-overflow-menu${menuOpen ? ' is-open' : ''}${menuPlacement?.placement === 'top' ? ' is-flipped-up' : ''}`}
+              style={
+                menuOpen && menuPlacement
+                  ? {
+                      position: 'fixed',
+                      top: menuPlacement.top,
+                      bottom: menuPlacement.bottom,
+                      left: menuPlacement.left,
+                      right: 'auto',
+                      width: menuPlacement.width,
+                      minWidth: menuPlacement.width,
+                      maxHeight: menuPlacement.maxHeight,
+                      overflowY: 'auto',
+                      zIndex: 1100
+                    }
+                  : undefined
+              }
               role="menu"
               aria-label="素材详情更多操作"
               aria-hidden={!menuOpen}
               data-testid="inspector-overflow-menu"
             >
-              {snapshot && onRefresh ? (
+              {snapshot ? (
                 <button
                   type="button"
                   role="menuitem"
                   className="task-overflow-item"
-                  disabled={loading}
+                  data-testid="open-add-frame"
                   onClick={() => {
                     setMenuOpen(false);
-                    void onRefresh();
+                    setAddFormOpen(true);
+                    setAddError(null);
                   }}
-                  data-testid="inspector-refresh"
                 >
-                  <RefreshIcon size={14} />
-                  <span>{loading ? '刷新中…' : '刷新快照'}</span>
+                  + 补充画面
+                </button>
+              ) : null}
+              {snapshot && onRunOfflineAsr && canRunAsr ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="task-overflow-item"
+                  disabled={runningAsr}
+                  aria-busy={runningAsr}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onRunOfflineAsr(snapshot.taskId);
+                  }}
+                  data-testid="inspector-run-asr"
+                >
+                  <WaveIcon size={14} />
+                  <span>{runningAsr ? '转写中…' : '立即转写'}</span>
+                </button>
+              ) : null}
+              {snapshot && onCopyAgent && effectiveTaskStatus === 'ready_for_agent' ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="task-overflow-item"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onCopyAgent();
+                  }}
+                  data-testid="inspector-copy-agent"
+                >
+                  复制给 Agent
                 </button>
               ) : null}
               {snapshot?.kind === 'local_video' && onVideoAction ? (
@@ -1606,19 +2083,19 @@ export function TaskMaterialDrawer({
                   data-testid="inspector-reveal-video"
                 >
                   <FolderOpenIcon size={14} />
-                  <span>在 Finder 显示原视频</span>
+                  <span>{desktopShortcutLabels().revealShow}原视频</span>
                 </button>
               ) : null}
-              {snapshot?.kind === 'web_distill' && onOpenCourse && snapshot.sourceUrl ? (
+              {snapshot?.kind === 'web_distill' && snapshot.webJumpSupported && onOpenWebSource ? (
                 <button
                   type="button"
                   role="menuitem"
                   className="task-overflow-item"
-                  onClick={() => void handleOpenInWorkbench()}
-                  data-testid="inspector-open-workbench"
+                  onClick={() => void handleOpenWebSource()}
+                  data-testid="inspector-open-external"
                 >
-                  <MonitorPlayIcon size={14} />
-                  <span>在工作台打开网页</span>
+                  <OpenExternalIcon size={14} />
+                  <span>在外部浏览器打开</span>
                 </button>
               ) : null}
               {snapshot && onGenerateAiDraft && effectiveTaskStatus === 'ready_for_agent' ? (
@@ -1727,139 +2204,81 @@ export function TaskMaterialDrawer({
           </div>
 
           {tab === 'frames' ? (
-            <div className="gallery-subview-body" data-testid="gallery-subview-body">
-              <div className="gallery-toolbar" data-testid="gallery-toolbar">
-                <div className="gallery-toolbar-left">
-                  <StableActionButton
-                    className={`paper-button compact${multiSelectMode ? ' primary' : ''}`}
-                    idleLabel={multiSelectMode ? '退出多选' : '多选管理'}
-                    reserveLabels={['多选管理', '退出多选']}
-                    aria-pressed={multiSelectMode}
-                    onClick={() => {
-                      setMultiSelectMode((prev) => !prev);
+            <div
+              className={`gallery-selection-toolbar${multiSelectMode ? ' is-multi-select' : ''}`}
+              role="toolbar"
+              aria-label="画面选择工具"
+              data-testid="gallery-selection-toolbar"
+            >
+              <span className="gallery-selection-hint" data-testid="gallery-selection-hint">
+                {multiSelectMode ? `已选 ${selectedCardIds.size} 张` : '点左上角勾选框批量管理画面'}
+              </span>
+              <div className="gallery-tab-actions">
+                {multiSelectMode ? (
+                  <>
+                    <button
+                      type="button"
+                      className="ghost-button compact"
+                      onClick={() =>
+                        setSelectedCardIds(new Set(frames.map((frame) => frame.cardId)))
+                      }
+                    >
+                      全选
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost-button compact"
+                      data-testid="gallery-clear-selection"
+                      onClick={() => {
+                        setSelectedCardIds(new Set());
+                        selectionAnchorCardId.current = null;
+                        setConfirmBatchDelete(false);
+                      }}
+                    >
+                      清空
+                    </button>
+                    {renderMarkMenu('batch', [...selectedCardIds])}
+                    {onDeleteFrame || onDeleteFrames ? (
+                      <StableActionButton
+                        className="paper-button compact danger"
+                        idleLabel={`批量删除已选 (${selectedCardIds.size})`}
+                        busyLabel={`删除中… (${selectedCardIds.size})`}
+                        reserveLabels={['批量删除已选 (999)', '删除中… (999)']}
+                        phase={batchDeleting ? 'busy' : 'idle'}
+                        disabled={selectedCardIds.size === 0 || batchDeleting}
+                        onClick={() => setConfirmBatchDelete(true)}
+                        data-testid="batch-delete-selected"
+                      />
+                    ) : null}
+                  </>
+                ) : null}
+                <StableActionButton
+                  className={`paper-button compact${multiSelectMode ? ' primary' : ''}`}
+                  idleLabel={multiSelectMode ? '退出多选' : '多选管理'}
+                  reserveLabels={['多选管理', '退出多选']}
+                  aria-pressed={multiSelectMode}
+                  onClick={() => {
+                    if (multiSelectMode) {
+                      setMultiSelectMode(false);
                       setSelectedCardIds(new Set());
                       selectionAnchorCardId.current = null;
-                      setConfirmBatchDelete(false);
-                      setConfirmDeleteCardId(null);
-                    }}
-                    data-testid="toggle-gallery-multi-select"
-                  />
-                  {onDeleteFrame || onDeleteFrames ? (
-                    <StableActionButton
-                      className={`paper-button compact danger${
-                        !multiSelectMode && selectedCardIds.size === 0
-                          ? ' gallery-toolbar-slot-hidden'
-                          : ''
-                      }`}
-                      idleLabel={
-                        selectedCardIds.size > 0
-                          ? `批量删除已选 (${selectedCardIds.size})`
-                          : '批量删除已选 (0)'
-                      }
-                      busyLabel={`删除中… (${selectedCardIds.size})`}
-                      reserveLabels={['批量删除已选 (999)', '删除中… (999)']}
-                      phase={batchDeleting ? 'busy' : 'idle'}
-                      disabled={selectedCardIds.size === 0 || batchDeleting}
-                      aria-hidden={
-                        !multiSelectMode && selectedCardIds.size === 0 ? true : undefined
-                      }
-                      tabIndex={!multiSelectMode && selectedCardIds.size === 0 ? -1 : undefined}
-                      onClick={() => setConfirmBatchDelete(true)}
-                      data-testid="batch-delete-selected"
-                    />
-                  ) : null}
-                </div>
-                <span
-                  className={`gallery-select-hint${
-                    multiSelectMode && selectedCardIds.size === 0
-                      ? ''
-                      : ' gallery-toolbar-slot-hidden'
-                  }`}
-                  aria-hidden={!(multiSelectMode && selectedCardIds.size === 0) ? true : undefined}
-                >
-                  点击画面选择，Shift 点击可连续选择
-                </span>
-                <div className="gallery-toolbar-right">
-                  {multiSelectMode ? (
-                    <>
-                      <button
-                        type="button"
-                        className="ghost-button compact"
-                        onClick={() =>
-                          setSelectedCardIds(
-                            (prev) =>
-                              new Set([
-                                ...prev,
-                                ...galleryWindow.visibleFrames.map((frame) => frame.cardId)
-                              ])
-                          )
-                        }
-                      >
-                        全选本页
-                      </button>
-                      {frames.length > galleryWindow.visibleFrames.length ? (
-                        <button
-                          type="button"
-                          className="ghost-button compact"
-                          onClick={() =>
-                            setSelectedCardIds(new Set(frames.map((frame) => frame.cardId)))
-                          }
-                        >
-                          全选全部
-                          {snapshot && snapshot.totalFrames > frames.length
-                            ? `（已加载 ${frames.length} 张）`
-                            : ''}
-                        </button>
-                      ) : null}
-                      <button
-                        type="button"
-                        className="ghost-button compact"
-                        onClick={() =>
-                          setSelectedCardIds(
-                            (prev) =>
-                              new Set(
-                                frames
-                                  .filter((frame) => !prev.has(frame.cardId))
-                                  .map((frame) => frame.cardId)
-                              )
-                          )
-                        }
-                      >
-                        反选
-                      </button>
-                    </>
-                  ) : null}
-                  <StableActionButton
-                    className={`ghost-button compact${
-                      !multiSelectMode && selectedCardIds.size === 0
-                        ? ' gallery-toolbar-slot-hidden'
-                        : ''
-                    }`}
-                    idleLabel="清空选择"
-                    reserveLabels={['清空选择']}
-                    disabled={selectedCardIds.size === 0}
-                    aria-hidden={!multiSelectMode && selectedCardIds.size === 0 ? true : undefined}
-                    tabIndex={!multiSelectMode && selectedCardIds.size === 0 ? -1 : undefined}
-                    onClick={() => {
-                      setSelectedCardIds(new Set());
-                      selectionAnchorCardId.current = null;
-                      setConfirmBatchDelete(false);
-                    }}
-                    data-testid="gallery-clear-selection"
-                  />
-                  <StableActionButton
-                    className="paper-button compact add-frame-btn"
-                    idleLabel="+ 补充画面"
-                    reserveLabels={['+ 补充画面']}
-                    onClick={() => {
-                      setAddFormOpen(true);
-                      setAddError(null);
-                    }}
-                    data-testid="open-add-frame"
-                  />
-                </div>
+                    } else {
+                      setMultiSelectMode(true);
+                    }
+                    setConfirmBatchDelete(false);
+                    setConfirmDeleteCardId(null);
+                  }}
+                  data-testid="toggle-gallery-multi-select"
+                />
               </div>
+            </div>
+          ) : null}
 
+          {tab === 'frames' ? (
+            <div
+              className={`gallery-subview-body${multiSelectMode ? ' has-multi-select-bar' : ''}`}
+              data-testid="gallery-subview-body"
+            >
               <div className="gallery-window-bar" data-testid="gallery-window-bar">
                 <div className="gallery-window-meta">
                   <span className="gallery-range-label mono" data-testid="gallery-range-label">
@@ -1935,7 +2354,7 @@ export function TaskMaterialDrawer({
 
               {frames.length === 0 ? (
                 <div className="material-empty-box">
-                  当前任务还没有可展示的画面截图。可点右上角「+ 补充画面」手动添加关键截图。
+                  当前任务还没有可展示的画面截图。可在右上角更多操作中选择「补充画面」手动添加关键截图。
                 </div>
               ) : (
                 <div className="material-frame-grid" data-testid="inspector-frame-grid">
@@ -1946,11 +2365,16 @@ export function TaskMaterialDrawer({
                     return (
                       <article
                         key={frame.cardId}
-                        className={`material-frame-card${checked ? ' is-selected' : ''}`}
+                        className={`material-frame-card${checked ? ' is-selected' : ''}${frame.userFrameValue === 'unnecessary' ? ' is-unnecessary' : ''}`}
                         data-card-id={frame.cardId}
                         data-global-index={globalIdx}
                         onClick={(event) => {
-                          if (multiSelectMode && event.target === event.currentTarget)
+                          if (
+                            (multiSelectMode || selectedCardIds.size > 0) &&
+                            !(event.target as HTMLElement).closest(
+                              'button, input, label, [role=dialog]'
+                            )
+                          )
                             selectFrame(globalIdx, event.shiftKey);
                         }}
                         data-testid="gallery-frame-card"
@@ -1958,12 +2382,17 @@ export function TaskMaterialDrawer({
                         <button
                           type="button"
                           className="material-frame-thumb-btn"
-                          onClick={(event) =>
-                            multiSelectMode
-                              ? selectFrame(globalIdx, event.shiftKey)
-                              : moveLightbox(globalIdx)
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            if (multiSelectMode || selectedCardIds.size > 0)
+                              selectFrame(globalIdx, event.shiftKey);
+                            else moveLightbox(globalIdx);
+                          }}
+                          title={
+                            multiSelectMode || selectedCardIds.size > 0
+                              ? '点击选择画面，Shift 点击连续选择'
+                              : '点击放大查看清晰原图（支持 ← / → 连续翻页）'
                           }
-                          title="点击放大查看清晰原图（支持 ← / → 连续翻页）"
                         >
                           {frame.imageUrl && frame.fileExists ? (
                             <img
@@ -1971,6 +2400,7 @@ export function TaskMaterialDrawer({
                               alt={`${frame.anchorLabel || '画面'} 截图`}
                               className="material-frame-img"
                               loading="lazy"
+                              decoding="async"
                             />
                           ) : (
                             <div className="material-frame-missing">原图文件不存在</div>
@@ -1978,52 +2408,73 @@ export function TaskMaterialDrawer({
                           {frame.anchorLabel ? (
                             <span className="material-frame-time mono">{frame.anchorLabel}</span>
                           ) : null}
-                          <span className="material-frame-index mono">#{globalIdx + 1}</span>
+                          <span className="material-frame-index mono">
+                            #{globalIdx + 1}
+                            {frame.userFrameValue ? (
+                              <span className={`frame-mark-label ${frame.userFrameValue}`}>
+                                {' '}
+                                {frame.userFrameValue === 'useful' ? '有用' : '废'}
+                              </span>
+                            ) : null}
+                          </span>
                         </button>
-                        {multiSelectMode ? (
-                          <button
-                            type="button"
-                            className="material-frame-preview"
-                            title="放大预览"
-                            aria-label="放大预览"
-                            onClick={() => moveLightbox(globalIdx)}
-                          >
-                            ⊕
-                          </button>
-                        ) : null}
                         {showCheckbox ? (
-                          <label className="material-frame-select">
+                          <label
+                            className="material-frame-select"
+                            onClick={(event) => event.stopPropagation()}
+                          >
                             <input
                               type="checkbox"
                               checked={checked}
+                              onClick={(event) => {
+                                checkboxShiftRef.current = event.shiftKey;
+                              }}
                               onChange={(event) =>
                                 selectFrame(
                                   globalIdx,
-                                  (event?.nativeEvent as MouseEvent | undefined)?.shiftKey === true
+                                  consumeCheckboxShift(
+                                    (event?.nativeEvent as MouseEvent | undefined)?.shiftKey ===
+                                      true
+                                  )
                                 )
                               }
                               aria-label={`选择第 ${globalIdx + 1} 张画面`}
                               data-testid={`select-frame-${frame.cardId}`}
                             />
+                            <span
+                              className={`material-select-glyph${checked ? ' is-checked' : ''}`}
+                              aria-hidden="true"
+                            >
+                              {checked ? (
+                                <svg viewBox="0 0 16 16" width="12" height="12" fill="none">
+                                  <path
+                                    d="M3.5 8.5 6.5 11.5 12.5 4.5"
+                                    stroke="currentColor"
+                                    strokeWidth="2"
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                  />
+                                </svg>
+                              ) : null}
+                            </span>
                           </label>
                         ) : (
                           <button
                             type="button"
                             className="material-frame-select material-frame-select-btn"
-                            onClick={(event) => selectFrame(globalIdx, event.shiftKey)}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              selectFrame(globalIdx, event.shiftKey);
+                            }}
                             title="勾选以批量管理画面"
                             aria-label={`勾选第 ${globalIdx + 1} 张画面`}
+                            aria-pressed={checked}
+                            data-testid={`toggle-select-dot-${frame.cardId}`}
                           >
-                            <span className="material-select-dot" />
+                            <span className="material-select-glyph" aria-hidden="true" />
                           </button>
                         )}
-                        <div
-                          className="material-frame-foot"
-                          onClick={(event) => {
-                            if (multiSelectMode && !(event.target as HTMLElement).closest('button'))
-                              selectFrame(globalIdx, event.shiftKey);
-                          }}
-                        >
+                        <div className="material-frame-foot">
                           <span className="material-frame-source" title={frame.sourceLabel}>
                             {frame.sourceLabel}
                           </span>
@@ -2035,13 +2486,14 @@ export function TaskMaterialDrawer({
                                 <button
                                   type="button"
                                   className="icon-button danger"
-                                  onClick={() =>
+                                  onClick={(event) => {
+                                    event.stopPropagation();
                                     setConfirmDeleteCardId((prev) =>
                                       prev === frame.cardId ? null : frame.cardId
-                                    )
-                                  }
-                                  title="移除这张废帧（不影响视频原文件）"
-                                  aria-label={`移除 ${frame.anchorLabel || '该'} 画面`}
+                                    );
+                                  }}
+                                  title="从素材中删除这张画面"
+                                  aria-label="从素材中删除这张画面"
                                 >
                                   <TrashIcon size={12} />
                                 </button>
@@ -2056,6 +2508,7 @@ export function TaskMaterialDrawer({
                             role="dialog"
                             aria-label="确认删除这张画面"
                             data-testid={`delete-popover-${frame.cardId}`}
+                            onClick={(event) => event.stopPropagation()}
                           >
                             <p>移除这张画面？</p>
                             <div className="frame-delete-popover-actions">
@@ -2503,6 +2956,11 @@ export function TaskMaterialDrawer({
                   : ''} · {activeLightboxFrame.sourceLabel}
               </span>
               <div className="material-lightbox-controls">
+                {renderMarkMenu(
+                  'single',
+                  [activeLightboxFrame.cardId],
+                  activeLightboxFrame.userFrameValue
+                )}
                 {frames.length > 1 ? (
                   <>
                     <button
@@ -2587,6 +3045,22 @@ export function TaskMaterialDrawer({
               />
             </div>
           </div>
+        </div>
+      ) : null}
+      {markUndo ? (
+        <div className="frame-mark-toast" role="status">
+          <span>{markUndo.message}</span>
+          <button
+            type="button"
+            onClick={() =>
+              void applyMarks(
+                markUndo.changes.map(({ cardId, before }) => ({ cardId, value: before })),
+                true
+              )
+            }
+          >
+            撤销
+          </button>
         </div>
       ) : null}
     </section>

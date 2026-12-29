@@ -1,3 +1,4 @@
+import { desktopSystemLabels } from '../../shared/shortcutLabels';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -79,6 +80,7 @@ export type VaultVideoErrorCode =
 export interface HostLocalVideoToVaultInput {
   vaultRoot: string;
   sourcePath: string;
+  relativeDir?: string | null;
   expectedSha256?: string | null;
   expectedBytes?: number | null;
   /** `move` (default) trashes the original only after the Vault copy is verified. */
@@ -144,6 +146,8 @@ interface VaultVideosDirectory {
   videosDir: string;
   videosDirReal: string;
   videosDirStat: fs.BigIntStats;
+  segments: string[];
+  identities: fs.BigIntStats[];
 }
 
 interface CandidateEntries {
@@ -367,11 +371,17 @@ function resolveVaultRootReal(vaultRoot: unknown): string {
   return real;
 }
 
-function ensureVaultVideosDirectory(vaultRoot: unknown): VaultVideosDirectory {
+function ensureVaultVideosDirectory(vaultRoot: unknown, relativeDir?: string | null): VaultVideosDirectory {
+  const parts = relativeDir == null ? [] : relativeDir.split('/');
+  if (parts.some((part) => !part || part === '.' || part === '..' || /[\\:\x00-\x1f\x7f]/.test(part) || /[. ]$/.test(part) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part))) {
+    throw new Error('无效的相对目录');
+  }
+  const segments = ['media', 'videos', ...parts];
+  const identities: fs.BigIntStats[] = [];
   const realRoot = resolveVaultRootReal(vaultRoot);
   let current = realRoot;
   let lastStat = fs.lstatSync(realRoot, { bigint: true });
-  for (const segment of ['media', 'videos']) {
+  for (const segment of segments) {
     current = path.join(current, segment);
     let lstat: fs.BigIntStats | null = null;
     try {
@@ -407,12 +417,13 @@ function ensureVaultVideosDirectory(vaultRoot: unknown): VaultVideosDirectory {
       throw new Error('Vault 媒体目录在校验期间发生变化');
     }
     lastStat = after;
+    identities.push(after);
   }
   const videosDirReal = fs.realpathSync(current);
   if (!isStrictlyInside(realRoot, videosDirReal)) {
     throw new Error('Vault 视频目录逃逸到 Vault 根目录之外');
   }
-  return { realRoot, videosDir: current, videosDirReal, videosDirStat: lastStat };
+  return { realRoot, videosDir: current, videosDirReal, videosDirStat: lastStat, segments, identities };
 }
 
 /**
@@ -422,10 +433,10 @@ function ensureVaultVideosDirectory(vaultRoot: unknown): VaultVideosDirectory {
  */
 function assertVaultVideosDirectoryUnchanged(dirs: VaultVideosDirectory): void {
   let current = dirs.realRoot;
-  for (const segment of ['media', 'videos']) {
+  for (const [index, segment] of dirs.segments.entries()) {
     current = path.join(current, segment);
     const stat = fs.lstatSync(current, { bigint: true });
-    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    if (stat.isSymbolicLink() || !stat.isDirectory() || stat.dev !== dirs.identities[index]!.dev || stat.ino !== dirs.identities[index]!.ino) {
       throw new Error(`Vault 媒体目录在写入期间发生变化：${segment}`);
     }
     const real = fs.realpathSync(current);
@@ -844,7 +855,7 @@ export async function hostLocalVideoToVaultLocked(
 
     let dirs: VaultVideosDirectory;
     try {
-      dirs = ensureVaultVideosDirectory(input.vaultRoot);
+      dirs = ensureVaultVideosDirectory(input.vaultRoot, input.relativeDir);
     } catch (error) {
       return fail('invalid_vault', errorMessage(error));
     }
@@ -857,9 +868,10 @@ export async function hostLocalVideoToVaultLocked(
     } catch {
       sourceReal = '';
     }
-    if (sourceReal && isStrictlyInside(videosDirReal, sourceReal)) {
+    const videosRoot = path.join(dirs.realRoot, 'media', 'videos');
+    if (sourceReal && isStrictlyInside(videosRoot, sourceReal)) {
       const relFromVideos = path
-        .relative(normalizedPath(videosDirReal), normalizedPath(sourceReal))
+        .relative(normalizedPath(videosRoot), normalizedPath(sourceReal))
         .split(path.sep)
         .join('/');
       const relPath = `${VAULT_VIDEO_DIR}/${relFromVideos}`;
@@ -879,7 +891,7 @@ export async function hostLocalVideoToVaultLocked(
     if (mode === 'move' && typeof input.trashFile !== 'function') {
       return fail(
         'trash_unavailable',
-        '未配置系统废纸篓能力，无法安全移动原视频；请改用复制模式或配置 trashFile'
+        `未配置系统${desktopSystemLabels(process.platform).trash}能力，无法安全移动原视频；请改用复制模式或配置 trashFile`
       );
     }
 
@@ -890,7 +902,7 @@ export async function hostLocalVideoToVaultLocked(
     ): HostLocalVideoToVaultResult => ({
       ok: true,
       absPath: targetPath,
-      relPath: `${VAULT_VIDEO_DIR}/${path.basename(targetPath)}`,
+      relPath: path.relative(dirs.realRoot, targetPath).split(path.sep).join('/'),
       displayName: path.basename(targetPath),
       sha256,
       bytes,
@@ -914,14 +926,14 @@ export async function hostLocalVideoToVaultLocked(
         return vaultSuccess(targetPath, true, false);
       }
       if (!lstatPathMatchesInode(sourcePath, srcStat)) {
-        return fail('source_changed', '源视频路径已被替换或移动，已中止移入废纸篓');
+        return fail('source_changed', `源视频路径已被替换或移动，已中止移入${desktopSystemLabels(process.platform).trash}`);
       }
       try {
         assertDirectories();
         assertTargetOwnedInVideosDir(dirs, targetPath, targetStat);
         await input.trashFile!(sourcePath);
       } catch (error) {
-        return fail('trash_failed', `移入系统废纸篓失败，原文件已保留：${errorMessage(error)}`);
+        return fail('trash_failed', `移入系统${desktopSystemLabels(process.platform).trash}失败，原文件已保留：${errorMessage(error)}`);
       }
       return vaultSuccess(targetPath, true, true);
     };
@@ -943,11 +955,34 @@ export async function hostLocalVideoToVaultLocked(
         await rollbackNewTarget(targetPath, targetStat);
         return fail(
           'trash_failed',
-          `移入系统废纸篓失败，已撤销新副本并保留原文件：${errorMessage(error)}`
+          `移入系统${desktopSystemLabels(process.platform).trash}失败，已撤销新副本并保留原文件：${errorMessage(error)}`
         );
       }
       return vaultSuccess(targetPath, false, true);
     };
+
+    // Reuse verified content anywhere under media/videos, without following links.
+    const pendingDirectories = [''];
+    while (pendingDirectories.length) {
+      const relative = pendingDirectories.pop()!;
+      let candidateDirs: VaultVideosDirectory;
+      try { candidateDirs = ensureVaultVideosDirectory(input.vaultRoot, relative || null); } catch { continue; }
+      let entries: fs.Dirent[];
+      try { entries = fs.readdirSync(candidateDirs.videosDirReal, { withFileTypes: true }); } catch { continue; }
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          pendingDirectories.push(relative ? `${relative}/${entry.name}` : entry.name);
+        } else if (entry.isFile() && candidateDirs.videosDirReal !== videosDirReal && isAllowedVideoExtension(entry.name)) {
+          const candidate = path.join(candidateDirs.videosDirReal, entry.name);
+          const match = await targetMatchesContent(candidate, sha256, bytes);
+          if (match.ok) {
+            try { assertTargetOwnedInVideosDir(candidateDirs, candidate, match.stat); } catch { continue; }
+            dirs = candidateDirs;
+            return await reuseExisting(candidate, match.stat);
+          }
+        }
+      }
+    }
 
     const safeStem = sanitizeVaultVideoStem(stem);
 

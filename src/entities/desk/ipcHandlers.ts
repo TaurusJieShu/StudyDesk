@@ -1,4 +1,5 @@
 import type { IpcMain } from 'electron';
+import { scanVideoDirectory } from './directoryScanner';
 import { sanitizeUserErrorSummary } from '../../shared/sanitizeError';
 import {
   DESK_ERROR_CODES,
@@ -28,7 +29,9 @@ export type DeskActionHook<T> = (target: T) => Promise<DeskActionHookResult> | D
 
 export interface StudyDeskHomeIpcOptions {
   /** Main-owned dialog wrapper; the renderer never supplies raw file paths. */
-  pickLocalVideos?: () => Promise<DeskLocalPickerResult> | DeskLocalPickerResult;
+  pickLocalVideos?: (options?: {
+    mode?: 'files' | 'directory';
+  }) => Promise<DeskLocalPickerResult> | DeskLocalPickerResult;
   openSource?: DeskActionHook<DeskOpenSourceTarget>;
   openNote?: DeskActionHook<DeskOpenNoteTarget>;
   startDistill?: DeskActionHook<DeskStartDistillTarget>;
@@ -109,6 +112,7 @@ function validateBatchInput(raw: unknown): string | null {
     'text',
     'lines',
     'projectId',
+    'newProjectName',
     'dueDate',
     'vaultVideoId',
     'vaultVideoIds',
@@ -178,6 +182,8 @@ function validateBatchInput(raw: unknown): string | null {
       }
     }
   }
+  if (!optionalStringOrNull(raw.newProjectName, DESK_LIMITS.MAX_PROJECT_NAME_CHARS))
+    return '项目名称格式无效';
   if (!optionalStringOrNull(raw.projectId, DESK_LIMITS.MAX_ID_CHARS)) {
     return '项目 ID 格式无效';
   }
@@ -417,16 +423,36 @@ export function registerStudyDeskHomeIpc(
     return service.getSnapshot();
   });
 
+  register(DESK_IPC_CHANNELS.listProjectSummaries, (_event, ...args) => {
+    const argError = requireNoArgs(args);
+    if (argError) return invalid(argError);
+    const listed = service.listProjects({ includeArchived: true });
+    if (!listed.ok) return listed;
+    return listed.projects.map((project) => ({
+      id: project.id,
+      name: project.name,
+      archivedAt: project.archivedAt
+    }));
+  });
+
   registerAsync(
     DESK_IPC_CHANNELS.pickLocal,
     async (event, ...args): Promise<DeskPickLocalResult> => {
-      const argError = requireNoArgs(args);
-      if (argError)
+      const pickOptions = args[0];
+      const validOptions =
+        args.length === 0 ||
+        (args.length === 1 &&
+          isPlainObject(pickOptions) &&
+          hasOnlyKeys(pickOptions, new Set(['mode'])) &&
+          (pickOptions.mode === undefined ||
+            pickOptions.mode === 'files' ||
+            pickOptions.mode === 'directory'));
+      if (!validOptions)
         return {
           ok: false,
           canceled: false,
           code: DESK_ERROR_CODES.INVALID_INPUT,
-          error: argError
+          error: '选择参数无效'
         };
       if (!options.pickLocalVideos) {
         return {
@@ -436,7 +462,9 @@ export function registerStudyDeskHomeIpc(
           error: '本地视频选择器尚未就绪'
         };
       }
-      const picked = await options.pickLocalVideos();
+      const mode =
+        isPlainObject(pickOptions) && pickOptions.mode === 'directory' ? 'directory' : 'files';
+      const picked = await options.pickLocalVideos({ mode });
       if (
         !isPlainObject(picked) ||
         typeof picked.canceled !== 'boolean' ||
@@ -463,7 +491,30 @@ export function registerStudyDeskHomeIpc(
           error: '未选择有效的视频文件'
         };
       }
-      const token = service.issueLocalPickToken(senderIdOf(event), filePaths);
+      let paths = filePaths;
+      let directory:
+        { rootDirName: string; relativeDirs: Record<string, string | null> } | undefined;
+      if (mode === 'directory') {
+        if (filePaths.length !== 1)
+          return { ok: false, code: DESK_ERROR_CODES.INVALID_INPUT, error: '请选择一个目录' };
+        try {
+          const scanned = await scanVideoDirectory(filePaths[0]!);
+          paths = scanned.videos.map((video) => video.path);
+          directory = {
+            rootDirName: scanned.rootDirName,
+            relativeDirs: Object.fromEntries(
+              scanned.videos.map((video) => [video.path, video.relativeDir])
+            )
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            code: DESK_ERROR_CODES.INVALID_LOCAL_VIDEO,
+            error: sanitizeError(error)
+          };
+        }
+      }
+      const token = service.issueLocalPickToken(senderIdOf(event), paths, directory);
       if (!token) {
         return {
           ok: false,
@@ -528,6 +579,32 @@ export function registerStudyDeskHomeIpc(
     }
     if (!itemId) return invalid('缺少有效的条目 ID');
     return service.hideItem(itemId);
+  });
+
+  register(DESK_IPC_CHANNELS.moveItems, (_event, ...args) => {
+    const input = args[0];
+    if (
+      args.length !== 1 ||
+      !isPlainObject(input) ||
+      !hasOnlyKeys(input, new Set(['itemIds', 'projectId'])) ||
+      !Array.isArray(input.itemIds) ||
+      !input.itemIds.every((id) => typeof id === 'string') ||
+      !(input.projectId === null || typeof input.projectId === 'string')
+    )
+      return invalid('批量移动参数无效');
+    return service.moveItems(input as { itemIds: string[]; projectId: string | null });
+  });
+
+  register(DESK_IPC_CHANNELS.refreshTitle, (_event, ...args) => {
+    const input = args[0];
+    if (
+      args.length !== 1 ||
+      !isPlainObject(input) ||
+      !hasOnlyKeys(input, new Set(['itemId'])) ||
+      !validateIdArgument(input.itemId)
+    )
+      return invalid('条目 ID 无效');
+    return service.refreshItemTitle(input.itemId as string);
   });
 
   register(DESK_IPC_CHANNELS.saveProject, (_event, ...args) => {

@@ -14,6 +14,8 @@ export default defineConfig({
     emptyOutDir: true,
     target: 'chrome140',
     license: true,
+    // The main renderer includes the bundled offline editor and its fonts.
+    chunkSizeWarningLimit: 1600,
     // Keep formula fonts on the same local origin as the renderer under its CSP.
     assetsInlineLimit: (file) => (/\.(woff2?|ttf)$/i.test(file) ? false : undefined),
     rollupOptions: {

@@ -1,3 +1,4 @@
+import { desktopSystemLabels } from '../../shared/shortcutLabels';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -580,8 +581,7 @@ function normalizePageText(raw: string): string {
 
 function pdfInstallHint(): string {
   return (
-    '请安装 poppler（macOS: brew install poppler；' +
-    'Debian/Ubuntu: sudo apt-get install poppler-utils；Windows: 安装 poppler 并加入 PATH），' +
+    `请安装 poppler（${desktopSystemLabels(process.platform).poppler}），` +
     '或安装 PyMuPDF（python3 -m pip install pymupdf）后重试。'
   );
 }
@@ -1618,8 +1618,8 @@ export class DocumentRenderer {
     }
     const hint =
       input.kind === 'ppt'
-        ? '旧版 .ppt 需要 LibreOffice 才能完整转换，请安装 LibreOffice（macOS: brew install --cask libreoffice）后重试。'
-        : '请安装 LibreOffice（macOS: brew install --cask libreoffice）后重试，或确认该 .pptx 文件未损坏。';
+        ? `旧版 .ppt 需要 LibreOffice 才能完整转换，请安装 LibreOffice（${desktopSystemLabels(process.platform).libreOffice}）后重试。`
+        : `请安装 LibreOffice（${desktopSystemLabels(process.platform).libreOffice}）后重试，或确认该 .pptx 文件未损坏。`;
     return {
       ok: false,
       error: `无法解析 ${input.kind.toUpperCase()} 文档：${joined}。${hint}`,

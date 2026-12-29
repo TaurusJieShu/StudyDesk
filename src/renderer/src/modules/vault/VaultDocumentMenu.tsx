@@ -1,8 +1,9 @@
+import { desktopShortcutLabels, desktopSystemLabels } from '../../../../shared/shortcutLabels';
 import { useEffect, useLayoutEffect, useRef, type ReactElement } from 'react';
 import type { VaultViewMode } from './vaultTabsState';
 import {
   CheckIcon,
-  FinderIcon,
+  FileManagerIcon,
   OutlineIcon,
   RefreshIcon,
   SourceIcon,
@@ -104,14 +105,14 @@ export function VaultDocumentMenu({
         { checked: viewMode === 'source' }
       )}
       <div className="vault-document-menu-separator" role="separator" />
-      {item('在 Finder 显示', <FinderIcon size={15} />, onReveal, {
+      {item(desktopShortcutLabels().revealShow, <FileManagerIcon size={15} />, onReveal, {
         testId: 'vault-reader-reveal'
       })}
       {item(refreshing ? '正在刷新…' : '刷新目录', <RefreshIcon size={15} />, onRefresh, {
         disabled: refreshing
       })}
       <div className="vault-document-menu-separator" role="separator" />
-      {item('移入废纸篓', <TrashIcon size={15} />, onTrash, { danger: true })}
+      {item(`移入${desktopSystemLabels().trash}`, <TrashIcon size={15} />, onTrash, { danger: true })}
     </div>
   );
 }

@@ -52,7 +52,7 @@ describe('quiet home and batch selection', () => {
       'example.com',
       '案头服务尚未就绪',
       '学习台',
-      '待蒸馏',
+      '蒸馏池',
       '笔记库',
       '文档',
       '练习'

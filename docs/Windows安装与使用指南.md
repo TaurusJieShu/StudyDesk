@@ -4,7 +4,7 @@
 
 ## 安装与卸载
 
-运行安装程序，按提示完成按用户安装；默认位置为 `%LOCALAPPDATA%\Programs\StudyDesk`。无代码签名的内测包可能触发 Windows SmartScreen：核对来源和文件后，若决定信任该包，在提示中选择“更多信息”，再选择“仍要运行”；如果无法确认来源，请勿运行。首次启动后按提示设置学习资料。
+运行安装程序，按向导选择安装位置（默认 `%LOCALAPPDATA%\Programs\StudyDesk`，也可自定义）。组件页默认勾选创建桌面和开始菜单快捷方式，可按需取消；完成页可勾选「立即启动 StudyDesk」。通过 Windows「设置 → 应用 → 已安装的应用」卸载，或运行安装目录中的 `Uninstall.exe`；卸载会清理快捷方式，保留用户数据与 Vault。无代码签名的内测包可能触发 Windows SmartScreen：核对来源和文件后，若决定信任该包，在提示中选择“更多信息”，再选择“仍要运行”；如果无法确认来源，请勿运行。首次启动后按提示设置学习资料。
 
 也可以直接解压 `StudyDesk-<版本>-win-x64-portable.zip` 到任意目录，双击其中的 `StudyDesk.exe` 即可使用；便携版不写注册表，不需要安装程序。安装包与便携 ZIP 的 SHA-256 校验值在 `SHA256SUMS-win.txt` 中。发布包自带 Electron 运行时，MCP 也使用应用内 Node，无需在宿主机另装 Node.js。
 

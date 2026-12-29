@@ -720,6 +720,7 @@ export interface PracticeV3CreatePaperInput {
 }
 
 export interface PracticeV3PaperItemView {
+  flaggedForIssue?: boolean;
   id: string;
   paperId: string;
   questionId: string;
@@ -775,6 +776,7 @@ export interface PracticeV3DraftNoteInput {
 }
 
 export interface PracticeV3DraftItemInput {
+  flaggedForIssue?: boolean;
   questionId: string;
   userAnswer?: string | string[];
   excludedOptions?: Array<number | string>;
@@ -1001,6 +1003,7 @@ export interface PracticeV3BlackboardCard {
 }
 
 export interface PracticeV3BlackboardAttempt {
+  answerImages?: string[];
   paperId: string;
   paperTitle: string;
   paperFinishedAt: string | null;
@@ -1251,6 +1254,7 @@ export interface PracticeV3SavePreferencesInput {
  * frozen `practice-v3:*` IPC channels one-to-one.
  */
 export interface PracticeV3Bridge {
+  onChanged?(listener: (event: { path: string }) => void): () => void;
   getOverview(): Promise<PracticeV3Envelope<PracticeV3Overview>>;
   listQuestions(
     filter?: PracticeV3QuestionFilter

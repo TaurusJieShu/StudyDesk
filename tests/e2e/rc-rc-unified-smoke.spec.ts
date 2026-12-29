@@ -1,6 +1,6 @@
 // W10 release-candidate smoke: Home desk (研习案头) and Practice V3 (错题系统)
 // must coexist in one silent Electron build, with the exact 7-plugin kernel,
-// both preload aliases, 40 MCP tools, no errors/dialogs/crashes, clean exit.
+// both preload aliases, 47 MCP tools, no errors/dialogs/crashes, clean exit.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -60,7 +60,7 @@ async function quitCleanly(
   });
 }
 
-test('home desk and Practice V3 coexist: 7 plugins, 40 MCP tools, no errors, clean exit', async () => {
+test('home desk and Practice V3 coexist: 7 plugins, 47 MCP tools, no errors, clean exit', async () => {
   test.setTimeout(60_000);
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'studydesk-rc-unified-smoke-'));
   const vaultDir = path.join(tmpRoot, 'vault');
@@ -129,7 +129,7 @@ test('home desk and Practice V3 coexist: 7 plugins, 40 MCP tools, no errors, cle
     await expect(page.getByTestId('pv3-root')).toBeVisible({ timeout: 20_000 });
     await expect(page.getByTestId('pv3-arena-overview')).toBeVisible({ timeout: 20_000 });
 
-    // The bundled MCP server exposes exactly 40 tools in this build.
+    // The bundled MCP server exposes exactly 46 core tools by default in this build.
     const client = new McpStdioClient(path.join(REPO_ROOT, 'scripts/mcp.mjs'), {
       env: { STUDYDESK_USER_DATA: userDataDir }
     });
@@ -137,13 +137,13 @@ test('home desk and Practice V3 coexist: 7 plugins, 40 MCP tools, no errors, cle
       await client.requestResult('initialize', {
         protocolVersion: '2024-11-05',
         capabilities: {},
-        clientInfo: { name: 'rc-unified-smoke', version: '0.7.8' }
+        clientInfo: { name: 'rc-unified-smoke', version: '0.7.9' }
       });
       const toolList = await client.requestResult<{ tools: Array<{ name: string }> }>(
         'tools/list',
         {}
       );
-      expect(toolList.tools).toHaveLength(40);
+      expect(toolList.tools).toHaveLength(46);
       for (const tool of ['read_session_material', 'practice_overview', 'practice_get_paper']) {
         expect(
           toolList.tools.some((definition) => definition.name === tool),

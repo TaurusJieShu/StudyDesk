@@ -1,3 +1,4 @@
+import { desktopSystemLabels } from '../../../../../shared/shortcutLabels';
 import {
   useEffect,
   useRef,
@@ -401,7 +402,7 @@ function ExportSheetDialog({
               导出练习纸
             </h2>
             <p className="practice-v2__modal-subtitle">
-              默认直接写入受管导出目录，不弹保存框，不自动打开 Finder
+              默认直接写入受管导出目录，不弹保存框，不自动打开{desktopSystemLabels().fileManagerAfterVerb}
             </p>
           </div>
           <div className="practice-v2__modal-head-actions">
@@ -578,7 +579,7 @@ function ExportSheetDialog({
                     disabled={!onRevealPath}
                     data-testid="practice-v2-reveal-export"
                   >
-                    <FolderOpenIcon size={13} />在 Finder 中显示
+                    <FolderOpenIcon size={13} />{desktopSystemLabels().revealIn}
                   </button>
                 </div>
               ) : null}

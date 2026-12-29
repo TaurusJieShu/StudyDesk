@@ -478,20 +478,37 @@ section.pdf-module {
   opacity: 1;
 }
 
-/* ---------- Inline two-step delete confirmation ---------- */
+/* ---------- Anchored delete confirmation (never pushes list rows) ---------- */
 
-.pdf-module .pdf-inline-confirm {
+.pdf-module .pdf-delete-confirm-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 980;
+}
+
+.pdf-module .pdf-delete-confirm {
+  position: fixed;
+  z-index: 981;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   flex-wrap: wrap;
-  gap: 6px;
-  padding: 8px;
+  gap: 8px;
+  width: 288px;
+  max-width: calc(100vw - 16px);
+  padding: 10px 12px;
   border: 1px solid var(--color-accent-warm-border);
-  border-radius: var(--pdf-radius-md);
-  background: var(--color-accent-warm-soft);
+  border-radius: var(--pdf-radius-lg);
+  background: var(--color-surface-raised);
+  box-shadow: var(--shadow-md);
   color: var(--color-text-secondary);
   font-size: 11px;
   line-height: 1.45;
+}
+
+.pdf-module .pdf-delete-confirm.is-centered {
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
 }
 
 .pdf-module .pdf-inline-confirm-copy {
@@ -765,6 +782,14 @@ section.pdf-module {
 .pdf-module .excerpt-card .thumb-button {
   aspect-ratio: 16 / 9;
   border-bottom: 1px solid var(--color-border-soft);
+}
+
+.pdf-module .excerpt-card .thumb-button img {
+  width: 100%;
+  height: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: contain;
+  background: var(--color-surface-subtle);
 }
 
 .pdf-module .excerpt-body {
@@ -1124,10 +1149,6 @@ section.pdf-module {
 .pdf-module .pdf-doc-card-delete:focus-visible {
   opacity: 1;
   pointer-events: auto;
-}
-
-.pdf-module .pdf-doc-card .pdf-inline-confirm {
-  margin: 0 8px 8px;
 }
 
 /* ---------- Compatible scrollbars for all PDF panes ---------- */

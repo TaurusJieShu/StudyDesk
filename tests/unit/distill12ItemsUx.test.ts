@@ -60,7 +60,7 @@ describe('distill interaction refinements', () => {
   it('offers explicit preview, selection actions, and historical date context', () => {
     const drawer = read('src/renderer/src/ui/TaskMaterialDrawer.tsx');
     const queue = read('src/renderer/src/modules/DistillQueueModule.tsx');
-    for (const label of ['全选本页', '全选全部', '反选', '清空选择', '放大预览'])
+    for (const label of ['多选管理', '退出多选', '全选', '清空'])
       expect(drawer).toContain(label);
     expect(drawer).toContain('event.shiftKey');
     expect(queue).toContain('当前展示的是上次查看日期');

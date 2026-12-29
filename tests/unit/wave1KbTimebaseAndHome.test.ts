@@ -559,7 +559,7 @@ describe('Wave 1 HomeModule corrections', () => {
   const disabledPdfPlugin: PluginHealth = {
     id: 'pdf-ppt',
     name: 'PDF / PPT',
-    version: '0.7.8',
+    version: '0.7.9',
     description: 'docs',
     state: 'disabled',
     optional: true,

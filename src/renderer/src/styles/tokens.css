@@ -188,3 +188,10 @@
   --focus-ring: 2px solid var(--color-focus);
   --focus-offset: 2px;
 }
+
+:root[data-platform='win32'] {
+  --font-sans: 'Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+  --font-serif:
+    'Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'Cascadia Mono', 'Cascadia Code', Consolas, monospace;
+}

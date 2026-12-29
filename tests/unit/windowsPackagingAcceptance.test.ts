@@ -40,6 +40,10 @@ function fixtureRoot(): string {
       path.join(dir, `extension/icons/icon${size}.png`)
     );
   }
+  fs.mkdirSync(path.join(dir, 'resources/icons'), { recursive: true });
+  for (const name of ['StudyDesk.ico', 'StudyDesk-256.png']) {
+    fs.copyFileSync(path.resolve('resources/icons', name), path.join(dir, 'resources/icons', name));
+  }
   return dir;
 }
 
@@ -113,6 +117,23 @@ describe('Windows package acceptance preflight', () => {
     expect(() => assertElectronDistribution(false, root)).not.toThrow();
     fs.writeFileSync(executable, buffer.subarray(0, 69));
     expect(() => assertElectronDistribution(false, root)).toThrow(/Windows x64/);
+  });
+
+  it('ships every standard Windows icon size and exports both assets', () => {
+    const ico = fs.readFileSync(path.resolve('resources/icons/StudyDesk.ico'));
+    expect(ico.readUInt16LE(4)).toBe(7);
+    expect(Array.from({ length: 7 }, (_, i) => ico[6 + i * 16] || 256)).toEqual([
+      16, 24, 32, 48, 64, 128, 256
+    ]);
+    const whitelist = fs.readFileSync(path.resolve('scripts/export-public-source.mjs'), 'utf8');
+    expect(whitelist).toContain('resources/icons/StudyDesk.ico');
+    expect(whitelist).toContain('resources/icons/StudyDesk-256.png');
+  });
+
+  it('rejects missing or invalid branded ICO assets', () => {
+    const root = fixtureRoot();
+    fs.writeFileSync(path.join(root, 'resources/icons/StudyDesk.ico'), Buffer.alloc(8));
+    expect(() => validateIcons(root)).toThrow(/ICO/);
   });
 
   it('rejects truncated PNG icons before packaging', () => {

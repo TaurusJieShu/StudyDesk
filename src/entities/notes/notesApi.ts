@@ -1,3 +1,4 @@
+import type { FrameFeedbackStore } from '../feedback/frameFeedbackStore';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -163,7 +164,7 @@ export interface NotesApi {
     scope?: NotesSessionScope
   ) => { ok: boolean; material?: unknown; error?: string };
   writeNote: (input: NotesWriteInput) => NotesWriteResult;
-  writeAsset: (input: NoteAssetInput) => NoteAssetResult;
+  writeAsset: (input: NoteAssetInput & { cardId?: string; artifactId?: string }) => NoteAssetResult;
   listNotes: () => NoteSummary[];
   exportPack: (input: NotesExportRequest) => ExportPackResult;
   /** Dry-run lintNoteDraft against the note body + real Vault course assets. */
@@ -192,6 +193,8 @@ export interface NotesExportRequest extends NotesSessionScope {
 }
 
 export interface CreateNotesApiOptions {
+  frameFeedback?: FrameFeedbackStore;
+  resolveArtifactCardId?: (artifactId: string) => string | undefined;
   store: StudyStore;
   vaultRoot: string;
   defaultDay: () => string;
@@ -543,7 +546,29 @@ export function createNotesApi(options: CreateNotesApiOptions): NotesApi {
       }
       return { ...result, lint: lintSummary };
     },
-    writeAsset: (input) => vault.writeNoteAsset(input),
+    writeAsset: (input) => {
+      const result = vault.writeNoteAsset(input);
+      if (result.ok && (input.cardId || input.artifactId)) {
+        options.frameFeedback?.record('note_cited', () => {
+          const explicitCardId = input.cardId?.trim();
+          const artifactCardId = input.artifactId
+            ? options.resolveArtifactCardId?.(input.artifactId.trim())
+            : undefined;
+          if (input.artifactId && (!artifactCardId || (explicitCardId && artifactCardId !== explicitCardId))) {
+            return null;
+          }
+          const cardId = artifactCardId || explicitCardId;
+          const card = cardId ? options.store.readCardWithMeta(cardId) : null;
+          if (!card) return null;
+          return {
+            card,
+            task: card.taskId ? options.getTask?.(card.taskId) : undefined,
+            imagePath: () => options.store.resolveAsset(card.image)
+          };
+        });
+      }
+      return result;
+    },
     listNotes: () => vault.listNotes(),
     lintNote: (input) => {
       const availableAssets = resolveAvailableAssets(

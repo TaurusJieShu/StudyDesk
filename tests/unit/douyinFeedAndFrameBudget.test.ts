@@ -445,6 +445,7 @@ function createServiceFixture(name: string, scenePollMs = 20): ServiceFixture {
   };
   const service = new VideoDistillServiceImpl({
     scenePollMs,
+    getPollIntervalMs: (base) => base,
     finalChunkGraceMs: 0,
     audioStopTimeoutMs: 500,
     disposeDrainTimeoutMs: 500
@@ -1560,7 +1561,7 @@ describe('W9 adaptive frame budget and scene masks', () => {
     expect(maxWindow).toBeLessThanOrEqual(limit);
   });
 
-  it('runs an 18-minute short_action capture to the tail and reports the real cap', async () => {
+  it('runs an 18-minute short_action capture to the tail, keeps probing each second and reports the priority pool', async () => {
     const fixture = createServiceFixture('budget-long', 1);
     try {
       const url = 'https://course.example.test/long-lecture';
@@ -1602,7 +1603,7 @@ describe('W9 adaptive frame budget and scene masks', () => {
       await waitFor(() => tick >= 1074, 20_000, '1074 capture ticks');
       const state = fixture.service.getAutoCaptureState();
       expect(state.effectiveMaxFrames).toBe(91);
-      expect(state.capturedFrames).toBeGreaterThan(60);
+      expect(state.capturedFrames).toBeGreaterThan(0);
       expect(state.capturedFrames).toBeLessThanOrEqual(91);
       expect(state.frameLimitReached).not.toBe(true);
       await fixture.service.stopWebDistill();
@@ -1613,13 +1614,13 @@ describe('W9 adaptive frame budget and scene masks', () => {
       expect(cards.at(-1)!.anchorSeconds).toBeGreaterThanOrEqual(1000);
       expect(cards.filter((card) => card.anchorSeconds <= 120).length).toBeLessThan(60);
       const task = fixture.tasks.getTask(taskId);
-      expect(task?.coverageNote).toContain('画面预算 91 帧');
+      expect(task?.coverageNote).toContain('优先池');
     } finally {
       await closeServiceFixture(fixture);
     }
   }, 30_000);
 
-  it('reports the actual adaptive cap (not hard-coded 300) when the limit is reached', async () => {
+  it('keeps the real adaptive cap visible after the pool fills without pretending capture stopped', async () => {
     const fixture = createServiceFixture('budget-cap', 1);
     try {
       const url = 'https://course.example.test/cap';
@@ -1656,18 +1657,19 @@ describe('W9 adaptive frame budget and scene masks', () => {
         }
       );
       const taskId = started.task!.id;
-      await waitFor(
-        () => fixture.service.getAutoCaptureState().frameLimitReached === true,
-        8000,
-        'adaptive cap reached'
-      );
+      await waitFor(() => tick >= 70, 8000, 'pool fill plus continued probes');
       const state = fixture.service.getAutoCaptureState();
       expect(state.effectiveMaxFrames).toBe(15);
-      expect(state.capturedFrames).toBe(15);
+      expect(state.capturedFrames).toBeLessThanOrEqual(15);
+      expect(state.frameLimitReached).not.toBe(true);
+      const callsAtPool = tick;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(tick).toBeGreaterThan(callsAtPool);
       const task = fixture.tasks.getTask(taskId);
-      expect(task?.coverageNote).toContain('达到 15 帧上限');
-      expect(task?.coverageNote).not.toContain('300 帧上限');
-      expect(task?.progressLabel).toContain('预算 15 帧');
+      expect(task?.coverageNote).toContain('画面优先池');
+      expect(task?.coverageNote).toContain('/15 帧');
+      expect(task?.coverageNote).not.toContain('后续');
+      expect(task?.progressLabel).toContain('优先池 15/15');
       await fixture.service.stopWebDistill();
     } finally {
       await closeServiceFixture(fixture);

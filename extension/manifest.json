@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "学习台 · StudyDesk 捕获助手",
   "short_name": "StudyDesk 捕获助手",
-  "version": "0.7.8",
+  "version": "0.7.9",
   "description": "在日常已登录的 Chrome 里框选截图、标签页长录音、自动定时截图蒸馏，并把网页高亮/批注与当前站点登录态同步到本机 StudyDesk（127.0.0.1:47821）。",
   "minimum_chrome_version": "116",
   "permissions": ["activeTab", "scripting", "tabCapture", "offscreen", "storage"],

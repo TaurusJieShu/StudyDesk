@@ -298,16 +298,19 @@ afterAll(() => {
 });
 
 describe('contract, schema and migration backfill', () => {
-  it('freezes all eleven IPC channels and error codes', () => {
-    expect(DESK_IPC_CHANNEL_LIST).toHaveLength(11);
+  it('freezes all desk IPC channels and error codes', () => {
+    expect(DESK_IPC_CHANNEL_LIST).toHaveLength(14);
     expect(new Set(DESK_IPC_CHANNEL_LIST)).toEqual(
       new Set([
         'desk:snapshot',
+        'desk:list-project-summaries',
         'desk:pick-local',
         'desk:list-vault-videos',
         'desk:add-batch',
         'desk:update-item',
         'desk:hide-item',
+        'desk:move-items',
+        'desk:refresh-title',
         'desk:save-project',
         'desk:archive-project',
         'desk:start-distill',
@@ -951,7 +954,7 @@ describe('batch add, duplicate layers, restore, and whitelist updates', () => {
     const todoId = batch.details[0]!.itemId!;
     const videoId = batch.details[1]!.itemId!;
 
-    const forbidden = fixture.service.updateItem({ id: todoId, hidden: true });
+    const forbidden = fixture.service.updateItem({ id: todoId, claimId: 'forged' });
     expect(forbidden).toMatchObject({ ok: false, code: 'INVALID_INPUT' });
     const updateTodo = fixture.service.updateItem({
       id: todoId,
@@ -1613,7 +1616,7 @@ describe('iPhone-style IPC registration and strict argument boundaries', () => {
     return { ...mock, dispose };
   }
 
-  it('registers all eleven channels and removes them on dispose', () => {
+  it('registers all desk channels and removes them on dispose', () => {
     const fixture = createFixture();
     const ipc = setupIpc(fixture);
     expect(Array.from(ipc.handlers.keys()).sort()).toEqual([...DESK_IPC_CHANNEL_LIST].sort());
@@ -1638,6 +1641,31 @@ describe('iPhone-style IPC registration and strict argument boundaries', () => {
       code: string;
     };
     expect(denied).toMatchObject({ ok: false, code: 'UNAUTHORIZED' });
+  });
+
+  it('exposes only id, name and archivedAt from the read-only project summaries channel', async () => {
+    const fixture = createFixture();
+    const active = fixture.service.saveProject({ name: '只读活跃项目' });
+    const archived = fixture.service.saveProject({ name: '只读归档项目' });
+    expect(active.ok && archived.ok).toBe(true);
+    if (!active.ok || !archived.ok) return;
+    expect(fixture.service.archiveProject(archived.project.id).ok).toBe(true);
+    const ipc = setupIpc(fixture);
+    const summaries = (await ipc.invoke(DESK_IPC_CHANNELS.listProjectSummaries, {})) as Array<
+      Record<string, unknown>
+    >;
+    expect(summaries).toHaveLength(2);
+    for (const summary of summaries) {
+      expect(Object.keys(summary).sort()).toEqual(['archivedAt', 'id', 'name']);
+    }
+    expect(summaries.find((summary) => summary.id === active.project.id)).toMatchObject({
+      name: '只读活跃项目',
+      archivedAt: null
+    });
+    expect(summaries.find((summary) => summary.id === archived.project.id)).toMatchObject({
+      name: '只读归档项目',
+      archivedAt: expect.any(String)
+    });
   });
 
   it('issues picker tokens from the main picker and binds them to the sender', async () => {

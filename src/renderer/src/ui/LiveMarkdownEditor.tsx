@@ -19,6 +19,13 @@ import {
 import { formatAnchor } from '../../../entities/card/time';
 import type { CardDto, CardSeekInput } from '../../../shared/ipc';
 import { noteShortcutLabels } from '../../../shared/shortcutLabels';
+import {
+  resolveNoteEditorShortcutCommand,
+  resolveEffectiveShortcuts,
+  type EffectiveNoteEditorBindings,
+  type ShortcutOverrides
+} from '../../../shared/shortcutRegistry';
+import { getEffectiveShortcuts } from '../features/shortcuts/effectiveShortcuts';
 import { isSameLessonUrl } from '../../../shared/url';
 import { EditPenIcon } from './Icons';
 import {
@@ -129,8 +136,11 @@ export interface LiveMarkdownEditorProps {
   ariaLabelPrefix?: string;
   testIdPrefix?: string;
   currentTimeSeconds?: number;
+  getCurrentTimeSeconds?: () => number;
   cardsById?: Map<string, CardDto>;
   sourceMode?: boolean;
+  shortcutOverrides?: ShortcutOverrides | null;
+  onToggleSourceMode?: () => void;
   placeholder?: string;
   resetKey?: string;
   onPasteImageFile?: (file: File) => void | Promise<void>;
@@ -779,8 +789,11 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
       onCompositionStateChange,
       headingIdPrefix,
       currentTimeSeconds = 0,
+      getCurrentTimeSeconds,
       cardsById,
       sourceMode = false,
+      shortcutOverrides,
+      onToggleSourceMode,
       placeholder = noteShortcutLabels().placeholder,
       resetKey,
       onPasteImageFile,
@@ -1487,7 +1500,10 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
     }, []);
 
     const insertCurrentTimestampAtCaret = useCallback((): void => {
-      const snippet = `[${formatAnchor(currentTimeSeconds)}] `;
+      const resolvedSeconds = getCurrentTimeSeconds
+        ? getCurrentTimeSeconds()
+        : currentTimeSeconds;
+      const snippet = `[${formatAnchor(resolvedSeconds)}] `;
       if (sourceMode) {
         const base = valueRef.current;
         const { start, end } = readSourceSelection();
@@ -1531,7 +1547,34 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
       const targetLine = block.startLine + beforeLines.length - 1;
       const column = (beforeLines[beforeLines.length - 1] ?? '').length;
       applyStructuralEdit(nextMarkdown, targetLine, column);
-    }, [currentTimeSeconds, sourceMode, emitMarkdown, applyStructuralEdit, readSourceSelection]);
+    }, [currentTimeSeconds, getCurrentTimeSeconds, sourceMode, emitMarkdown, applyStructuralEdit, readSourceSelection]);
+
+    const resolveCurrentNoteBindings = useCallback((): EffectiveNoteEditorBindings => {
+      const map =
+        shortcutOverrides !== undefined
+          ? resolveEffectiveShortcuts(shortcutOverrides)
+          : getEffectiveShortcuts();
+      return {
+        save: map['notes.saveNote'],
+        timestamp: map['notes.insertTimestamp'],
+        toggleSource: map['notes.toggleSourceMode']
+      };
+    }, [shortcutOverrides]);
+
+    const handleNoteCommandShortcut = (event: ReactKeyboardEvent<HTMLElement>): boolean => {
+      const command = resolveNoteEditorShortcutCommand(
+        event.nativeEvent,
+        resolveCurrentNoteBindings(),
+        { disableTimestamp: disableTimestampShortcut }
+      );
+      if (!command) return false;
+      event.preventDefault();
+      event.stopPropagation();
+      if (command === 'save') onSave?.();
+      else if (command === 'timestamp') insertCurrentTimestampAtCaret();
+      else onToggleSourceMode?.();
+      return true;
+    };
 
     const handleTextareaKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>): void => {
       if (
@@ -1555,18 +1598,9 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
           performRedo();
           return;
         }
-        if (!event.shiftKey && lower === 's') {
-          event.preventDefault();
-          onSave?.();
-          return;
-        }
-        if (!disableTimestampShortcut && event.shiftKey && lower === 't') {
-          event.preventDefault();
-          insertCurrentTimestampAtCaret();
-          return;
-        }
-        return;
       }
+      if (handleNoteCommandShortcut(event)) return;
+      if (mod) return;
       if (event.altKey) return;
       const line = activeLineRef.current;
       if (line === null) return;
@@ -1783,16 +1817,8 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
         performRedo();
         return;
       }
-      if (mod && !event.altKey && !event.shiftKey && lower === 's') {
-        event.preventDefault();
-        onSave?.();
-        return;
-      }
-      if (!disableTimestampShortcut && mod && !event.altKey && event.shiftKey && lower === 't') {
-        event.preventDefault();
-        insertCurrentTimestampAtCaret();
-        return;
-      }
+      if (handleNoteCommandShortcut(event)) return;
+      if (mod) return;
       if (event.key === 'Tab') {
         event.preventDefault();
         const el = event.currentTarget;

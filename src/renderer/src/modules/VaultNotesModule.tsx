@@ -1,3 +1,4 @@
+import { desktopSystemLabels } from '../../../shared/shortcutLabels';
 import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
 import type { NoteSummary } from '../../../entities/notes/notesVault';
 import type { VaultNoteReadResult, VaultNoteRevealResult } from '../../../shared/ipc';
@@ -18,6 +19,8 @@ import {
   removeRecentNote
 } from './vault/vaultRecentNotes';
 import { matchVaultWorkspaceShortcut } from './vault/vaultShortcuts';
+import { matchesShortcutEvent } from '../../../shared/shortcutRegistry';
+import { useEffectiveShortcuts } from '../features/shortcuts/effectiveShortcuts';
 import { VaultEditorPane } from './vault/VaultEditorPane';
 import { VaultTabBar } from './vault/VaultTabBar';
 import { FlashcardIcon, PopoutWindowIcon } from './vault/VaultIcons';
@@ -32,6 +35,8 @@ export interface VaultNotesModuleProps {
   notes: NoteSummary[];
   surfaceMode: ModuleSurfaceMode;
   openRelPath?: { relPath: string; nonce: number } | null;
+  newNoteRequest?: { nonce: number } | null;
+  onConsumeNewNoteRequest?: () => void;
   flashcardsApi?: FlashcardsClientApi;
   onRevealPath: (targetPath: string) => void;
   onRevealNote: (relPath: string) => Promise<VaultNoteRevealResult>;
@@ -105,6 +110,70 @@ function baseNameStem(relPath: string): string {
   return base.toLowerCase().endsWith('.md') ? base.slice(0, -3) : base;
 }
 
+/**
+ * A04: resolve the open-in-Obsidian target strictly from `activeTab.relPath`
+ * (never from `activeTabId` fallback like `vault-tab-1`).
+ */
+export function resolveActiveVaultRelPath(
+  tabs: ReadonlyArray<{ tabId: string; relPath: string }>,
+  activeTabId: string | null
+): string | null {
+  if (!activeTabId) return null;
+  return tabs.find((tab) => tab.tabId === activeTabId)?.relPath ?? null;
+}
+
+export function runOpenActiveInObsidianAction(deps: {
+  tabs: ReadonlyArray<{ tabId: string; relPath: string }>;
+  activeTabId: string | null;
+  openInObsidian: (relPath: string) => Promise<unknown> | unknown;
+  onToast?: (tone: 'info' | 'success' | 'error', text: string) => void;
+}): boolean {
+  const relPath = resolveActiveVaultRelPath(deps.tabs, deps.activeTabId);
+  if (!relPath) {
+    deps.onToast?.('info', '请先打开一篇笔记库笔记');
+    return false;
+  }
+  void deps.openInObsidian(relPath);
+  return true;
+}
+
+async function openVaultRelPathInObsidian(
+  relPath: string,
+  onToast?: (tone: 'info' | 'success' | 'error', text: string) => void
+): Promise<void> {
+  const api = vaultWorkspaceApi();
+  if (!api?.openInObsidian) {
+    onToast?.('error', '当前环境未接入 Obsidian 打开接口');
+    return;
+  }
+  try {
+    const result = await api.openInObsidian({ relPath });
+    if (!result || !result.ok) onToast?.('error', result?.error ?? '无法打开 Obsidian');
+  } catch (error) {
+    onToast?.('error', error instanceof Error ? error.message : '无法打开 Obsidian');
+  }
+}
+
+/**
+ * A05: one-shot pending new-note request consumption. Runs only when Vault becomes
+ * `active`, marks the nonce consumed before invoking creation, and returns true only once.
+ */
+export function consumeVaultNewNoteRequestOnce(
+  request: { nonce: number } | null,
+  state: { active: boolean; flashcardsOpen: boolean; lastConsumedNonce: number | null },
+  actions: { onConsumed: () => void; onCreate: () => void }
+): { consumed: boolean; lastConsumedNonce: number | null } {
+  if (!state.active || state.flashcardsOpen || !request) {
+    return { consumed: false, lastConsumedNonce: state.lastConsumedNonce };
+  }
+  if (state.lastConsumedNonce === request.nonce) {
+    return { consumed: false, lastConsumedNonce: state.lastConsumedNonce };
+  }
+  actions.onConsumed();
+  actions.onCreate();
+  return { consumed: true, lastConsumedNonce: request.nonce };
+}
+
 function resolveRelativePosix(fromDir: string, relative: string): string {
   const stack = fromDir ? fromDir.split('/').filter(Boolean) : [];
   for (const part of relative.split('/')) {
@@ -121,6 +190,8 @@ export function VaultNotesModule({
   notes,
   surfaceMode,
   openRelPath = null,
+  newNoteRequest = null,
+  onConsumeNewNoteRequest,
   flashcardsApi,
   onRevealPath,
   onRevealNote,
@@ -162,6 +233,13 @@ export function VaultNotesModule({
   const activeTab =
     host.state.tabs.find((tab) => tab.tabId === host.state.activeTabId) ?? undefined;
   void onReadNote;
+
+  const handleOpenInObsidian = useCallback(
+    async (relPath: string) => {
+      await openVaultRelPathInObsidian(relPath, onToast);
+    },
+    [onToast]
+  );
 
   useEffect(() => {
     if (!flashcardsApi || flashcardsOpen) return;
@@ -212,18 +290,50 @@ export function VaultNotesModule({
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, [host]);
 
+  const effectiveShortcuts = useEffectiveShortcuts();
+  const handleOpenInObsidianRef = useRef(handleOpenInObsidian);
+  handleOpenInObsidianRef.current = handleOpenInObsidian;
+  const openActiveInObsidian = useCallback(() => {
+    runOpenActiveInObsidianAction({
+      tabs: host.state.tabs,
+      activeTabId: host.state.activeTabId ?? null,
+      openInObsidian: (relPath) => handleOpenInObsidianRef.current(relPath),
+      onToast
+    });
+  }, [host.state.tabs, host.state.activeTabId, onToast]);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (!active || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
-      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
-      if (event.key.toLowerCase() !== 's') return;
-      event.preventDefault();
-      if (host.state.activeTabId) void host.saveTab(host.state.activeTabId);
-      else void host.flushAll();
+      if ((window as unknown as { __studydeskShortcutCapture?: boolean }).__studydeskShortcutCapture) return;
+      if (flashcardsOpen) return;
+      if (matchesShortcutEvent(event, effectiveShortcuts['notes.saveNote'])) {
+        event.preventDefault();
+        if (host.state.activeTabId) void host.saveTab(host.state.activeTabId);
+        else void host.flushAll();
+        return;
+      }
+      if (
+        effectiveShortcuts['notes.openInObsidian'] &&
+        matchesShortcutEvent(event, effectiveShortcuts['notes.openInObsidian'])
+      ) {
+        event.preventDefault();
+        openActiveInObsidian();
+      }
+    };
+    const onCustomCommand = (event: Event): void => {
+      if (!active) return;
+      if (flashcardsOpen) return;
+      const commandId = (event as CustomEvent<{ commandId?: string }>).detail?.commandId;
+      if (commandId === 'notes.openInObsidian') openActiveInObsidian();
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [host, active]);
+    window.addEventListener('studydesk:shortcut-command', onCustomCommand);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('studydesk:shortcut-command', onCustomCommand);
+    };
+  }, [host, active, effectiveShortcuts, openActiveInObsidian, flashcardsOpen]);
 
   const refreshTree = useCallback(async (): Promise<void> => {
     const api = vaultWorkspaceApi();
@@ -566,42 +676,87 @@ export function VaultNotesModule({
       }
       const result = await api.trash({ relPath });
       if (!result.ok) {
-        onToast?.('error', `移入废纸篓失败：${result.error}`);
+        onToast?.('error', `移入${desktopSystemLabels().trash}失败：${result.error}`);
         return;
       }
       setRecent(removeRecentNote(window.localStorage, vaultPath, relPath, true));
       void refreshTree();
-      onToast?.('success', `已将「${relPath}」移入废纸篓`);
+      onToast?.('success', `已将「${relPath}」移入${desktopSystemLabels().trash}`);
     },
     [onToast, refreshTree, vaultPath]
   );
 
-  const handleOpenInObsidian = useCallback(
-    async (relPath: string) => {
-      const result = await vaultWorkspaceApi()?.openInObsidian?.({ relPath });
-      if (!result || !result.ok) onToast?.('error', result?.error ?? '无法打开 Obsidian');
-    },
-    [onToast]
-  );
+  const createNewNoteShortcutRef = useRef<(() => void) | null>(null);
+  const createNewNoteShortcut = useCallback((): void => {
+    void handleCreateNote('notes', `未命名笔记-${Date.now().toString(36).slice(-4)}`);
+  }, [handleCreateNote]);
+  createNewNoteShortcutRef.current = createNewNoteShortcut;
+
+  const lastConsumedNewNoteNonceRef = useRef<number | null>(null);
+  const onConsumeNewNoteRequestRef = useRef(onConsumeNewNoteRequest);
+  onConsumeNewNoteRequestRef.current = onConsumeNewNoteRequest;
+  useEffect(() => {
+    if (!active || !newNoteRequest) return;
+    const result = consumeVaultNewNoteRequestOnce(
+      newNoteRequest,
+      {
+        active,
+        flashcardsOpen,
+        lastConsumedNonce: lastConsumedNewNoteNonceRef.current
+      },
+      {
+        onConsumed: () => onConsumeNewNoteRequestRef.current?.(),
+        onCreate: () => createNewNoteShortcutRef.current?.()
+      }
+    );
+    lastConsumedNewNoteNonceRef.current = result.lastConsumedNonce;
+  }, [active, newNoteRequest, flashcardsOpen]);
+
+  useEffect(() => {
+    if (active || !newNoteRequest) return undefined;
+    const timer = setTimeout(() => {
+      if (lastConsumedNewNoteNonceRef.current === newNoteRequest.nonce) return;
+      lastConsumedNewNoteNonceRef.current = newNoteRequest.nonce;
+      onConsumeNewNoteRequestRef.current?.();
+    }, 10_000);
+    return () => clearTimeout(timer);
+  }, [active, newNoteRequest]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!active || event.defaultPrevented) return;
+      if (
+        !active ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        flashcardsOpen ||
+        (window as unknown as { __studydeskShortcutCapture?: boolean }).__studydeskShortcutCapture
+      ) {
+        return;
+      }
       const target = event.target as HTMLElement | null;
+      if (
+        matchesShortcutEvent(event, effectiveShortcuts['notes.saveNote']) ||
+        matchesShortcutEvent(event, effectiveShortcuts['notes.toggleSourceMode'])
+      ) {
+        return;
+      }
+      if (matchesShortcutEvent(event, effectiveShortcuts['notes.newNote'])) {
+        event.preventDefault();
+        createNewNoteShortcut();
+        return;
+      }
       const shortcut = matchVaultWorkspaceShortcut(event, {
         hasActiveTab: !!host.state.activeTabId,
         isComposing: event.isComposing,
         isEditingText: !!target?.closest('input, textarea, [contenteditable="true"]'),
         platform: /Mac/i.test(navigator.platform) ? 'darwin' : 'other'
       });
-      if (!shortcut) return;
+      if (!shortcut || shortcut === 'new_note') return;
       event.preventDefault();
       switch (shortcut) {
         case 'close_tab':
           if (host.state.activeTabId) void host.closeTab(host.state.activeTabId);
-          break;
-        case 'new_note':
-          void handleCreateNote('notes', `未命名笔记-${Date.now().toString(36).slice(-4)}`);
           break;
         case 'toggle_tree':
           setTreeCollapsed((value) => !value);
@@ -618,8 +773,19 @@ export function VaultNotesModule({
       }
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [active, host, handleCreateNote]);
+    const onCustomCommand = (event: Event): void => {
+      if (!active || flashcardsOpen) return;
+      const commandId = (event as CustomEvent<{ commandId?: string }>).detail?.commandId;
+      if (commandId === 'notes.newNote') {
+        createNewNoteShortcut();
+      }
+    };
+    window.addEventListener('studydesk:shortcut-command', onCustomCommand);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('studydesk:shortcut-command', onCustomCommand);
+    };
+  }, [active, host, createNewNoteShortcut, effectiveShortcuts, flashcardsOpen]);
 
   const handleReveal = useCallback(
     async (relPath: string): Promise<void> => {

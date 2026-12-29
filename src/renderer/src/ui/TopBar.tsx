@@ -8,6 +8,35 @@ import { formatLessonLabel } from '../../../shared/url';
 import { BrandLogo } from './BrandLogo';
 import { CameraAutoIcon, SidebarToggleIcon, SplitPaneIcon, SplitVerticalIcon } from './Icons';
 import { StableActionButton } from './StableActionButton';
+import { usePlaybackClockTick } from '../features/studyDesk/playbackClockStore';
+
+export function PlaybackTimeReadout({
+  fallbackSeconds,
+  fallbackDuration,
+  enabled
+}: {
+  fallbackSeconds: number;
+  fallbackDuration: number | null;
+  enabled: boolean;
+}): ReactElement | null {
+  const tick = usePlaybackClockTick(enabled);
+  const current = tick?.currentTime ?? fallbackSeconds;
+  const duration = tick ? tick.duration : fallbackDuration;
+  if (!Number.isFinite(current)) return null;
+  const timeLabel = formatAnchor(current);
+  const durationLabel = duration ? ` / ${formatAnchor(duration)}` : '';
+  return (
+    <>
+      <span className="meta-dot hide-narrow" aria-hidden="true">
+        ·
+      </span>
+      <span className="time-readout hide-narrow" aria-label="当前播放时间">
+        {timeLabel}
+        {durationLabel ? <span className="duration">{durationLabel}</span> : null}
+      </span>
+    </>
+  );
+}
 
 interface TopBarProps {
   activeModule: ModuleId;
@@ -63,9 +92,6 @@ export function TopBar({
         course?.url ?? ''
       )
     : '未打开媒体页';
-  const timeLabel = playback?.found ? formatAnchor(playback.currentTime) : '';
-  const durationLabel =
-    playback?.found && playback.duration ? ` / ${formatAnchor(playback.duration)}` : '';
   const totalCards = state?.cardCount ?? 0;
   const showSplitCounts =
     hasCourse &&
@@ -108,14 +134,18 @@ export function TopBar({
         : '页面视口';
 
   const distillTooltip = autoCapture?.active
-    ? `后台自动蒸馏运行中（${captureSourceText} · 跳过 ${autoCapture.skippedDuplicates ?? 0} 重复帧 · ${
+    ? `后台自动蒸馏运行中（${captureSourceText} · 跳过 ${autoCapture.skippedDuplicates ?? 0} 重复帧${
+        (autoCapture.nullFrames ?? 0) > 0 ? ` · 取帧失败 ${autoCapture.nullFrames} 次` : ''
+      } · ${
         autoCapture.asrMode === 'offline'
           ? `已录 ${autoCapture.pendingAudioChunks ?? 0} 段待离线 ASR`
           : `已实时转写 ${autoCapture.transcribedSegments ?? 0} 段`
       }${
-        autoCapture.effectiveMaxFrames
-          ? ` · 画面预算 ${autoCapture.capturedFrames}/${autoCapture.effectiveMaxFrames} 帧`
-          : ''
+        typeof autoCapture.poolSize === 'number' && autoCapture.effectiveMaxFrames
+          ? ` · 优先池 ${autoCapture.poolSize}/${autoCapture.effectiveMaxFrames} · 已择优替换 ${autoCapture.replacedFrames ?? 0} 帧`
+          : autoCapture.effectiveMaxFrames
+            ? ` · 画面预算 ${autoCapture.capturedFrames}/${autoCapture.effectiveMaxFrames} 帧`
+            : ''
       }），不干扰前台笔记；点击停止并入待蒸馏池`
     : '一键启动后台自动蒸馏（纯净视频帧跳 + 同步音频采集，静默入池不刷屏前台笔记）';
 
@@ -149,16 +179,12 @@ export function TopBar({
             >
               {cleanCourseTitle}
             </span>
-            {timeLabel ? (
-              <>
-                <span className="meta-dot hide-narrow" aria-hidden="true">
-                  ·
-                </span>
-                <span className="time-readout hide-narrow" aria-label="当前播放时间">
-                  {timeLabel}
-                  {durationLabel ? <span className="duration">{durationLabel}</span> : null}
-                </span>
-              </>
+            {playback?.found ? (
+              <PlaybackTimeReadout
+                fallbackSeconds={playback.currentTime}
+                fallbackDuration={playback.duration}
+                enabled={isCoursePage}
+              />
             ) : null}
             {totalCards > 0 || hasCourse ? (
               <>
@@ -213,7 +239,7 @@ export function TopBar({
             reserveLabels={['后台蒸馏中']}
             icon={<span className="distill-live-dot" aria-hidden="true" />}
             onClick={onNavigateTasks}
-            title="后台蒸馏正在运行中，点击查看待蒸馏队列"
+            title="后台蒸馏正在运行中，点击查看蒸馏池队列"
             data-testid="btn-active-distill"
           />
         ) : null}

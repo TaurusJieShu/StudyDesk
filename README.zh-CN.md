@@ -12,7 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-blue?style=flat-square" alt="许可证：GPL-3.0-only" /></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20arm64-black?style=flat-square" alt="macOS 14+ arm64" />
   <img src="https://img.shields.io/badge/Windows-x64-0078D4?style=flat-square" alt="Windows x64" />
-  <img src="https://img.shields.io/badge/MCP-40%20tools-6f42c1?style=flat-square" alt="40 个 MCP 工具" />
+  <img src="https://img.shields.io/badge/MCP-46%20core%20tools-6f42c1?style=flat-square" alt="46 个核心 MCP 工具" />
 </p>
 
 <p align="center"><a href="./README.md">English</a> · <strong>简体中文</strong></p>
@@ -25,7 +25,30 @@ StudyDesk（学习台）是一套面向视频课程学习者的桌面学习工�
 数据目录；除非你主动配置远程端点或调用可选外部工具，否则没有任何数据会离开
 本机。
 
-当前版本：**0.7.8**。完整历史见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：**0.7.9**。完整历史见 [CHANGELOG.md](CHANGELOG.md)。
+
+## v0.7.9 核心亮点
+
+- **更稳的后台蒸馏** — 蒸馏中断后从断点继续，也可一键继续或结束备料；
+  有界优先池按时间桶保底覆盖全片，避免撞上限即停；横竖屏字幕带、弹幕、
+  掩码 dHash 与非字幕区结构增量共同降低重复帧，3× 倍速切换加入防抖；
+  8 档快选倍速在切课时保持同步。
+- **更顺手的研习案头** — 新增 6 个本机案头读写 MCP 工具；B 站与网页课程
+  异步回填真实标题（含分 P）；支持批量有序导入、成组折叠与多选批移，主
+  按钮改为打开学习；本地文件夹可递归导入并保留层级，失败原因直接透出并
+  带 `yt-dlp` 预检；「蒸馏池」可自由归入项目或归档。
+- **帧价值软标记与样本回流** — 画廊灯箱与多选条支持有用/废帧软标记，保留
+  原图并可一步撤销；`get_manifest` 给出精确同图组。样本收集默认关闭；关闭
+  时 MCP 自动隐藏两个打标工具，工具面保持 46 个核心工具，开启后动态增至
+  48 个，并支持只读回读。
+- **错题系统 V3 与界面提速** — 修复错题 V3 的 15 项高频痛点；设置页改为
+  可搜索的左侧分组结构；新增 34 命令四状态快捷键专页与
+  `⌘⇧D`/`Ctrl+Shift+D` 后台蒸馏快捷键；主侧栏与设置子侧栏可丝滑拖拽调宽；
+  360px 缩略图缓存与 60fps 优化；Vault 目录可自选并根治误锁。
+- **Windows 体验完善** — 中文 NSIS 安装向导支持自选目录、桌面与开始菜单
+  快捷方式、卸载项与完成页启动；7 尺寸折纸狐狸 ICO 同时嵌入安装器与 EXE
+  图标；Windows 标题栏 WCO 动态留白、字体、滚动条与跨平台文案适配，并兼容
+  Node 24。
 
 ## 为什么选择 StudyDesk
 
@@ -37,7 +60,7 @@ StudyDesk（学习台）是一套面向视频课程学习者的桌面学习工�
   可直接在 Obsidian 中打开，数据始终归你所有。
 - **极速错题系统** — 极速选择题、灵活标签、全屏疑问心流，以及按批次并排对照
   共刷的心流黑板。
-- **40 工具本地 MCP** — 直连 Claude、Codex 等外部 Agent；打包版无需宿主
+- **46 核心工具本地 MCP** — 直连 Claude、Codex 等外部 Agent；打包版无需宿主
   Node.js，客户端配置中也不会出现配对令牌。
 
 ## 核心能力
@@ -83,15 +106,20 @@ FFmpeg、whisper.cpp、Poppler、LibreOffice 与 yt-dlp 等外部工具从不随
 并排对照共刷的心流黑板。每一次作答都保留回到原始素材的证据链，方便回看、批注
 与订正。
 
-### 40 工具本地 MCP 服务端
+### 46 核心工具本地 MCP 服务端
 
-StudyDesk 通过零令牌的本地 stdio 服务端提供 40 个工具：
+StudyDesk 通过零令牌的本地 stdio 服务端提供 46 个核心工具：
 
 - 14 个 VPM 兼容素材包工具；
 - 7 个笔记回写与任务工具；
 - `search_knowledge_base`；
 - 4 个学习工具，覆盖任务覆盖度、闪卡摘要、到期卡片与 Anki 导出；
 - 14 个 `practice_*` 工具，覆盖错题录入、试卷、批改、疑问与心流黑板批次。
+- 6 个本机案头工具，读写学习项目与视频待办。
+
+开启「设置 → 本机有用帧样本库 → 收集有用帧样本」后，会动态增加
+`mark_frame_feedback` 与 `get_frame_feedback` 两个工具，共 48 个；关闭时
+这两个工具不会出现在 `tools/list`。
 
 启动器从本机 `config.json` 读取接收端地址与配对令牌，因此客户端配置片段中不会
 出现秘密。打包版使用内置 Electron 可执行文件并以
@@ -139,7 +167,7 @@ npm run package:win
 ## MCP 快速开始
 
 ```bash
-npm run mcp        # 启动 40 工具 MCP stdio 服务端
+npm run mcp        # 启动 46 核心工具 MCP stdio 服务端
 npm run mcp:check  # 在线自检，不打印秘密
 ```
 

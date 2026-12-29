@@ -1,3 +1,4 @@
+import { PracticeV3Images } from '../../src/renderer/src/modules/practice-v3/PracticeV3Images';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createElement, type ReactElement } from 'react';
@@ -1910,4 +1911,66 @@ describe('Practice V3 guardrails', () => {
     expect(WEAK_DIAGNOSIS_MIN_SAMPLES).toBe(5);
     expect(WEAK_DIAGNOSIS_MIN_QUESTIONS).toBe(3);
   });
+});
+
+describe('practice shortcuts and draft flag regression', () => {
+  it('toggles only unique non-conflicting tag shortcuts and respects inputs', () => {
+    const base = {
+      editableTarget: false,
+      overlayOpen: false,
+      optionCount: 4,
+      type: 'single' as const,
+      tags: [{ id: 'tag-r', shortcut: 'r' }]
+    };
+    expect(resolveArenaShortcut({ ...base, key: 'r' })).toEqual({ kind: 'tag', tagId: 'tag-r' });
+    expect(resolveArenaShortcut({ ...base, key: 'r', editableTarget: true })).toBeNull();
+    expect(
+      resolveArenaShortcut({
+        ...base,
+        key: 'r',
+        tags: [...base.tags, { id: 'other', shortcut: 'r' }]
+      })
+    ).toBeNull();
+    expect(
+      resolveArenaShortcut({ ...base, key: 'a', tags: [{ id: 'tag-a', shortcut: 'a' }] })
+    ).toEqual({ kind: 'select', code: 'A' });
+    expect(resolveIssuesFlowShortcut({ key: 'Enter', metaKey: true, repeat: true })).toBeNull();
+  });
+});
+
+describe('practice image previews', () => {
+  it('renders each managed image as an accessible zoom control with an individual removal action', () => {
+    const html = render(
+      createElement(PracticeV3Images, {
+        images: ['assets/practice-v3/first.png', 'assets/practice-v3/second.png'],
+        label: '手写图',
+        onRemove: noop
+      })
+    );
+    expect(html).toContain('放大手写图 1');
+    expect(html).toContain('放大手写图 2');
+    expect(html).toContain('移除手写图 1');
+    expect(html).toContain('移除手写图 2');
+    expect(html).toContain('studydesk-asset://');
+  });
+});
+
+it('marks a pinned issue only in its actual blackboard batch', async () => {
+  const fixtures = await loadFixtures();
+  const issue = fixtures.issues[0]!;
+  const batch = fixtures.blackboard.batches[0]!;
+  const card = { ...fixtures.blackboard.cards[0]!, issueId: issue.id, batchId: batch.id };
+  const props = {
+    issues: [issue],
+    batches: fixtures.blackboard.batches,
+    cards: [card],
+    onResolveIssue: () => true,
+    onPinIssue: () => null
+  };
+  expect(
+    render(createElement(PracticeV3IssuesFlowView, { ...props, initialBatchId: batch.id }))
+  ).toContain('已贴入黑板');
+  expect(
+    render(createElement(PracticeV3IssuesFlowView, { ...props, initialBatchId: 'different-batch' }))
+  ).not.toContain('已贴入黑板');
 });

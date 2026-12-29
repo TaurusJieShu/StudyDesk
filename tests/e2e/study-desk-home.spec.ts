@@ -254,6 +254,8 @@ test('研习案头 · 静默实机 2880×1800 截图（总览 / 防重反馈 / �
       env: {
         HOME: homeDir,
         USERPROFILE: homeDir,
+        STUDYDESK_CONFIG_DIR: path.join(tmpRoot, 'config'),
+        STUDYDESK_E2E_ALLOW_AUDIO: '0',
         STUDYDESK_NOW: FIXED_NOW,
         STUDYDESK_E2E_DESKTOP_LOG: desktopLog,
         NO_PROXY: '127.0.0.1,localhost'
@@ -270,6 +272,10 @@ test('研习案头 · 静默实机 2880×1800 截图（总览 / 防重反馈 / �
 
     // 01 · 64:36 双栏总览：网页视频 / 本地视频 / Todo + 日期区间项目进度
     await page.locator('[data-testid="desk-filters"] button').filter({ hasText: '全部' }).click();
+    const groups = page.locator('.sdh-group-head');
+    await expect(groups).toHaveCount(2);
+    await groups.filter({ hasText: '线性代数' }).click();
+    await groups.filter({ hasText: '概率论' }).click();
     await expect(page.getByText('特征值分解与对角化').first()).toBeVisible();
     await expect(page.getByText('卷积神经网络导论').first()).toBeVisible();
     await expect(page.getByText('整理特征值与特征向量').first()).toBeVisible();
@@ -313,7 +319,7 @@ test('研习案头 · 静默实机 2880×1800 截图（总览 / 防重反馈 / �
     await expect(page.getByTestId('desk-project-filter')).toContainText('线性代数');
     await expect(page.getByTestId('desk-item-list')).toContainText('特征值分解与对角化');
     await expect(page.getByTestId('desk-item-list')).not.toContainText('条件概率与贝叶斯公式');
-    await expect(page.locator('[data-testid="desk-item-list"] > li')).toHaveCount(3);
+    await expect(page.locator('[data-testid="desk-item-list"] .sdh-item')).toHaveCount(3);
     await page.screenshot({
       path: path.join(SHOTS, '03-home-desk-project-filter.png'),
       scale: 'device'
@@ -325,7 +331,10 @@ test('研习案头 · 静默实机 2880×1800 截图（总览 / 防重反馈 / �
     await page.getByRole('button', { name: '清除项目筛选' }).click();
     const distilledRow = page.locator('.sdh-item', { hasText: '条件概率与贝叶斯公式' });
     await expect(distilledRow).toBeVisible();
-    await distilledRow.getByRole('button', { name: '看成品笔记' }).click();
+    await page.getByTestId('desk-intake-textarea').fill(seeded.distilledUrl);
+    await page.getByTestId('desk-intake-submit').click();
+    await expect(openNoteButton).toBeEnabled();
+    await openNoteButton.click();
     await expect(page.getByTestId('vault-module')).toBeVisible({ timeout: 15_000 });
     await expect(page.getByTestId('vault-module')).toContainText('条件概率与贝叶斯公式', {
       timeout: 15_000
@@ -353,5 +362,195 @@ test('研习案头 · 静默实机 2880×1800 截图（总览 / 防重反馈 / �
   } finally {
     if (app) await app.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('研习案头 72 条分组与系统设置 · 静默 Electron 验收', async () => {
+  test.setTimeout(55_000);
+  const shots = process.env.STUDYDESK_UI_VERIFY_DIR;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'studydesk-layout-e2e-'));
+  const home = path.join(root, 'home');
+  const vaultDir = path.join(root, 'vault');
+  const userDataDir = path.join(root, 'userdata');
+  const configDir = path.join(root, 'config');
+  for (const dir of [home, vaultDir, userDataDir, configDir]) fs.mkdirSync(dir);
+  if (shots) fs.mkdirSync(shots, { recursive: true });
+  let app: ElectronApplication | undefined;
+  try {
+    const store = new StudyStore(path.join(userDataDir, 'store'));
+    store.init();
+    const desk = new StudyDeskHomeService({ dbPath: store.dbPath, vaultRoot: vaultDir });
+    try {
+      const topics = [
+        '如何建立一份可回顾的学习笔记',
+        '从例题梳理概念与解题步骤',
+        '把课程章节整理成专题索引',
+        '阅读材料的摘要与关键问题',
+        '复盘：区分结论、例证与假设',
+        '用错题检查理解偏差',
+        '记录来源与补充阅读',
+        '将学习任务拆成可验证的步骤',
+        '标记需要再次观看的课程片段',
+        '提炼章节里的常见问题',
+        '整理本周练习的改进点'
+      ];
+      const featured = {
+        kind: 'web_video' as const,
+        url: 'https://example.com/course/11',
+        title: 'BV1554y157E3'
+      };
+      // Keep the representative BV label deterministic while checking its layout.
+      const videos = [
+        ...topics.slice(0, 10).map((title, index) => ({
+          kind: 'web_video' as const,
+          url: `https://example.com/course/${index + 1}`,
+          title
+        })),
+        featured
+      ];
+      for (let index = 0; index < videos.length; index += 3) {
+        const batch = videos.slice(index, index + 3);
+        expect((await desk.addBatch({ entries: batch })).added).toBe(batch.length);
+      }
+      expect(
+        (
+          await desk.addBatch({
+            entries: Array.from({ length: 61 }, (_, index) => ({
+              kind: 'todo' as const,
+              text: index === 0 ? topics[10]! : `回顾第 ${index + 1} 节学习记录`
+            }))
+          })
+        ).added
+      ).toBe(61);
+    } finally {
+      desk.close();
+      store.close();
+    }
+
+    const launched = await launchApp({
+      vaultDir,
+      userDataDir,
+      env: {
+        HOME: home,
+        USERPROFILE: home,
+        STUDYDESK_CONFIG_DIR: configDir,
+        STUDYDESK_E2E_ALLOW_AUDIO: '0'
+      }
+    });
+    app = launched.app;
+    const page = launched.page;
+    await setContentSize(app, 1440, 900);
+    const capture = async (name: string): Promise<void> => {
+      if (!shots) return;
+      const output = path.join(shots, name);
+      const png = PNG.sync.read(await page.screenshot({ path: output, scale: 'css' }));
+      expect([png.width, png.height]).toEqual([1440, 900]);
+    };
+
+    const group = page.getByRole('button', { name: '未归类 0/72', exact: true });
+    const rows = page.locator('.sdh-item');
+    const remaining = page.getByRole('button', { name: '展开其余 60 条' });
+    await expect(group).toHaveAttribute('aria-expanded', 'false');
+    await expect(rows).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '新建项目', exact: true })).toHaveCount(1);
+    const headerCenters = await page.locator('.sdh-pane-head').evaluateAll((headers) =>
+      headers.map((header) => {
+        const rect = header.getBoundingClientRect();
+        return rect.top + rect.height / 2;
+      })
+    );
+    expect(headerCenters).toHaveLength(2);
+    expect(headerCenters[0]).toBe(headerCenters[1]);
+    await capture('01-home-collapsed.png');
+
+    await group.click();
+    await expect(rows).toHaveCount(12);
+    await expect(remaining).toBeVisible();
+    const list = page.getByTestId('desk-item-list');
+    await expect(list).toHaveCSS('overflow-y', 'visible');
+    const expandedFits = async (): Promise<void> => {
+      await page.locator('.sdh-scroll').evaluate((scroller) => {
+        const groupHead = scroller.querySelector('.sdh-group-head');
+        if (!groupHead) throw new Error('Missing checklist group');
+        scroller.scrollTop +=
+          groupHead.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 108;
+      });
+      await expect(group).toBeInViewport({ ratio: 1 });
+      await expect(remaining).toBeInViewport({ ratio: 1 });
+      await expect(page.getByRole('button', { name: 'BV1554y157E3', exact: true })).toBeInViewport({
+        ratio: 1
+      });
+      await page.mouse.move(15, 400);
+    };
+    await expandedFits();
+    await capture('02-home-expanded.png');
+
+    await remaining.click();
+    await expect(rows).toHaveCount(72);
+    await group.click();
+    await expect(rows).toHaveCount(0);
+    await group.click();
+    await expect(rows).toHaveCount(12);
+    await page.getByRole('button', { name: '多选', exact: true }).click();
+    const first = rows.nth(0).getByRole('checkbox');
+    await first.click();
+    await rows.nth(1).locator('.sdh-item-title').click();
+    await expect(first).toBeChecked();
+    await expect(rows.nth(1).getByRole('checkbox')).toBeChecked();
+    await expect(page.getByText('已选择 2 条', { exact: true })).toBeVisible();
+    await expandedFits();
+    await capture('03-home-multiselect.png');
+
+    await page.getByTestId('nav-settings').click();
+    await page.getByTestId('settings-tab-system').click();
+    const frames = page.getByRole('region', { name: '本机有用帧样本库' });
+    const vault = page.locator('.settings-row-item', {
+      hasText: 'Obsidian Vault 成品笔记目录'
+    });
+    await expect(frames.getByRole('status')).toContainText('覆盖 0 个视频');
+    await expect(frames.locator('input[type="checkbox"], select')).toHaveCount(0);
+    await expect(frames.getByRole('group', { name: '容量上限' }).getByRole('button')).toHaveCount(
+      4
+    );
+    await expect(vault.getByRole('button')).toHaveCount(2);
+    for (const buttons of [frames.locator('.settings-inline-action'), vault.getByRole('button')]) {
+      const items = await buttons.evaluateAll((elements) =>
+        elements.map((element) => {
+          const { left, right, height } = element.getBoundingClientRect();
+          return { left, right, height, radius: getComputedStyle(element).borderRadius };
+        })
+      );
+      for (const [index, item] of items.entries()) {
+        expect(item.height).toBe(32);
+        expect(item.radius).toBe('8px');
+        if (index > 0) expect(item.left - items[index - 1]!.right).toBe(8);
+      }
+    }
+    await frames.evaluate((element) => element.scrollIntoView({ block: 'center' }));
+    await vault.evaluate((element) => {
+      if (element.getBoundingClientRect().bottom > innerHeight - 24) {
+        const scroll = element.closest('.settings-module');
+        if (scroll) scroll.scrollTop += element.getBoundingClientRect().bottom - innerHeight + 24;
+      }
+    });
+    await expect(frames).toBeInViewport({ ratio: 1 });
+    await expect(vault).toBeInViewport({ ratio: 1 });
+    await capture('04-settings-ui.png');
+
+    const capacity = frames.getByRole('group', { name: '容量上限' });
+    await capacity.getByRole('button', { name: '1 GB' }).click();
+    await expect(capacity.getByRole('button', { name: '1 GB' })).toHaveAttribute(
+      'aria-pressed',
+      'true'
+    );
+    const collect = frames.getByRole('group', { name: '收集有用帧样本' });
+    const inactive = collect.getByRole('button', { pressed: false });
+    const toggled = await inactive.textContent();
+    await inactive.click();
+    await expect(collect.getByRole('button', { pressed: true })).toHaveText(toggled!);
+    expect((await windowVisibility(app)).every((win) => !win.visible)).toBe(true);
+  } finally {
+    await app?.close();
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

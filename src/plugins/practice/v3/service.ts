@@ -193,6 +193,7 @@ export interface PracticeV3ServiceOptions {
 }
 
 interface PaperItemRow {
+  flaggedForIssue: boolean;
   id: string;
   paperId: string;
   questionId: string;
@@ -578,6 +579,7 @@ export class PracticeV3Service {
       questionId: stringOr(row.question_id),
       position: Math.floor(Number(row.position) || 0),
       snapshotJson: stringOr(row.snapshot_json),
+      flaggedForIssue: Number(row.flagged_for_issue) === 1,
       userAnswer: stringOr(row.user_answer),
       excludedOptions: parseNumberArray(row.excluded_options_json),
       answerImages: parseStringArray(row.answer_images_json),
@@ -769,6 +771,7 @@ export class PracticeV3Service {
       const snapshot = parseSnapshotQuestion(item.snapshotJson, item.questionId);
       return {
         id: item.id,
+        flaggedForIssue: item.flaggedForIssue,
         paperId: item.paperId,
         questionId: item.questionId,
         position: item.position,
@@ -3006,8 +3009,18 @@ export class PracticeV3Service {
                 'answerImages must contain managed image IDs or relative paths'
               );
             }
-            const asset = this.imageStore.inspectManagedImage(rawRef);
-            if (!canonical.includes(asset.relPath)) canonical.push(asset.relPath);
+            try {
+              const asset = this.imageStore.inspectManagedImage(rawRef);
+              if (!canonical.includes(asset.relPath)) canonical.push(asset.relPath);
+            } catch (error) {
+              if (
+                !(error instanceof PracticeV3DomainError) ||
+                error.code !== PracticeV3ErrorCode.IMAGE_NOT_FOUND ||
+                !existing.answerImages.includes(rawRef)
+              )
+                throw error;
+              if (!canonical.includes(rawRef)) canonical.push(rawRef);
+            }
           }
           nextAnswerImages = canonical;
         }
@@ -3042,11 +3055,7 @@ export class PracticeV3Service {
             if (!tag) {
               throw practiceV3Error(PracticeV3ErrorCode.NOT_FOUND, 'tag not found', { tag: ref });
             }
-            if (tag.archived) {
-              throw practiceV3Error(PracticeV3ErrorCode.INVALID_INPUT, 'tag is archived', {
-                tag: ref
-              });
-            }
+            if (tag.archived) continue;
             if (!resolved.some((entry) => entry.id === tag.id)) resolved.push(tag);
           }
           db.prepare(
@@ -3180,6 +3189,7 @@ export class PracticeV3Service {
           }
         }
         if (
+          hasOwn(item, 'flaggedForIssue') ||
           hasOwn(item, 'userAnswer') ||
           hasOwn(item, 'excludedOptions') ||
           hasOwn(item, 'answerImages') ||
@@ -3194,7 +3204,7 @@ export class PracticeV3Service {
           db.prepare(
             `UPDATE practice_v3_paper_items
              SET user_answer = ?, excluded_options_json = ?, answer_images_json = ?,
-                 active_seconds = ?, timing_coverage = ?, updated_at = ?
+                 active_seconds = ?, timing_coverage = ?, flagged_for_issue = ?, updated_at = ?
              WHERE id = ?`
           ).run(
             nextUserAnswer,
@@ -3202,6 +3212,13 @@ export class PracticeV3Service {
             JSON.stringify(nextAnswerImages),
             nextActiveSeconds,
             nextCoverage,
+            item.flaggedForIssue === undefined
+              ? existing.flaggedForIssue
+                ? 1
+                : 0
+              : requireBoolean(item.flaggedForIssue, 'flaggedForIssue')
+                ? 1
+                : 0,
             nowIso,
             existing.id
           );
@@ -3465,9 +3482,18 @@ export class PracticeV3Service {
             { questionId: item.questionId }
           );
         }
-        const validatedImages = item.answerImages.map(
-          (ref) => this.imageStore.inspectManagedImage(ref).relPath
-        );
+        const validatedImages = item.answerImages.map((ref) => {
+          try {
+            return this.imageStore.inspectManagedImage(ref).relPath;
+          } catch (error) {
+            if (
+              error instanceof PracticeV3DomainError &&
+              error.code === PracticeV3ErrorCode.IMAGE_NOT_FOUND
+            )
+              return ref;
+            throw error;
+          }
+        });
         const key = `${id}\u241f${item.questionId}`;
         const tags = tagsByPair.get(key) ?? [];
         const noIdea = tags.some(
@@ -3533,6 +3559,7 @@ export class PracticeV3Service {
             '';
           ensureIssue('auto_wrong', quote);
         }
+        if (item.flaggedForIssue) ensureIssue('user_note', '');
         for (const note of notes) {
           if (!note.toIssue) continue;
           const target = ensureIssue('user_note', note.quoteText ?? '');
@@ -3824,15 +3851,16 @@ export class PracticeV3Service {
         }
         const nextComment = entry.comment !== undefined ? entry.comment : item.gradingComment;
         updateItem.run(entry.result, nextComment, nowIso, item.id);
-        this.applyReviewOutcome({
-          questionId: entry.questionId,
-          verdict: entry.result,
-          paperId: id,
-          now,
-          options: reviewOptions,
-          mode: 'grading',
-          reason: entry.operator ? `graded_by_${entry.operator}` : 'graded_by_agent'
-        });
+        if (this.latestJudgedPaperIdForQuestion(entry.questionId) === id)
+          this.applyReviewOutcome({
+            questionId: entry.questionId,
+            verdict: entry.result,
+            paperId: id,
+            now,
+            options: reviewOptions,
+            mode: 'grading',
+            reason: entry.operator ? `graded_by_${entry.operator}` : 'graded_by_agent'
+          });
         if (entry.result === 'incorrect' || entry.result === 'partial') {
           this.ensureIssueForGradedItem(
             id,
@@ -4017,6 +4045,14 @@ export class PracticeV3Service {
       ).run(correctedResult, nowIso, item.id);
       this.recomputePaperScore(id, nowIso);
 
+      if (correctedResult === 'incorrect' || correctedResult === 'partial') {
+        this.ensureIssueForGradedItem(
+          id,
+          { ...item, effectiveVerdict: correctedResult },
+          'agent',
+          now
+        );
+      }
       const latestPaperId = this.latestJudgedPaperIdForQuestion(questionId);
       const scheduleUpdated = latestPaperId === id;
       if (scheduleUpdated) {
@@ -4308,8 +4344,8 @@ export class PracticeV3Service {
           `SELECT i.* FROM practice_v3_issues i
            WHERE ${where}
            ORDER BY CASE i.status
-             WHEN 'pending' THEN 0
-             WHEN 'answered' THEN 1
+             WHEN 'answered' THEN 0
+             WHEN 'pending' THEN 1
              ELSE 2
            END, i.updated_at DESC, i.created_at DESC, i.id DESC
            LIMIT ? OFFSET ?`
@@ -4643,15 +4679,16 @@ export class PracticeV3Service {
     const attemptRows = db
       .prepare(
         `SELECT pi.*, p.title AS paper_title, p.finished_at AS paper_finished_at,
-                p.updated_at AS paper_updated_at
+                p.updated_at AS paper_updated_at, p.judged AS paper_judged
          FROM practice_v3_paper_items pi
          JOIN practice_v3_papers p ON p.id = pi.paper_id
-         WHERE p.judged = 1 AND pi.question_id IN (${questionPlaceholders})
+         WHERE pi.question_id IN (${questionPlaceholders})
          ORDER BY COALESCE(p.finished_at, p.updated_at) DESC, p.created_at DESC,
                   p.id DESC, pi.position ASC`
       )
       .all(...questionIds) as Row[];
     const latestAttempt = new Map<string, PaperItemWithPaper>();
+    const attemptsByPair = new Map<string, PaperItemWithPaper>();
     for (const row of attemptRows) {
       const item: PaperItemWithPaper = {
         ...this.mapPaperItemRow(row),
@@ -4659,9 +4696,11 @@ export class PracticeV3Service {
         paperMode: 'practice',
         paperFinishedAt: stringOrNull(row.paper_finished_at)
       };
-      if (!latestAttempt.has(item.questionId)) latestAttempt.set(item.questionId, item);
+      if (Number(row.paper_judged) === 1 && !latestAttempt.has(item.questionId))
+        latestAttempt.set(item.questionId, item);
+      attemptsByPair.set(`${item.paperId}\u241f${item.questionId}`, item);
     }
-    const paperIds = [...new Set([...latestAttempt.values()].map((attempt) => attempt.paperId))];
+    const paperIds = [...new Set([...attemptsByPair.values()].map((attempt) => attempt.paperId))];
     const relations = {
       tags: this.readTagsByPaperQuestion(paperIds),
       notes: this.readNotesByPaperQuestion(paperIds),
@@ -4670,7 +4709,9 @@ export class PracticeV3Service {
     return cards.map((card) => {
       const issue = card.issueId ? (issues.get(card.issueId) ?? null) : null;
       const cardReplies = issue ? (replies.get(issue.id) ?? []) : [];
-      const attemptRow = latestAttempt.get(card.questionId);
+      const attemptRow = issue?.paperId
+        ? attemptsByPair.get(`${issue.paperId}\u241f${card.questionId}`)
+        : latestAttempt.get(card.questionId);
       let attempt: PracticeV3BlackboardAttempt | null = null;
       if (attemptRow) {
         const key = `${attemptRow.paperId}\u241f${card.questionId}`;
@@ -4682,6 +4723,7 @@ export class PracticeV3Service {
           snapshot: projectQuestion(snapshot, true),
           userAnswer: attemptRow.userAnswer,
           excludedOptions: [...attemptRow.excludedOptions],
+          answerImages: [...attemptRow.answerImages],
           tags: (relations.tags.get(key) ?? []).map((tag) => ({ ...tag })),
           notes: (relations.notes.get(key) ?? []).map(({ toIssue: _toIssue, ...note }) => {
             void _toIssue;
@@ -4695,7 +4737,11 @@ export class PracticeV3Service {
       }
       return {
         ...card,
-        question: questions.get(card.questionId) ?? null,
+        question: issue?.paperId
+          ? attemptRow
+            ? parseSnapshotQuestion(attemptRow.snapshotJson, card.questionId)
+            : null
+          : (questions.get(card.questionId) ?? null),
         attempt,
         issue,
         latestReply: cardReplies.length > 0 ? (cardReplies[cardReplies.length - 1] ?? null) : null,
@@ -4980,6 +5026,14 @@ export class PracticeV3Service {
           nowIso
         );
         affected = 1;
+        if (pinItems?.length) {
+          const pinned = this.manageBlackboard({
+            action: 'pin',
+            batchId: targetBatchId,
+            items: input.items
+          });
+          affected = pinned.affected;
+        }
       } else {
         if (!batchId) {
           throw practiceV3Error(

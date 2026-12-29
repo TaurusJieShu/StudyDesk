@@ -137,7 +137,10 @@ describe('Vault Markdown extensions', () => {
     const code = readFileSync('src/renderer/src/ui/LiveMarkdownEditor.tsx', 'utf8');
     expect(code).toMatch(/if \(readOnly\) return false;\s*if \(sourceMode\)/);
     expect(code.match(/if \(readOnly \|\| composingRef.current\) return false/g)).toHaveLength(2);
-    expect(code.match(/!disableTimestampShortcut[^\n]+lower === 't'/g)).toHaveLength(2);
+    expect(code).not.toMatch(/lower === 't'/);
+    expect(code).not.toMatch(/lower === 's'/);
+    expect(code).toContain('disableTimestamp: disableTimestampShortcut');
+    expect(code).toContain('resolveNoteEditorShortcutCommand');
     expect(code).toContain('onCompositionStateChange?.(true)');
     expect(code).toContain('onCompositionStateChange?.(false)');
   });

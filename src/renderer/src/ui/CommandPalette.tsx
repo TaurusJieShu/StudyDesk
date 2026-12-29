@@ -503,9 +503,9 @@ function actionCandidates(input: BuildPaletteEntriesInput): PaletteActionCandida
   return [
     {
       id: 'act:tasks',
-      title: '打开「待蒸馏」任务队列',
+      title: '打开「蒸馏池」任务队列',
       subtitle: '查看后台蒸馏进度、提交本地视频或审核 AI 私有初稿',
-      keywords: '待蒸馏 tasks distill queue',
+      keywords: '蒸馏池 待蒸馏 tasks distill queue',
       executable: isPaletteModuleReachable(standaloneModule, 'tasks') && visible('tasks'),
       run: () => {
         onClose();

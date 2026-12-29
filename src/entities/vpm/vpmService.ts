@@ -1,3 +1,10 @@
+import type { FrameFeedbackStore } from '../feedback/frameFeedbackStore';
+import {
+  FRAME_FEEDBACK_DUPLICATE_OF_MAX_LENGTH,
+  isFrameFeedbackReason,
+  type FrameFeedbackReason
+} from '../../shared/frameFeedback';
+import type { DistillTask } from '../../shared/tasks';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -20,7 +27,7 @@ import {
   type LocalOcrStatus,
   type OcrFrameResult
 } from './localOcr';
-import { buildPacks, formatClock, formatMmss, round3 } from './pack';
+import { buildPacks, formatClock, formatMmss, isVisualCard, round3 } from './pack';
 import type { PackBuild, PackManifest, VpmArtifact, VpmSegment, VpmSegmentRef } from './types';
 import { createZip, type ZipEntry } from './zip';
 import type { ArtifactRow, VpmRecord, VpmStore } from './vpmStore';
@@ -86,6 +93,7 @@ export interface OcrCapabilityStatus {
 
 export type VpmManifestView = PackManifest & {
   frame_set_id: string;
+  exact_image_groups?: string[][];
   ocr: OcrCapabilityStatus;
 };
 
@@ -300,6 +308,8 @@ function writeSavedBundle(
 }
 
 export interface VpmServiceOptions {
+  frameFeedback?: FrameFeedbackStore;
+  getTask?: (taskId: string) => DistillTask | null;
   store: StudyStore;
   vpmStore: VpmStore;
   imageProcessor: ImageProcessor;
@@ -326,6 +336,8 @@ export class VpmService {
   private readonly exportRoot: string;
   private readonly nowSeconds: () => number;
   private readonly demoNotice: string | null;
+  private readonly frameFeedback?: FrameFeedbackStore;
+  private readonly getTask?: VpmServiceOptions['getTask'];
   private readonly ocrProvider: LocalOcrProvider;
   private readonly resolveTaskPackId?: (taskId: string) => string | null | undefined;
 
@@ -337,6 +349,8 @@ export class VpmService {
     this.exportRoot = options.exportRoot;
     this.nowSeconds = options.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
     this.demoNotice = options.demoNotice?.trim() || null;
+    this.frameFeedback = this.demoNotice ? undefined : options.frameFeedback;
+    this.getTask = options.getTask;
     this.resolveTaskPackId = options.resolveTaskPackId;
     this.ocrProvider =
       options.ocrProvider ??
@@ -530,30 +544,45 @@ export class VpmService {
         `scene_index=${sceneIndex} 越界（共 ${packBuild.scenes.length} 个采样场景）`
       );
     }
+    const visualCards = packBuild.cards.filter(isVisualCard);
     let selectedByScene: CardWithMeta | null = null;
     if (sceneIndex >= 0) {
       const sceneCardId = packBuild.scenes[sceneIndex]!.card_id;
-      selectedByScene =
-        packBuild.cards.find((card) => card.id === sceneCardId) ??
-        (() => {
-          throw new VpmError(
-            `scene_index=${sceneIndex} 指向的卡片不在本 pack 中：${sceneCardId}`,
-            404,
-            'card_not_found'
-          );
-        })();
+      const sceneCard = packBuild.cards.find((card) => card.id === sceneCardId);
+      if (!sceneCard) {
+        throw new VpmError(
+          `scene_index=${sceneIndex} 指向的卡片不在本 pack 中：${sceneCardId}`,
+          404,
+          'card_not_found'
+        );
+      }
+      if (!isVisualCard(sceneCard)) {
+        throw new VpmError(
+          `scene_index=${sceneIndex} 指向的 card_id=${sceneCardId} 是纯音频/无图卡片（audioOnly / hasImage=false），不是视觉采样帧，不能取回（no_frames）。`,
+          404,
+          'no_frames'
+        );
+      }
+      selectedByScene = sceneCard;
     }
     let selectedByCardId: CardWithMeta | null = null;
     if (cardIdRaw) {
-      selectedByCardId =
-        packBuild.cards.find((card) => card.id === cardIdRaw) ??
-        (() => {
-          throw new VpmError(
-            `card_id 不在本 pack 中：${cardIdRaw}（可用 list_scenes 查看 card_id）`,
-            404,
-            'card_not_found'
-          );
-        })();
+      const requestedCard = packBuild.cards.find((card) => card.id === cardIdRaw);
+      if (!requestedCard) {
+        throw new VpmError(
+          `card_id 不在本 pack 中：${cardIdRaw}（可用 list_scenes 查看 card_id）`,
+          404,
+          'card_not_found'
+        );
+      }
+      if (!isVisualCard(requestedCard)) {
+        throw new VpmError(
+          `card_id=${cardIdRaw} 是纯音频/无图卡片（audioOnly / hasImage=false），不是视觉采样帧，不能取回（no_frames）；请使用 list_scenes 中的视觉 card_id。`,
+          404,
+          'no_frames'
+        );
+      }
+      selectedByCardId = requestedCard;
     }
     if (selectedByCardId && selectedByScene && selectedByCardId.id !== selectedByScene.id) {
       throw new VpmError(
@@ -577,7 +606,7 @@ export class VpmService {
       };
     }
     const selection = selectNearestFrame(
-      packBuild.cards.map((entry) => ({
+      visualCards.map((entry) => ({
         cardId: entry.id,
         sampledT: entry.anchorSeconds,
         card: entry
@@ -585,7 +614,11 @@ export class VpmService {
       t
     );
     if (!selection) {
-      throw new VpmError('pack 中没有采样帧', 404, 'no_frames');
+      throw new VpmError(
+        'pack 中没有可用的视觉采样帧（no_frames）：audioOnly / hasImage=false 的合成封面不是视觉帧，不能通过 get_frame_at / get_frames 取回。',
+        404,
+        'no_frames'
+      );
     }
     return {
       card: selection.frame.card,
@@ -826,13 +859,23 @@ export class VpmService {
   getManifest(pack?: unknown): VpmManifestView {
     const build = this.resolvePack(pack);
     const manifest = build.manifest;
-    const frameSetId = computeFrameSetId(this.alignmentFrames(build));
+    const frames = this.alignmentFrames(build);
+    const frameSetId = computeFrameSetId(frames);
+    const groups = new Map<string, string[]>();
+    for (const frame of frames) {
+      if (!frame.imageSha256) continue;
+      const ids = groups.get(frame.imageSha256) ?? [];
+      ids.push(frame.cardId);
+      groups.set(frame.imageSha256, ids);
+    }
+    const exactImageGroups = [...groups.values()].filter((ids) => ids.length > 1);
     const ocr = this.ocrCapabilityStatus();
     return {
       ...manifest,
       limitations: this.adjustOcrLimitations(manifest.limitations, ocr),
       capabilities: { ...manifest.capabilities, ocr: ocr.available && ocr.configured },
       frame_set_id: frameSetId,
+      ...(exactImageGroups.length ? { exact_image_groups: exactImageGroups } : {}),
       ocr
     } as unknown as VpmManifestView;
   }
@@ -884,9 +927,26 @@ export class VpmService {
     note: string;
   } {
     const build = this.resolvePack(pack);
+    const values = this.store.readUserFrameValues(build.scenes.map((scene) => scene.card_id));
+    const feedback = this.demoNotice ? undefined : this.frameFeedback;
+    const labels =
+      feedback?.enabled === true
+        ? feedback.getPackSceneLabels(build.scenes.map((scene) => scene.card_id))
+        : new Map();
+    const scenes = build.scenes.map((scene) => {
+      const userFrameValue = values.get(scene.card_id);
+      const label = labels.get(scene.card_id);
+      return {
+        ...scene,
+        ...(userFrameValue ? { user_frame_value: userFrameValue } : {}),
+        ...(label
+          ? { frame_value: label.frame_value, label_kind: label.label_kind }
+          : {})
+      };
+    });
     return {
       pack: build.manifest.pack,
-      scenes: build.scenes,
+      scenes,
       note: 'scenes 是采样帧与最近邻覆盖分区，不是语义章节（track/frame_origin 区分手动框选与自动蒸馏）；预览是包内相对路径，请调用 get_frame_at(t=sampled_at, card_id=...) 获取真实图片。同一时刻有多张采样时请按 card_id 分别取回。'
     };
   }
@@ -1111,10 +1171,11 @@ export class VpmService {
           ties: selection.ties
         });
       } catch (error) {
+        const code = error instanceof VpmError && error.code === 'no_frames' ? '[no_frames] ' : '';
         errors.push({
           index,
           t,
-          error: error instanceof Error ? error.message : String(error)
+          error: `${code}${error instanceof Error ? error.message : String(error)}`
         });
       }
     });
@@ -1563,6 +1624,19 @@ export class VpmService {
       history: []
     };
     this.vpmStore.insertRecord('vpm_evidence', record, contentHash, idempotencyKey);
+    if (assessment === 'visual_supported' && this.frameFeedback?.enabled) {
+      for (const cardId of new Set(artifacts.map(({ cardId }) => cardId))) {
+        this.frameFeedback.record('evidence_used', () => {
+          const card = this.store.readCardWithMeta(cardId);
+          if (!card) return null;
+          return {
+            card,
+            task: card.taskId ? this.getTask?.(card.taskId) : undefined,
+            imagePath: () => this.store.resolveAsset(card.image)
+          };
+        });
+      }
+    }
     return { ...record, duplicate: false };
   }
 
@@ -2209,6 +2283,198 @@ ${imageBlocks || '<p class="muted">没有被证据或问题引用的图片。</p
     return this.renderTranscriptText(build, this.absoluteTranscriptSegments(build));
   }
 
+  getFrameFeedback(params: Record<string, unknown>): Record<string, unknown> {
+    const feedback = this.demoNotice ? undefined : this.frameFeedback;
+    if (!feedback || !feedback.enabled) {
+      return {
+        ok: true,
+        enabled: false,
+        total: 0,
+        items: [],
+        hint: '需在 StudyDesk「设置 → 本机有用帧样本库 → 收集有用帧样本」开启后重试'
+      };
+    }
+    const build = this.resolvePack(requiredString(params.pack, 'pack', 1, 128));
+    const taskIds = Array.from(
+      new Set(
+        build.cards
+          .map((card) => card.taskId)
+          .filter((taskId): taskId is string => typeof taskId === 'string' && taskId.trim() !== '')
+      )
+    );
+    const result = feedback.getPackFeedback(
+      build.cards.map((card) => card.id),
+      taskIds
+    );
+    return {
+      ok: true,
+      enabled: true,
+      pack: build.manifest.pack,
+      ...result
+    };
+  }
+
+  markFrameFeedback(params: Record<string, unknown>): Record<string, unknown> {
+    const rawItems = Array.isArray(params.items) ? params.items : [];
+    const feedback = this.demoNotice ? undefined : this.frameFeedback;
+    if (!feedback || !feedback.enabled) {
+      return {
+        ok: true,
+        enabled: false,
+        recorded: 0,
+        skippedDisabled: rawItems.length,
+        results: []
+      };
+    }
+    if (!Array.isArray(params.items)) {
+      throw new VpmError('items 必须是数组', 400, 'invalid_params');
+    }
+    if (params.items.length > 200) {
+      throw new VpmError('单次最多标记 200 帧，请分批调用', 400, 'invalid_params');
+    }
+    const build = this.resolvePack(requiredString(params.pack, 'pack', 1, 128));
+    const packId = build.manifest.pack;
+    const visualCards = build.cards.filter(isVisualCard);
+    const results: Array<Record<string, unknown>> = [];
+    let recorded = 0;
+    let preservedHuman = 0;
+    let notFound = 0;
+    let skipped = 0;
+    const markSkipped = (index: number, cardId: string | null, error: string) => {
+      skipped += 1;
+      results.push({ index, card_id: cardId, outcome: 'skipped', error });
+    };
+    for (const [index, rawItem] of params.items.entries()) {
+      if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+        markSkipped(index, null, '条目必须是对象');
+        continue;
+      }
+      const item = rawItem as Record<string, unknown>;
+      const verdict = item.verdict;
+      if (verdict !== 'unnecessary' && verdict !== 'useful') {
+        markSkipped(index, null, "verdict 必须是 'unnecessary' 或 'useful'");
+        continue;
+      }
+      let agentReason: FrameFeedbackReason | undefined;
+      if (item.reason !== undefined && item.reason !== null) {
+        if (!isFrameFeedbackReason(item.reason)) {
+          markSkipped(index, null, 'reason 不在允许的枚举白名单内');
+          continue;
+        }
+        agentReason = item.reason;
+      }
+      const cardIdRaw =
+        typeof item.card_id === 'string' && item.card_id.trim() ? item.card_id.trim() : '';
+      const hasSceneIndex =
+        item.scene_index !== undefined &&
+        item.scene_index !== null &&
+        Number.isInteger(item.scene_index) &&
+        (item.scene_index as number) >= 0;
+      const hasTime =
+        item.t !== undefined &&
+        item.t !== null &&
+        typeof item.t === 'number' &&
+        Number.isFinite(item.t) &&
+        item.t >= 0;
+      let duplicateOf: string | null = null;
+      if (item.duplicate_of !== undefined && item.duplicate_of !== null) {
+        if (typeof item.duplicate_of !== 'string') {
+          markSkipped(index, null, 'duplicate_of 必须是同 pack 内的代表帧 card_id');
+          continue;
+        }
+        const candidate = item.duplicate_of.trim();
+        if (
+          candidate.length === 0 ||
+          candidate.length > FRAME_FEEDBACK_DUPLICATE_OF_MAX_LENGTH ||
+          !build.cards.some((entry) => entry.id === candidate && isVisualCard(entry))
+        ) {
+          markSkipped(
+            index,
+            null,
+            'duplicate_of 不在当前 pack 内、长度非法，或不是视觉采样帧'
+          );
+          continue;
+        }
+        duplicateOf = candidate;
+      }
+      let card: CardWithMeta | undefined;
+      if (cardIdRaw) {
+        card = build.cards.find((entry) => entry.id === cardIdRaw);
+      } else if (hasSceneIndex) {
+        const scene = build.scenes[item.scene_index as number];
+        if (scene) card = build.cards.find((entry) => entry.id === scene.card_id);
+      } else if (hasTime) {
+        const selection = selectNearestFrame(
+          visualCards.map((entry) => ({
+            cardId: entry.id,
+            sampledT: entry.anchorSeconds,
+            card: entry
+          })),
+          item.t as number
+        );
+        if (selection && selection.deltaS <= 2 + 1e-6) card = selection.frame.card;
+      }
+      if (!card) {
+        notFound += 1;
+        results.push({
+          index,
+          card_id: cardIdRaw || null,
+          outcome: 'not_found',
+          error: '未在 pack 内匹配到对应采样帧（t 容差 ≤ 2s）'
+        });
+        continue;
+      }
+      if (duplicateOf === card.id) {
+        markSkipped(index, card.id, 'duplicate_of 不能指向自身 card_id');
+        continue;
+      }
+      const kind = verdict === 'unnecessary' ? 'agent_unnecessary' : 'agent_useful';
+      const outcome = feedback.recordAgentLabel(kind, () => {
+        const safePath = this.store.resolveSafeExistingAssetPath(card.image);
+        if (!safePath) return null;
+        return {
+          card: { ...card, image: card.image },
+          task: card.taskId ? this.getTask?.(card.taskId) : undefined,
+          imagePath: () => safePath,
+          agentReason: agentReason ?? null,
+          duplicateOf
+        };
+      });
+      if (outcome === 'recorded') {
+        recorded += 1;
+        results.push({
+          index,
+          card_id: card.id,
+          outcome: 'recorded',
+          label_kind: kind,
+          label: verdict === 'unnecessary' ? 0 : 1,
+          ...(agentReason ? { agentReason } : {}),
+          ...(duplicateOf ? { duplicate_of: duplicateOf } : {})
+        });
+      } else if (outcome === 'preserved_human_label') {
+        preservedHuman += 1;
+        results.push({
+          index,
+          card_id: card.id,
+          outcome: 'preserved_human_label',
+          label_kind: feedback.getLabelKind(card.id)
+        });
+      } else {
+        markSkipped(index, card.id, '样本不可采集（归档、纯音频、图片缺失或读取失败）');
+      }
+    }
+    return {
+      ok: true,
+      pack: packId,
+      enabled: true,
+      recorded,
+      preservedHuman,
+      notFound,
+      skipped,
+      results
+    };
+  }
+
   async rpc(method: string, rawParams: unknown): Promise<unknown> {
     const params = asRecord(rawParams);
     switch (method) {
@@ -2271,6 +2537,10 @@ ${imageBlocks || '<p class="muted">没有被证据或问题引用的图片。</p
           savePath: params.save_path,
           includeForegroundNote: params.include_foreground_note
         });
+      case 'mark_frame_feedback':
+        return this.markFrameFeedback(params);
+      case 'get_frame_feedback':
+        return this.getFrameFeedback(params);
       default:
         throw new VpmError(
           `不提供工具 ${method}：本服务不提供 prepare_video / prepare_videos / get_job / get_queue / cancel_job / list_jobs / analyze_pages / list_videos（VPM 备料平面不在 StudyDesk 内）。`,

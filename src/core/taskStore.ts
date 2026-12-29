@@ -81,11 +81,16 @@ export interface CreateTaskRecordExtendedInput extends CreateTaskRecordInput {
   hasAudio?: boolean;
   cardIds?: string[];
   audioCardIds?: string[];
+  replacedFrames?: number;
   videoStorage?: VideoStorageMode;
   vaultVideoRelPath?: string | null;
   vaultVideoSha256?: string | null;
   vaultVideoBytes?: number | null;
   sourceOriginalPath?: string | null;
+  projectId?: string | null;
+  projectRemovedAt?: string | null;
+  archivedAt?: string | null;
+  interruptedAt?: string | null;
 }
 
 export interface ExtendedTaskAudioChunkStoreLike extends TaskAudioChunkStoreLike {
@@ -307,6 +312,7 @@ function rowToTask(row: Row): DistillTask {
     cardIds: parseStringArrayJson(row.card_ids_json),
     audioCardIds: parseStringArrayJson(row.audio_card_ids_json),
     frameLimitReached: booleanOrFalse(row.frame_limit_reached),
+    replacedFrames: countOrZero(row.replaced_frames),
     ...(mediaKey ? { mediaKey } : {}),
     aiDraftPath: stringOrNull(row.ai_draft_path),
     aiDraftModel: stringOrNull(row.ai_draft_model),
@@ -317,6 +323,10 @@ function rowToTask(row: Row): DistillTask {
     vaultVideoBytes: nonNegativeIntegerOrNull(row.vault_video_bytes),
     sourceOriginalPath: stringOrNull(row.source_original_path),
     draftGenerationSeq: countOrZero(row.draft_generation_seq),
+    projectId: stringOrNull(row.project_id),
+    projectRemovedAt: stringOrNull(row.project_removed_at),
+    archivedAt: stringOrNull(row.archived_at),
+    interruptedAt: stringOrNull(row.interrupted_at),
     error: stringOrNull(row.error),
     createdAt: String(row.created_at ?? ''),
     updatedAt: String(row.updated_at ?? ''),
@@ -327,6 +337,7 @@ function rowToTask(row: Row): DistillTask {
 }
 
 export interface TaskStoreOptions {
+  onDistilled?: (task: DistillTask) => void;
   dbPath: string;
   now?: () => Date;
   readOnly?: boolean;
@@ -341,6 +352,7 @@ export class TaskStore implements TaskStoreLike {
   readonly dbPath: string;
   private readonly now: () => Date;
   private readonly readOnly: boolean;
+  private readonly onDistilled?: (task: DistillTask) => void;
   private db: DatabaseSync | null = null;
 
   constructor(options: TaskStoreOptions | string) {
@@ -348,6 +360,7 @@ export class TaskStore implements TaskStoreLike {
     this.dbPath = config.dbPath === ':memory:' ? ':memory:' : path.resolve(config.dbPath);
     this.now = config.now ?? (() => new Date());
     this.readOnly = config.readOnly === true;
+    this.onDistilled = config.onDistilled;
   }
 
   init(): void {
@@ -397,6 +410,7 @@ export class TaskStore implements TaskStoreLike {
         card_ids_json TEXT NOT NULL DEFAULT '[]',
         audio_card_ids_json TEXT NOT NULL DEFAULT '[]',
         frame_limit_reached INTEGER NOT NULL DEFAULT 0,
+        replaced_frames INTEGER NOT NULL DEFAULT 0,
         media_key TEXT,
         ai_draft_path TEXT,
         ai_draft_model TEXT,
@@ -407,6 +421,10 @@ export class TaskStore implements TaskStoreLike {
         vault_video_bytes INTEGER,
         source_original_path TEXT,
         draft_generation_seq INTEGER NOT NULL DEFAULT 0,
+        project_id TEXT,
+        project_removed_at TEXT,
+        archived_at TEXT,
+        interrupted_at TEXT,
         error TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -460,6 +478,7 @@ export class TaskStore implements TaskStoreLike {
       ['card_ids_json', "TEXT NOT NULL DEFAULT '[]'"],
       ['audio_card_ids_json', "TEXT NOT NULL DEFAULT '[]'"],
       ['frame_limit_reached', 'INTEGER NOT NULL DEFAULT 0'],
+      ['replaced_frames', 'INTEGER NOT NULL DEFAULT 0'],
       ['media_key', 'TEXT'],
       ['ai_draft_path', 'TEXT'],
       ['ai_draft_model', 'TEXT'],
@@ -469,7 +488,11 @@ export class TaskStore implements TaskStoreLike {
       ['vault_video_sha256', 'TEXT'],
       ['vault_video_bytes', 'INTEGER'],
       ['source_original_path', 'TEXT'],
-      ['draft_generation_seq', 'INTEGER NOT NULL DEFAULT 0']
+      ['draft_generation_seq', 'INTEGER NOT NULL DEFAULT 0'],
+      ['project_id', 'TEXT'],
+      ['project_removed_at', 'TEXT'],
+      ['archived_at', 'TEXT'],
+      ['interrupted_at', 'TEXT']
     ];
     for (const [name, type] of extraColumns) {
       if (!columns.has(name)) db.exec(`ALTER TABLE distill_tasks ADD COLUMN ${name} ${type}`);
@@ -547,6 +570,7 @@ export class TaskStore implements TaskStoreLike {
       cardIds: stringArrayOrEmpty(input.cardIds),
       audioCardIds: stringArrayOrEmpty(input.audioCardIds),
       frameLimitReached: input.frameLimitReached === true,
+      replacedFrames: countOrZero(input.replacedFrames),
       ...(stringOrNull(input.mediaKey) ? { mediaKey: stringOrNull(input.mediaKey) } : {}),
       aiDraftPath: stringOrNull(input.aiDraftPath),
       aiDraftModel: stringOrNull(input.aiDraftModel),
@@ -557,6 +581,10 @@ export class TaskStore implements TaskStoreLike {
       vaultVideoBytes: nonNegativeIntegerOrNull(input.vaultVideoBytes),
       sourceOriginalPath: stringOrNull(input.sourceOriginalPath),
       draftGenerationSeq: countOrZero(input.draftGenerationSeq),
+      projectId: stringOrNull(input.projectId),
+      projectRemovedAt: stringOrNull(input.projectRemovedAt),
+      archivedAt: stringOrNull(input.archivedAt),
+      interruptedAt: stringOrNull(input.interruptedAt),
       error: stringOrNull(input.error),
       createdAt: stamp,
       updatedAt: stamp,
@@ -571,10 +599,11 @@ export class TaskStore implements TaskStoreLike {
            progress, progress_label, frame_count, segment_count, duration_seconds, coverage_note,
            asr_mode, pending_audio_chunks, failed_audio_chunks, asr_provider, audio_chunk_count,
            audio_recorded_seconds, source, session_id, has_audio, card_ids_json, audio_card_ids_json,
-           frame_limit_reached, ai_draft_path, ai_draft_model, ai_draft_at, video_storage,
+           frame_limit_reached, replaced_frames, ai_draft_path, ai_draft_model, ai_draft_at, video_storage,
            vault_video_rel_path, vault_video_sha256, vault_video_bytes, source_original_path,
-           draft_generation_seq, error, created_at, updated_at, content_profile, media_key
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           draft_generation_seq, error, created_at, updated_at, content_profile, media_key,
+           project_id, project_removed_at, archived_at, interrupted_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         task.id,
@@ -606,6 +635,7 @@ export class TaskStore implements TaskStoreLike {
         JSON.stringify(task.cardIds ?? []),
         JSON.stringify(task.audioCardIds ?? []),
         task.frameLimitReached === true ? 1 : 0,
+        task.replacedFrames ?? 0,
         task.aiDraftPath ?? null,
         task.aiDraftModel ?? null,
         task.aiDraftAt ?? null,
@@ -619,7 +649,11 @@ export class TaskStore implements TaskStoreLike {
         task.createdAt,
         task.updatedAt,
         task.contentProfile ?? null,
-        task.mediaKey ?? null
+        task.mediaKey ?? null,
+        task.projectId,
+        task.projectRemovedAt ?? null,
+        task.archivedAt,
+        task.interruptedAt ?? null
       );
     return this.getTask(task.id) ?? task;
   }
@@ -722,6 +756,9 @@ export class TaskStore implements TaskStoreLike {
       frameLimitReached: has('frameLimitReached')
         ? input.frameLimitReached === true
         : (existing.frameLimitReached ?? false),
+      replacedFrames: has('replacedFrames')
+        ? countOrZero(input.replacedFrames)
+        : (existing.replacedFrames ?? 0),
       ...(has('mediaKey')
         ? { mediaKey: stringOrNull(input.mediaKey) }
         : existing.mediaKey
@@ -758,6 +795,15 @@ export class TaskStore implements TaskStoreLike {
         ? stringOrNull(input.sourceOriginalPath)
         : (existing.sourceOriginalPath ?? null),
       draftGenerationSeq: nextGenerationSeq,
+      projectRemovedAt: has('projectRemovedAt')
+        ? stringOrNull(input.projectRemovedAt)
+        : (existing.projectRemovedAt ?? null),
+      archivedAt: has('archivedAt')
+        ? stringOrNull(input.archivedAt)
+        : (existing.archivedAt ?? null),
+      interruptedAt: has('interruptedAt')
+        ? stringOrNull(input.interruptedAt)
+        : (existing.interruptedAt ?? null),
       error: has('error') ? stringOrNull(input.error) : existing.error,
       updatedAt: this.now().toISOString(),
       ...(isDistillContentPresetId(input.contentProfile)
@@ -775,10 +821,11 @@ export class TaskStore implements TaskStoreLike {
            duration_seconds = ?, coverage_note = ?, asr_mode = ?, pending_audio_chunks = ?,
            failed_audio_chunks = ?, asr_provider = ?, audio_chunk_count = ?,
            audio_recorded_seconds = ?, source = ?, session_id = ?, has_audio = ?,
-           card_ids_json = ?, audio_card_ids_json = ?, frame_limit_reached = ?, ai_draft_path = ?,
+           card_ids_json = ?, audio_card_ids_json = ?, frame_limit_reached = ?, replaced_frames = ?, ai_draft_path = ?,
            ai_draft_model = ?, ai_draft_at = ?, video_storage = ?, vault_video_rel_path = ?,
            vault_video_sha256 = ?, vault_video_bytes = ?, source_original_path = ?,
-           draft_generation_seq = ?, error = ?, updated_at = ?, content_profile = ?, media_key = ?
+           draft_generation_seq = ?, interrupted_at = ?, error = ?, updated_at = ?,
+           content_profile = ?, media_key = ?, project_removed_at = ?, archived_at = ?
          WHERE id = ?`
         )
         .run(
@@ -808,6 +855,7 @@ export class TaskStore implements TaskStoreLike {
           JSON.stringify(next.cardIds ?? []),
           JSON.stringify(next.audioCardIds ?? []),
           next.frameLimitReached === true ? 1 : 0,
+          next.replacedFrames ?? 0,
           next.aiDraftPath ?? null,
           next.aiDraftModel ?? null,
           next.aiDraftAt ?? null,
@@ -817,10 +865,13 @@ export class TaskStore implements TaskStoreLike {
           next.vaultVideoBytes ?? null,
           next.sourceOriginalPath ?? null,
           next.draftGenerationSeq ?? 0,
+          next.interruptedAt ?? null,
           next.error,
           next.updatedAt,
           next.contentProfile ?? null,
           next.mediaKey ?? null,
+          next.projectRemovedAt ?? null,
+          next.archivedAt ?? null,
           next.id
         );
       return this.getTask(next.id) ?? next;
@@ -828,7 +879,7 @@ export class TaskStore implements TaskStoreLike {
     if (next.status === 'distilled') {
       // Red line: persist the distilled credential atomically before/as the
       // task is marked complete so physical deletion can never unseal a source.
-      return this.runInTransaction(() => {
+      const result = this.runInTransaction(() => {
         recordDistilledCredentialInDb(
           this.database(),
           {
@@ -841,6 +892,8 @@ export class TaskStore implements TaskStoreLike {
         );
         return persist();
       });
+      if (existing.status !== 'distilled') this.onDistilled?.(result);
+      return result;
     }
     return persist();
   }
@@ -931,6 +984,66 @@ export class TaskStore implements TaskStoreLike {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * Assigns a batch of tasks to an existing active StudyDesk project (or
+   * clears their project with `null`) inside one SQLite transaction.
+   * Throws when a non-null project id is missing or archived so callers can
+   * surface an honest error without partially updating the batch.
+   */
+  assignTasksProject(taskIds: string[], projectId: string | null): number {
+    const ids = stringArrayOrEmpty(taskIds);
+    const nextProjectId = stringOrNull(projectId);
+    const now = this.now().toISOString();
+    const db = this.database();
+    return this.runInTransaction(() => {
+      if (nextProjectId) {
+        const table = db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'study_projects'"
+          )
+          .get() as Row | undefined;
+        if (!table) throw new Error('项目不存在或已归档');
+        const project = db
+          .prepare('SELECT id, archived_at FROM study_projects WHERE id = ?')
+          .get(nextProjectId) as Row | undefined;
+        if (!project || stringOrNull(project.archived_at)) {
+          throw new Error('项目不存在或已归档');
+        }
+      }
+      if (ids.length === 0) return 0;
+      const placeholders = ids.map(() => '?').join(', ');
+      const result = db
+        .prepare(
+          `UPDATE distill_tasks
+           SET project_id = ?, project_removed_at = ?, updated_at = ?
+           WHERE id IN (${placeholders})`
+        )
+        .run(nextProjectId, nextProjectId ? null : now, now, ...ids);
+      return Number(result.changes);
+    });
+  }
+
+  /**
+   * Archives (`nowIso()`) or restores (`null`) a batch of tasks in one
+   * transaction. Only the task rows are touched: frames, audio chunks, and
+   * source media files are never deleted.
+   */
+  setTasksArchived(taskIds: string[], archived: boolean): number {
+    const ids = stringArrayOrEmpty(taskIds);
+    if (ids.length === 0) return 0;
+    const stamp = this.now().toISOString();
+    const db = this.database();
+    return this.runInTransaction(() => {
+      const placeholders = ids.map(() => '?').join(', ');
+      const result = db
+        .prepare(
+          `UPDATE distill_tasks SET archived_at = ?, updated_at = ? WHERE id IN (${placeholders})`
+        )
+        .run(archived ? stamp : null, stamp, ...ids);
+      return Number(result.changes);
+    });
   }
 
   deleteTask(id: string): boolean {

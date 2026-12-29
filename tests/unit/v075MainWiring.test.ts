@@ -413,7 +413,7 @@ describe('v0.7.5 IPC constants and preload bridge static guards', () => {
       'receiver.setToken(newToken)',
       'inspectTaskMaterials(taskInspectorDeps()',
       'listTaskFrameThumbs(taskInspectorDeps()',
-      'deleteTaskFrame(taskInspectorDeps()',
+      'deleteTaskFrame(inspectorDeps, taskId, cardId',
       'service.getTaskCoverage(taskId)',
       'service.startGapBackfill(',
       'maskPairingToken(newToken)',

@@ -7,12 +7,46 @@ import readline from 'node:readline';
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { DESK_MCP_TOOL_NAMES } from './desk-mcp-tools.mjs';
 import { STUDYDESK_GUIDE_URI, TOOL_ANNOTATIONS } from './mcp-guide.mjs';
+import { readFrameFeedbackEnabled } from './notes-mcp-server.mjs';
+import { FRAME_FEEDBACK_TOOL_NAMES } from './vpm-pack-tools.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '..');
 const serverScript = path.join(repoRoot, 'scripts', 'notes-mcp-server.mjs');
 const require = createRequire(import.meta.url);
+
+const NPM_BUILD_ARGUMENTS = new Set(['run', 'build', 'build:main']);
+
+/**
+ * Pure command plan for the fixed main-process build. Windows Node 24 rejects
+ * shell-less `.cmd` spawns with EINVAL, so reuse the current npm entry via
+ * process.execPath when available; otherwise go through a fixed cmd.exe line.
+ */
+export function resolveMcpBuildInvocation(
+  args,
+  context = {
+    platform: process.platform,
+    npmExecPath: process.env.npm_execpath,
+    exists: (candidate) => fs.existsSync(candidate)
+  }
+) {
+  if (!Array.isArray(args) || !args.every((arg) => NPM_BUILD_ARGUMENTS.has(arg))) {
+    throw new Error(`Refusing unexpected npm arguments: ${JSON.stringify(args)}`);
+  }
+  const npmExecPath = context.npmExecPath;
+  if (npmExecPath && context.exists(npmExecPath)) {
+    return { command: process.execPath, args: [npmExecPath, ...args] };
+  }
+  if (context.platform === 'win32') {
+    return {
+      command: process.env.ComSpec || 'cmd.exe',
+      args: ['/d', '/s', '/c', ['npm', ...args].join(' ')]
+    };
+  }
+  return { command: 'npm', args };
+}
 
 export const EXPECTED_MCP_TOOLS = [
   'read_session_material',
@@ -40,6 +74,8 @@ export const EXPECTED_MCP_TOOLS = [
   'list_issues',
   'update_issue',
   'export_review_bundle',
+  'mark_frame_feedback',
+  'get_frame_feedback',
   'search_knowledge_base',
   'practice_overview',
   'practice_upload_image',
@@ -54,10 +90,15 @@ export const EXPECTED_MCP_TOOLS = [
   'practice_manage_issue',
   'practice_get_blackboard',
   'practice_manage_blackboard',
-  'practice_manage_organization'
+  'practice_manage_organization',
+  ...DESK_MCP_TOOL_NAMES
 ];
 
 export class LaunchError extends Error {}
+
+export const CORE_MCP_TOOLS = Object.freeze(
+  EXPECTED_MCP_TOOLS.filter((name) => !FRAME_FEEDBACK_TOOL_NAMES.includes(name))
+);
 
 export function defaultUserDataDir({
   platform = process.platform,
@@ -513,13 +554,14 @@ function toolResultData(result) {
 async function runMcpCheck({ apiUrl, token, demoNotice = '', demo = false }) {
   const client = new MiniMcpClient({
     STUDYDESK_API_URL: apiUrl,
-    STUDYDESK_TOKEN: token
+    STUDYDESK_TOKEN: token,
+    ...(demo ? { STUDYDESK_DEMO: '1' } : {})
   });
   try {
     const init = await client.rawRequest('initialize', {
       protocolVersion: '2024-11-05',
       capabilities: {},
-      clientInfo: { name: 'studydesk-mcp-check', version: '0.7.8' }
+      clientInfo: { name: 'studydesk-mcp-check', version: '0.7.9' }
     });
     if (!init?.serverInfo?.name) throw new Error('MCP initialize 返回缺少 serverInfo');
     if (!init?.capabilities?.tools || !init?.capabilities?.resources) {
@@ -528,16 +570,18 @@ async function runMcpCheck({ apiUrl, token, demoNotice = '', demo = false }) {
     const toolList = await client.rawRequest('tools/list', {});
     const toolEntries = Array.isArray(toolList.tools) ? toolList.tools : [];
     const toolNames = toolEntries.map((tool) => tool.name);
-    if (toolNames.length !== EXPECTED_MCP_TOOLS.length) {
+    const feedbackEnabled = demo ? false : readFrameFeedbackEnabled();
+    const expectedTools = feedbackEnabled ? EXPECTED_MCP_TOOLS : CORE_MCP_TOOLS;
+    if (toolNames.length !== expectedTools.length) {
       throw new Error(
-        `MCP 工具数量应保持 ${EXPECTED_MCP_TOOLS.length} 个，实际 ${toolNames.length} 个`
+        `MCP 工具数量应为 ${expectedTools.length} 个（默认 46 个核心工具；开启本机样本库后 48 个），实际 ${toolNames.length} 个`
       );
     }
-    const missingTools = EXPECTED_MCP_TOOLS.filter((name) => !toolNames.includes(name));
-    const extraTools = toolNames.filter((name) => !EXPECTED_MCP_TOOLS.includes(name));
+    const missingTools = expectedTools.filter((name) => !toolNames.includes(name));
+    const extraTools = toolNames.filter((name) => !expectedTools.includes(name));
     if (missingTools.length > 0 || extraTools.length > 0) {
       throw new Error(
-        `MCP 工具集与 v0.7.5 契约不一致：缺少 ${missingTools.length} 个（${missingTools.join(', ') || '无'}）；多出 ${extraTools.length} 个（${extraTools.join(', ') || '无'}）`
+        `MCP 工具集与契约不一致：缺少 ${missingTools.length} 个（${missingTools.join(', ') || '无'}）；多出 ${extraTools.length} 个（${extraTools.join(', ') || '无'}）`
       );
     }
     const annotationProblems = toolEntries
@@ -706,8 +750,8 @@ async function runMcpCheck({ apiUrl, token, demoNotice = '', demo = false }) {
 function ensureMainBuilt() {
   const demoServerPath = path.join(repoRoot, 'dist', 'main', 'vpmDemoServer.js');
   if (fs.existsSync(demoServerPath)) return;
-  const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  const result = spawnSync(npm, ['run', 'build:main'], {
+  const invocation = resolveMcpBuildInvocation(['run', 'build:main']);
+  const result = spawnSync(invocation.command, invocation.args, {
     cwd: repoRoot,
     stdio: ['ignore', 'ignore', 'inherit'],
     timeout: 45_000,
@@ -850,7 +894,8 @@ function spawnServer(target) {
   const child = spawn(process.execPath, [serverScript], {
     env: childEnv({
       STUDYDESK_API_URL: target.url,
-      STUDYDESK_TOKEN: target.token
+      STUDYDESK_TOKEN: target.token,
+      ...(target.mode === 'demo' ? { STUDYDESK_DEMO: '1' } : {})
     }),
     stdio: 'inherit',
     windowsHide: true
@@ -873,7 +918,7 @@ function usage() {
 
 用法：
   node scripts/mcp.mjs                 连接正在运行的 StudyDesk（自动读取本机 config.json 的 receiverUrl / receiverToken）
-  node scripts/mcp.mjs --check         自检：列 40 个带 ToolAnnotations 的工具、读 studydesk://guide、取 pack、全量分页读转录、get_frame_at 拿真图（不打印 token）
+  node scripts/mcp.mjs --check         自检：列 46 个核心工具（开启样本收集后 48 个）且全部带 ToolAnnotations、读 studydesk://guide、取 pack、全量分页读转录、get_frame_at 拿真图（不打印 token）
   node scripts/mcp.mjs --demo          使用独立演示 store（首次运行自动把内置合成样本复制到用户可写目录），不需要启动 StudyDesk 应用
   node scripts/mcp.mjs --demo --check  演示模式自检
   node scripts/mcp.mjs --read-artifact <artifact.id> <artifact.sha256>

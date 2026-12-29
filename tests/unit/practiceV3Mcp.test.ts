@@ -724,6 +724,9 @@ describe('practice V3 read tools', () => {
     });
 
     api.requests.length = 0;
+    await callTool(api, 'practice_get_paper', { paper_id: 12, include_answers: false });
+    expect(api.requests[0]?.query).toEqual({ includeAnswers: '0' });
+    api.requests.length = 0;
     expectToolError(await callTool(api, 'practice_get_paper', {}), 'paper_id');
     expect(api.requests).toHaveLength(0);
   });
@@ -747,7 +750,7 @@ describe('practice V3 read tools', () => {
     });
 
     api.requests.length = 0;
-    const board = await callTool(api, 'practice_get_blackboard');
+    const board = await callTool(api, 'practice_get_blackboard', { batch_id: 'batch-2' });
     expect(board.isError).toBeUndefined();
     expect(parseResultText(board)).toMatchObject({
       ok: true,
@@ -756,6 +759,7 @@ describe('practice V3 read tools', () => {
     expect(api.requests[0]).toMatchObject({
       method: 'GET',
       pathname: '/api/practice/v3/blackboard',
+      query: { batchId: 'batch-2' },
       body: null
     });
   });
@@ -771,6 +775,8 @@ describe('practice V3 read tools', () => {
       subject: '数学',
       tag: 'no_idea',
       paper_id: 8,
+      question_id: 9,
+      has_note: false,
       page: 1,
       page_size: 30
     });
@@ -784,6 +790,8 @@ describe('practice V3 read tools', () => {
       subject: '数学',
       tag: 'no_idea',
       paperId: '8',
+      questionId: '9',
+      hasNote: '0',
       page: '1',
       pageSize: '30'
     });
@@ -1128,7 +1136,7 @@ describe('practice V3 issues and blackboard collaboration', () => {
       operation_id: 'op-bb-1'
     });
     expect(created.isError).toBeUndefined();
-    expect(api.requests).toHaveLength(2);
+    expect(api.requests).toHaveLength(1);
     expect(api.requests[0]).toMatchObject({
       method: 'POST',
       pathname: '/api/practice/v3/blackboard/manage'
@@ -1140,26 +1148,11 @@ describe('practice V3 issues and blackboard collaboration', () => {
       category: '高数·极限',
       sortOrder: 2,
       createdBy: 'agent',
-      operationId: 'op-bb-1'
-    });
-    expect(api.requests[1]?.body).toEqual({
-      action: 'pin',
-      batchId: 'batch-9',
+      operationId: 'op-bb-1',
       items: [
-        {
-          issueId: '31',
-          position: 1,
-          compareNote: '无穷小 ≠ 无穷大',
-          pinnedBy: 'agent'
-        },
-        {
-          questionId: '42',
-          position: 4,
-          compareNote: '左右极限必须相等',
-          pinnedBy: 'agent'
-        }
-      ],
-      operationId: 'op-bb-1:pin'
+        { issueId: '31', compareNote: '无穷小 ≠ 无穷大', pinnedBy: 'agent' },
+        { questionId: '42', position: 4, compareNote: '左右极限必须相等', pinnedBy: 'agent' }
+      ]
     });
 
     api.requests.length = 0;
@@ -1178,14 +1171,12 @@ describe('practice V3 issues and blackboard collaboration', () => {
       items: [
         {
           issueId: '21',
-          position: 1,
           compareNote: '等价无穷小替换条件',
           pinnedBy: 'agent'
         },
         {
           issueId: '22',
           questionId: '43',
-          position: 2,
           compareNote: '洛必达使用前先验型',
           pinnedBy: 'agent'
         }

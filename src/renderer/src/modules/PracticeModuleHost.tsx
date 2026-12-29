@@ -173,6 +173,29 @@ export function PracticeModuleHost({
   onNavigateEvidence,
   renderV2
 }: PracticeModuleHostProps): ReactElement {
+  useEffect(() => {
+    const flushPendingNewPaper = (): void => {
+      let pending = false;
+      try {
+        pending = window.sessionStorage.getItem('studydesk.practice.pendingNewPaper') === '1';
+      } catch {
+        pending = false;
+      }
+      if (!pending) return;
+      try {
+        window.sessionStorage.removeItem('studydesk.practice.pendingNewPaper');
+      } catch {
+        // ignore
+      }
+      window.dispatchEvent(
+        new CustomEvent('studydesk:practice-new-paper-intent')
+      );
+    };
+    flushPendingNewPaper();
+    window.addEventListener('studydesk:flush-pending-paper', flushPendingNewPaper);
+    return () => window.removeEventListener('studydesk:flush-pending-paper', flushPendingNewPaper);
+  }, []);
+
   const v2Injected = Boolean(client || renderV2 || components || slots);
   const resolvedClient = useMemo<PracticeV2Client | undefined>(() => {
     if (client) return client;

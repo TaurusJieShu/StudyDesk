@@ -1,4 +1,6 @@
+import { isFrameFeedbackMaxMb } from '../shared/frameFeedback';
 import { isDistillContentPresetId } from '../shared/distillPolicy';
+import { sanitizeShortcutOverrides } from '../shared/shortcutRegistry';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -164,6 +166,9 @@ function mergeEndpoint(defaults: OpenAiEndpointConfig, raw: unknown): OpenAiEndp
 
 function cloneDefaults(): StudyDeskSettings {
   return {
+    vaultDir: null,
+    frameFeedbackEnabled: DEFAULT_STUDYDESK_SETTINGS.frameFeedbackEnabled,
+    frameFeedbackMaxMb: DEFAULT_STUDYDESK_SETTINGS.frameFeedbackMaxMb,
     asr: {
       ...DEFAULT_STUDYDESK_SETTINGS.asr,
       customTerms: [...DEFAULT_STUDYDESK_SETTINGS.asr.customTerms],
@@ -173,7 +178,8 @@ function cloneDefaults(): StudyDeskSettings {
     llm: { ...DEFAULT_STUDYDESK_SETTINGS.llm },
     embedding: { ...DEFAULT_STUDYDESK_SETTINGS.embedding },
     appearance: { ...DEFAULT_STUDYDESK_SETTINGS.appearance },
-    plugins: { hiddenModules: [...DEFAULT_STUDYDESK_SETTINGS.plugins.hiddenModules] }
+    plugins: { hiddenModules: [...DEFAULT_STUDYDESK_SETTINGS.plugins.hiddenModules] },
+    shortcuts: {}
   };
 }
 
@@ -206,6 +212,12 @@ export function sanitizeSettings(raw: unknown): StudyDeskSettings {
   const rawLogo = appearance.brandLogo;
   const rawOrientation = appearance.defaultSplitOrientation;
   return {
+    vaultDir:
+      typeof record.vaultDir === 'string' && record.vaultDir.trim() ? record.vaultDir.trim() : null,
+    frameFeedbackEnabled: record.frameFeedbackEnabled === true,
+    frameFeedbackMaxMb: isFrameFeedbackMaxMb(record.frameFeedbackMaxMb)
+      ? record.frameFeedbackMaxMb
+      : defaults.frameFeedbackMaxMb,
     asr: {
       mode: ASR_MODES.includes(rawMode as AsrMode) ? (rawMode as AsrMode) : defaults.asr.mode,
       provider: ASR_PROVIDERS.includes(rawProvider as AsrProvider)
@@ -260,7 +272,8 @@ export function sanitizeSettings(raw: unknown): StudyDeskSettings {
     },
     plugins: {
       hiddenModules: sanitizeHiddenModules(plugins.hiddenModules)
-    }
+    },
+    shortcuts: sanitizeShortcutOverrides(record.shortcuts)
   };
 }
 
@@ -485,6 +498,14 @@ function applySettingsPatch(
   patch: UpdateSettingsInput
 ): StudyDeskSettings {
   const next: StudyDeskSettings = {
+    vaultDir: patch.vaultDir === undefined ? base.vaultDir : patch.vaultDir,
+    frameFeedbackEnabled:
+      typeof patch.frameFeedbackEnabled === 'boolean'
+        ? patch.frameFeedbackEnabled
+        : base.frameFeedbackEnabled,
+    frameFeedbackMaxMb: isFrameFeedbackMaxMb(patch.frameFeedbackMaxMb)
+      ? patch.frameFeedbackMaxMb
+      : base.frameFeedbackMaxMb,
     asr: {
       ...base.asr,
       customTerms: [...base.asr.customTerms],
@@ -494,7 +515,8 @@ function applySettingsPatch(
     llm: { ...base.llm },
     embedding: { ...base.embedding },
     appearance: { ...base.appearance },
-    plugins: { hiddenModules: [...base.plugins.hiddenModules] }
+    plugins: { hiddenModules: [...base.plugins.hiddenModules] },
+    shortcuts: { ...base.shortcuts }
   };
   if (patch.asr) {
     if (patch.asr.mode !== undefined) next.asr.mode = patch.asr.mode;
@@ -560,6 +582,9 @@ function applySettingsPatch(
   if (patch.plugins?.hiddenModules !== undefined) {
     next.plugins.hiddenModules = sanitizeHiddenModules(patch.plugins.hiddenModules);
   }
+  if (patch.shortcuts !== undefined) {
+    next.shortcuts = sanitizeShortcutOverrides(patch.shortcuts);
+  }
   return sanitizeSettings(next);
 }
 
@@ -586,6 +611,15 @@ function findExpectedBaseConflicts(
       !(key in expectedNode) ||
       expectedNode[key] === undefined
     ) {
+      continue;
+    }
+    if (key === 'shortcuts' && isRecord(patchValue)) {
+      const fieldPath = prefix ? `${prefix}.${key}` : key;
+      const expectedRecord = isRecord(expectedNode[key]) ? expectedNode[key] : {};
+      const currentRecord = isRecord(currentNode[key]) ? currentNode[key] : {};
+      if (!plainValueEqual(patchValue, expectedRecord) && !plainValueEqual(currentRecord, patchValue) && !plainValueEqual(currentRecord, expectedRecord)) {
+        conflicts.push({ path: fieldPath });
+      }
       continue;
     }
     const expectedValue = expectedNode[key];
@@ -624,6 +658,10 @@ function omitConflictPaths(
       const fieldPath = prefix ? `${prefix}.${key}` : key;
       if (conflictPaths.has(fieldPath)) continue;
       if (isRecord(value)) {
+        if (key === 'shortcuts') {
+          out[key] = value;
+          continue;
+        }
         const child = filterNode(value, fieldPath);
         if (Object.keys(child).length > 0) out[key] = child;
       } else {
@@ -762,7 +800,16 @@ export function toPublicSettings(
     },
     appearance: { ...settings.appearance },
     plugins: { hiddenModules: [...settings.plugins.hiddenModules] },
+    shortcuts: { ...settings.shortcuts },
     vaultPath,
+    vaultDir: settings.vaultDir,
+    frameFeedbackEnabled: settings.frameFeedbackEnabled,
+    frameFeedbackMaxMb: settings.frameFeedbackMaxMb,
+    effectiveVaultDir: vaultPath,
+    pendingVaultDir:
+      settings.vaultDir && path.resolve(settings.vaultDir) !== path.resolve(vaultPath)
+        ? settings.vaultDir
+        : null,
     configPath,
     courseSessionDir
   };
@@ -787,6 +834,7 @@ export function toSettingsSummary(
     brandLogo: settings.appearance.brandLogo,
     defaultSplitOrientation: settings.appearance.defaultSplitOrientation,
     hiddenModules: [...settings.plugins.hiddenModules],
+    shortcuts: { ...settings.shortcuts },
     hasOpenAiAsr: Boolean(settings.asr.openai.apiKey.trim()),
     hasLlmConfigured: Boolean(settings.llm.apiKey.trim()),
     hasEmbeddingConfigured: Boolean(settings.embedding.apiKey.trim()),

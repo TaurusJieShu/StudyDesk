@@ -1332,7 +1332,7 @@ describe('v0.7 静默硬核加固端到端回归', () => {
       if (result.error) throw result.error;
       const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
       expect(result.status, output.slice(-1200)).toBe(0);
-      expect(output).toContain('MCP 工具：40 个');
+      expect(output).toContain('MCP 工具：46 个');
       expect(output).toContain('list_packs');
       expect(output).toContain('export_review_bundle');
       expect(output).toContain('结论：可连接');

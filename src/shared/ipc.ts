@@ -33,7 +33,12 @@ import type {
   TestEndpointResult,
   UpdateSettingsInput
 } from './settings';
-import type { DeleteTaskFrameResult, TaskFrameThumb, TaskMaterialSnapshot } from './taskInspector';
+import type {
+  BatchDeleteTaskFramesResult,
+  DeleteTaskFrameResult,
+  TaskFrameThumb,
+  TaskMaterialSnapshot
+} from './taskInspector';
 import type {
   AiDraftResult,
   DistillTask,
@@ -89,6 +94,18 @@ export interface PlaybackState {
   isFeedEntry?: boolean;
 }
 
+/** Lightweight playback clock payload broadcast instead of full AppState on pure time ticks (C01). */
+export interface PlaybackTickPayload {
+  currentTime: number;
+  duration: number | null;
+  paused: boolean;
+  ended: boolean;
+  seeking: boolean;
+  playbackRate: number;
+  mediaKey: string | null;
+  url: string;
+}
+
 export interface AudioState {
   listening: boolean;
   grabbing: boolean;
@@ -141,8 +158,15 @@ export interface AppState {
   configWarning?: string | null;
 }
 
+import type { ShortcutCommandId } from './shortcutRegistry';
+
 export type UiShellCommand =
   'toggle-sidebar' | 'toggle-split-orientation' | 'zoom-in' | 'zoom-out' | 'zoom-reset';
+
+export interface ShortcutTriggerPayload {
+  commandId: ShortcutCommandId;
+  source: 'web-contents-view' | 'main-window' | 'module-window' | 'menu';
+}
 
 export interface ZoomAdjustRequest {
   target: 'auto' | 'ui' | 'course';
@@ -415,6 +439,12 @@ export interface TaskDeleteFrameOptions {
   recoveryRefsOk?: boolean;
 }
 
+export interface TaskBatchDeleteFramesInput {
+  taskId: string;
+  cardIds: string[];
+  recoveryRefsOk?: boolean;
+}
+
 /** P0-2: live draft card citations for one lesson, fenced per window by `clientSaveSeq`. */
 export interface LessonNoteSyncRefsPayload {
   lessonKey: string;
@@ -554,6 +584,23 @@ export interface TasksBridgeApi {
     cardId: string,
     options?: TaskDeleteFrameOptions
   ): Promise<DeleteTaskFrameResult>;
+  setFrameValues(input: {
+    taskId: string;
+    changes: Array<{ cardId: string; value: 'useful' | 'unnecessary' | null }>;
+  }): Promise<{
+    ok: boolean;
+    changed: Array<{
+      cardId: string;
+      before: 'useful' | 'unnecessary' | null;
+      after: 'useful' | 'unnecessary' | null;
+    }>;
+    error?: string;
+  }>;
+  deleteFrames(
+    taskId: string,
+    cardIds: string[],
+    options?: TaskDeleteFrameOptions
+  ): Promise<BatchDeleteTaskFramesResult>;
   addFrame(input: AddTaskFrameInput): Promise<AddTaskFrameResult>;
   getCoverage(taskId: string): Promise<TaskCoverageReport | null>;
   startBackfill(input: GapBackfillStartInput): Promise<GapBackfillStartResult>;
@@ -565,6 +612,32 @@ export interface TasksBridgeApi {
   openWebSource(input: TaskOpenWebSourceInput): Promise<TaskOpenWebSourceResult>;
   /** Append `media/videos/` to the Vault `.gitignore` once. */
   ensureVideoGitignore(): Promise<EnsureVideoGitignoreResult>;
+}
+
+export interface TaskAssignProjectInput {
+  taskIds: string[];
+  projectId: string | null;
+  /** Optional new project name; main reuses an existing same-name active project first. */
+  newProjectName?: string | null;
+}
+
+export interface TaskAssignProjectResult {
+  ok: boolean;
+  updated?: number;
+  projectId?: string | null;
+  projectName?: string | null;
+  error?: string;
+}
+
+export interface TaskSetArchivedInput {
+  taskIds: string[];
+  archived: boolean;
+}
+
+export interface TaskSetArchivedResult {
+  ok: boolean;
+  updated?: number;
+  error?: string;
 }
 
 /** Chrome extension pairing token preload surface (Item 241). */
@@ -645,7 +718,13 @@ export type {
   SyncVaultResult
 } from './flashcards';
 
-export type { DeleteTaskFrameResult, TaskFrameThumb, TaskMaterialSnapshot } from './taskInspector';
+export type {
+  BatchDeleteTaskFrameItem,
+  BatchDeleteTaskFramesResult,
+  DeleteTaskFrameResult,
+  TaskFrameThumb,
+  TaskMaterialSnapshot
+} from './taskInspector';
 
 export type { GapBackfillStartResult, TaskCoverageReport } from './backfill';
 
@@ -670,12 +749,15 @@ export type {
 
 export const IPC = {
   State: 'app:state',
+  PlaybackTick: 'app:playback-tick',
   Cards: 'app:cards',
   FocusNote: 'app:focus-note',
   Toast: 'app:toast',
   AudioGrabRequest: 'audio:grab-request',
   OpenUrlEditor: 'app:open-url-editor',
   UiCommand: 'app:ui-command',
+  ShortcutTriggered: 'app:shortcut-triggered',
+  ShortcutCaptureActive: 'app:shortcut-capture-active',
   UiZoomAdjust: 'ui:zoom-adjust',
   NotesRead: 'notes:read',
   Snapshot: 'app:snapshot',
@@ -716,14 +798,19 @@ export const IPC = {
   TasksInspect: 'tasks:inspect',
   TasksFrameThumbs: 'tasks:frame-thumbs',
   TasksDeleteFrame: 'tasks:delete-frame',
+  TasksDeleteFrames: 'tasks:delete-frames',
+  TasksSetFrameValues: 'tasks:set-frame-values',
   TasksAddFrame: 'tasks:add-frame',
   TasksGetCoverage: 'tasks:get-coverage',
   TasksStartBackfill: 'tasks:start-backfill',
+  TasksFinishPreparation: 'tasks:finish-preparation',
   DistillAudioChunk: 'tasks:submit-audio-chunk',
   DistillAudioFlush: 'tasks:flush-audio',
   TasksPromoteManual: 'tasks:promote-manual',
   TasksUpdate: 'tasks:update',
   TasksDelete: 'tasks:delete',
+  TasksAssignProject: 'tasks:assign-project',
+  TasksSetArchived: 'tasks:set-archived',
   PipelineList: 'pipeline:list',
   PipelineSave: 'pipeline:save',
   PipelineDelete: 'pipeline:delete',
@@ -736,6 +823,12 @@ export const IPC = {
   PluginsStatus: 'plugins:status',
   WindowOpenModule: 'window:open-module',
   ChromeExtensionReveal: 'chrome-ext:reveal',
+  VaultPickDir: 'vault:pick-dir',
+  AppRelaunch: 'app:relaunch',
+  FrameFeedbackGetStats: 'frameFeedback.getStats',
+  FrameFeedbackOpenDir: 'frameFeedback.openDir',
+  FrameFeedbackExportDataset: 'frameFeedback.exportDataset',
+  FrameFeedbackClear: 'frameFeedback.clear',
   SettingsGet: 'settings:get',
   SettingsUpdate: 'settings:update',
   SettingsTestEndpoint: 'settings:test-endpoint',
@@ -763,6 +856,7 @@ export const IPC = {
   FlashcardsSubmitReview: 'flashcards:submit-review',
   FlashcardsExportAnki: 'flashcards:export-anki',
   FlashcardsListReviews: 'flashcards:list-reviews',
+  PracticeV3Changed: 'practice-v3:changed',
   AudioOutputMuteChanged: 'audio:output-mute-changed',
   CourseEditableFocus: 'course:editable-focus',
   // PDF / PPT module channels — must stay byte-identical to PDF_PPT_IPC_CHANNELS.
@@ -816,11 +910,14 @@ export const IPC = {
   PracticeV2Navigate: PRACTICE_V2_IPC.navigate,
   // StudyDesk 「研习案头」 home desk channels — byte-identical to DESK_IPC_CHANNELS.
   DeskSnapshot: DESK_IPC_CHANNELS.snapshot,
+  DeskListProjectSummaries: DESK_IPC_CHANNELS.listProjectSummaries,
   DeskPickLocal: DESK_IPC_CHANNELS.pickLocal,
   DeskListVaultVideos: DESK_IPC_CHANNELS.listVaultVideos,
   DeskAddBatch: DESK_IPC_CHANNELS.addBatch,
   DeskUpdateItem: DESK_IPC_CHANNELS.updateItem,
   DeskHideItem: DESK_IPC_CHANNELS.hideItem,
+  DeskMoveItems: DESK_IPC_CHANNELS.moveItems,
+  DeskRefreshTitle: DESK_IPC_CHANNELS.refreshTitle,
   DeskSaveProject: DESK_IPC_CHANNELS.saveProject,
   DeskArchiveProject: DESK_IPC_CHANNELS.archiveProject,
   DeskStartDistill: DESK_IPC_CHANNELS.startDistill,

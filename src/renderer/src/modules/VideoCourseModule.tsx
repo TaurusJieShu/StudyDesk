@@ -1,5 +1,12 @@
 import '../styles/workbench-polish.css';
-import { useEffect, useRef, useState, type FormEvent, type ReactElement } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+  type ReactElement
+} from 'react';
 import type { AppState, ViewportBounds, WebOpCommand, WebOpResult } from '../../../shared/ipc';
 import type { ModuleSurfaceMode } from '../../../shared/modules';
 import {
@@ -22,7 +29,9 @@ import {
   WaveIcon
 } from '../ui/Icons';
 import { StableActionButton } from '../ui/StableActionButton';
-import { desktopShortcutLabels } from '../../../shared/shortcutLabels';
+import { desktopShortcutLabels, resolveDesktopPlatform } from '../../../shared/shortcutLabels';
+import { formatShortcutLabel, isImeComposingKeyEvent } from '../../../shared/shortcutRegistry';
+import { useEffectiveShortcuts } from '../features/shortcuts/effectiveShortcuts';
 
 interface VideoCourseModuleProps {
   state: AppState | null;
@@ -31,6 +40,7 @@ interface VideoCourseModuleProps {
   nativeViewVisible: boolean;
   uiZoomFactor?: number;
   focusAddressNonce?: number;
+  onConsumeFocusAddress?: () => void;
   onSetBounds: (bounds: ViewportBounds) => void;
   onOpenCourse: (url: string) => Promise<boolean>;
   onReloadCourse: () => void;
@@ -43,7 +53,79 @@ interface VideoCourseModuleProps {
   onOpenDistillStrategy?: () => void;
 }
 
-const PRESET_RATES = [0.75, 1, 1.25, 1.5, 2, 2.5] as const;
+const PRESET_RATES = [0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3] as const;
+
+export type SpeedMenuLayoutMode = 'inline' | 'overlay';
+
+export interface SpeedMenuLayout {
+  mode: SpeedMenuLayoutMode;
+  rows: 1 | 2;
+  style?: CSSProperties;
+}
+
+/**
+ * B06: choose speed menu placement from measured toolbar geometry.
+ * - Wide enough to the left of the speed control -> clean single row expanding left.
+ * - Narrow -> compact strip/pills overlaid strictly on the address-bar vertical
+ *   band (between nav buttons on the left and window actions on the right), so
+ *   it NEVER collides with `.browser-nav-btns` and NEVER extends downward into
+ *   the native `WebContentsView` video area.
+ */
+export function resolveSpeedMenuLayout(input: {
+  anchorLeft: number;
+  anchorRight: number;
+  barLeft: number;
+  barRight: number;
+  barTop: number;
+  barBottom: number;
+  addressTop?: number;
+  addressHeight?: number;
+  navRight?: number | null;
+  windowActionsLeft?: number | null;
+}): SpeedMenuLayout {
+  const leftSafe = input.navRight != null ? input.navRight + 6 : input.barLeft + 10;
+  const rightSafe =
+    input.windowActionsLeft != null ? input.windowActionsLeft - 6 : input.barRight - 10;
+  const spaceLeftOfAnchor = input.anchorLeft - leftSafe;
+  // Single-row inline menu needs ~392px; require comfortable margin.
+  if (spaceLeftOfAnchor >= 408 && input.anchorLeft > leftSafe) {
+    return { mode: 'inline', rows: 1 };
+  }
+  const top = Math.min(
+    input.barBottom - 28 - 4,
+    input.addressTop ?? input.barTop + 5
+  );
+  const maxHeight = Math.max(24, Math.min(28, input.barBottom - 4 - top));
+  const left = leftSafe;
+  const right = Math.max(left + 120, rightSafe);
+  const width = Math.max(120, right - left);
+  const rows: 1 | 2 = width >= 292 ? 1 : 2;
+  const boxHeight = rows === 2 ? 30 : maxHeight;
+  const resolvedTop = Math.max(input.barTop + 3, Math.min(top, input.barBottom - boxHeight - 3));
+  return {
+    mode: 'overlay',
+    rows,
+    style: {
+      position: 'fixed',
+      left: `${Math.round(left)}px`,
+      top: `${Math.round(resolvedTop)}px`,
+      width: `${Math.round(width)}px`,
+      height: `${Math.round(boxHeight)}px`,
+      maxHeight: `${Math.round(boxHeight)}px`
+    }
+  };
+}
+
+export function formatCourseZoomResetTooltip(
+  binding: string | null | undefined,
+  platform?: string
+): string {
+  const label = binding ? formatShortcutLabel(binding, platform) : '';
+  const resolved = label && label !== '未分配' ? label : '';
+  return resolved
+    ? `当前媒体页缩放，点击重置为 100%（${resolved}）`
+    : '当前媒体页缩放，点击重置为 100%';
+}
 
 /**
  * Self-contained Web Course & Page Operations module.
@@ -59,6 +141,7 @@ export function VideoCourseModule({
   nativeViewVisible,
   uiZoomFactor = 1,
   focusAddressNonce = 0,
+  onConsumeFocusAddress,
   onSetBounds,
   onOpenCourse,
   onReloadCourse,
@@ -71,8 +154,20 @@ export function VideoCourseModule({
   onOpenDistillStrategy
 }: VideoCourseModuleProps): ReactElement {
   const shortcuts = desktopShortcutLabels();
+  const effectiveShortcuts = useEffectiveShortcuts();
+  const courseZoomResetTooltip = formatCourseZoomResetTooltip(
+    effectiveShortcuts['workbench.courseZoomReset'],
+    resolveDesktopPlatform()
+  );
   const slotRef = useRef<HTMLDivElement>(null);
+  const browserBarRef = useRef<HTMLDivElement>(null);
   const addressRef = useRef<HTMLInputElement>(null);
+  const speedRef = useRef<HTMLDivElement>(null);
+  const [speedMenuOpen, setSpeedMenuOpen] = useState(false);
+  const [speedMenuLayout, setSpeedMenuLayout] = useState<SpeedMenuLayout>({
+    mode: 'inline',
+    rows: 1
+  });
   const [address, setAddress] = useState('');
   const [editingAddress, setEditingAddress] = useState(false);
   const [toolsVisible, setToolsVisible] = useState(false);
@@ -90,26 +185,102 @@ export function VideoCourseModule({
     if (!editingAddress) setAddress(courseUrl);
   }, [courseUrl, editingAddress]);
 
+  const onConsumeFocusAddressRef = useRef(onConsumeFocusAddress);
+  onConsumeFocusAddressRef.current = onConsumeFocusAddress;
+
   useEffect(() => {
     if (!focusAddressNonce) return;
-    setEditingAddress(true);
-    const frame = window.requestAnimationFrame(() => {
-      addressRef.current?.focus();
-      addressRef.current?.select();
-    });
-    return () => window.cancelAnimationFrame(frame);
+    // Collapse the web-ops helper bar first; while `toolsVisible` is true the address
+    // input is unmounted. Once mounted, focus+select and consume the one-shot request.
+    setToolsVisible(false);
+    let cancelled = false;
+    let frame = 0;
+    let attempts = 0;
+    const focusWhenMounted = (): void => {
+      if (cancelled) return;
+      const input = addressRef.current;
+      if (!input) {
+        if (attempts < 10) {
+          attempts += 1;
+          frame = window.requestAnimationFrame(focusWhenMounted);
+        }
+        return;
+      }
+      input.focus();
+      input.select();
+      onConsumeFocusAddressRef.current?.();
+    };
+    frame = window.requestAnimationFrame(focusWhenMounted);
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(frame);
+    };
   }, [focusAddressNonce]);
 
   useEffect(() => {
     if (!toolsVisible) return;
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || event.defaultPrevented || isImeComposingKeyEvent(event)) return;
       event.preventDefault();
       setToolsVisible(false);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [toolsVisible]);
+
+  useEffect(() => {
+    if (!speedMenuOpen) return;
+    const updateLayout = (): void => {
+      const barEl = browserBarRef.current;
+      const anchorEl = speedRef.current;
+      if (!barEl || !anchorEl || typeof barEl.getBoundingClientRect !== 'function') return;
+      const barRect = barEl.getBoundingClientRect();
+      const anchorRect = anchorEl.getBoundingClientRect();
+      if (!barRect.width || !anchorRect.width) return;
+      const navBtnsEl = barEl.querySelector('.browser-nav-btns');
+      const windowActionsEl = barEl.querySelector('.module-window-actions');
+      const addressEl = barEl.querySelector('.browser-address-form');
+      const navRect = navBtnsEl?.getBoundingClientRect();
+      const actionsRect = windowActionsEl?.getBoundingClientRect();
+      const addressRect = addressEl?.getBoundingClientRect();
+      setSpeedMenuLayout(
+        resolveSpeedMenuLayout({
+          anchorLeft: anchorRect.left,
+          anchorRight: anchorRect.right,
+          barLeft: barRect.left,
+          barRight: barRect.right,
+          barTop: barRect.top,
+          barBottom: barRect.bottom,
+          ...(addressRect && addressRect.width > 0
+            ? { addressTop: addressRect.top, addressHeight: addressRect.height }
+            : {}),
+          navRight: navRect && navRect.width > 0 ? navRect.right : null,
+          windowActionsLeft:
+            actionsRect && actionsRect.width > 0 ? actionsRect.left : null
+        })
+      );
+    };
+    updateLayout();
+    const onPointerDown = (event: PointerEvent): void => {
+      if (!speedRef.current?.contains(event.target as Node)) setSpeedMenuOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        setSpeedMenuOpen(false);
+        speedRef.current
+          ?.querySelector<HTMLButtonElement>('[data-testid="btn-speed-rate"]')
+          ?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('resize', updateLayout);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', updateLayout);
+    };
+  }, [speedMenuOpen]);
 
   useEffect(() => {
     const syncBounds = (): void => {
@@ -159,15 +330,6 @@ export function VideoCourseModule({
   };
 
   const currentRate = Math.round((nav?.playbackRate ?? 1) * 100) / 100;
-  const cyclePresetRate = (): number => {
-    const exactIdx = PRESET_RATES.findIndex((r) => Math.abs(r - currentRate) < 0.05);
-    if (exactIdx >= 0) {
-      return PRESET_RATES[(exactIdx + 1) % PRESET_RATES.length] ?? 1;
-    }
-    // Non-preset rate (e.g. 1.75x or 3.0x): advance smoothly to the next higher preset, or wrap to 0.75x.
-    const nextHigher = PRESET_RATES.find((r) => r > currentRate + 0.04);
-    return nextHigher ?? PRESET_RATES[0] ?? 1;
-  };
   const rateLabel = `${Number.isInteger(currentRate) ? `${currentRate}` : currentRate.toFixed(2).replace(/0$/, '')}x`;
 
   const webOpsBar = (
@@ -313,7 +475,7 @@ export function VideoCourseModule({
       aria-label="媒体页与播放控制区"
       data-testid="video-module"
     >
-      <div className="browser-bar">
+      <div className="browser-bar" ref={browserBarRef}>
         {toolsVisible ? (
           webOpsBar
         ) : (
@@ -365,6 +527,15 @@ export function VideoCourseModule({
                 onChange={(event) => setAddress(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.key === 'Escape') {
+                    if (
+                      event.defaultPrevented ||
+                      event.nativeEvent.defaultPrevented ||
+                      isImeComposingKeyEvent(event.nativeEvent)
+                    ) {
+                      return;
+                    }
+                    event.preventDefault();
+                    event.stopPropagation();
                     setEditingAddress(false);
                     setAddress(courseUrl);
                     addressRef.current?.blur();
@@ -388,50 +559,86 @@ export function VideoCourseModule({
 
             {/* Playback speed slow-down / speed-up + speaker output mute */}
             <div className="video-micro-controls">
-              <div className="speed-control" role="group" aria-label="视频播放倍速">
-                <button
-                  className="speed-step-btn"
-                  type="button"
-                  disabled={!courseUrl || currentRate <= 0.5}
-                  onClick={() => void onRunWebOp({ op: 'step-rate', delta: -0.25 })}
-                  aria-label="降低播放速度"
-                  title="减速 -0.25x（最低 0.5x）"
-                  data-testid="btn-speed-down"
-                >
-                  −
-                </button>
-                <StableActionButton
-                  className={`speed-value-btn mono${Math.abs(currentRate - 1) > 0.01 ? ' is-custom' : ''}`}
-                  idleLabel={rateLabel}
-                  reserveLabels={[
-                    '0.5x',
-                    '0.75x',
-                    '1x',
-                    '1.25x',
-                    '1.5x',
-                    '1.75x',
-                    '2x',
-                    '2.25x',
-                    '2.5x',
-                    '2.75x',
-                    '3x'
-                  ]}
-                  disabled={!courseUrl}
-                  onClick={() => void onRunWebOp({ op: 'set-rate', rate: cyclePresetRate() })}
-                  title="点击切换常用倍速（0.75x / 1x / 1.25x / 1.5x / 2x / 2.5x）"
-                  data-testid="btn-speed-rate"
-                />
-                <button
-                  className="speed-step-btn"
-                  type="button"
-                  disabled={!courseUrl || currentRate >= 3}
-                  onClick={() => void onRunWebOp({ op: 'step-rate', delta: 0.25 })}
-                  aria-label="提高播放速度"
-                  title="加速 +0.25x（最高 3.0x）"
-                  data-testid="btn-speed-up"
-                >
-                  +
-                </button>
+              <div className="speed-menu-anchor" ref={speedRef}>
+                <div className="speed-control" role="group" aria-label="视频播放倍速">
+                  <button
+                    className="speed-step-btn"
+                    type="button"
+                    disabled={!courseUrl || currentRate <= 0.5}
+                    onClick={() => void onRunWebOp({ op: 'step-rate', delta: -0.25 })}
+                    aria-label="降低播放速度"
+                    title="减速 -0.25x（最低 0.5x）"
+                    data-testid="btn-speed-down"
+                  >
+                    −
+                  </button>
+                  <StableActionButton
+                    className={`speed-value-btn mono${Math.abs(currentRate - 1) > 0.01 ? ' is-custom' : ''}`}
+                    idleLabel={rateLabel}
+                    reserveLabels={[
+                      '0.5x',
+                      '0.75x',
+                      '1x',
+                      '1.25x',
+                      '1.5x',
+                      '1.75x',
+                      '2x',
+                      '2.25x',
+                      '2.5x',
+                      '2.75x',
+                      '3x'
+                    ]}
+                    disabled={!courseUrl}
+                    onClick={() => setSpeedMenuOpen((open) => !open)}
+                    aria-haspopup="menu"
+                    aria-expanded={speedMenuOpen}
+                    title="选择播放倍速"
+                    data-testid="btn-speed-rate"
+                  />
+                  <button
+                    className="speed-step-btn"
+                    type="button"
+                    disabled={!courseUrl || currentRate >= 3}
+                    onClick={() => void onRunWebOp({ op: 'step-rate', delta: 0.25 })}
+                    aria-label="提高播放速度"
+                    title="加速 +0.25x（最高 3.0x）"
+                    data-testid="btn-speed-up"
+                  >
+                    +
+                  </button>
+                </div>
+                {speedMenuOpen ? (
+                  <div
+                    className={`speed-menu${speedMenuLayout.mode === 'overlay' ? ' is-overlay is-compact' : ''}${speedMenuLayout.rows === 2 ? ' is-two-rows' : ''}`}
+                    style={speedMenuLayout.style}
+                    role="menu"
+                    aria-label="选择播放倍速"
+                    data-layout={speedMenuLayout.mode}
+                    data-rows={speedMenuLayout.rows}
+                  >
+                    {PRESET_RATES.map((rate) => {
+                      const selected = Math.abs(rate - currentRate) < 0.005;
+                      return (
+                        <button
+                          key={rate}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={selected}
+                          className={selected ? 'is-selected' : ''}
+                          onClick={() => {
+                            setSpeedMenuOpen(false);
+                            speedRef.current
+                              ?.querySelector<HTMLButtonElement>('[data-testid="btn-speed-rate"]')
+                              ?.focus();
+                            void onRunWebOp({ op: 'set-rate', rate });
+                          }}
+                        >
+                          {rate}x
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
               </div>
 
               <button
@@ -470,7 +677,7 @@ export function VideoCourseModule({
                       '200%'
                     ]}
                     onClick={() => void onRunWebOp({ op: 'zoom-reset' })}
-                    title={`当前媒体页缩放，点击重置为 100%（${shortcuts.courseZoomReset}）`}
+                    title={courseZoomResetTooltip}
                     data-testid="course-zoom-controls"
                   />
                 ) : null}

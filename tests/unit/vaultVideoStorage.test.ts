@@ -904,3 +904,24 @@ it('appends a final effective directory ignore after a negation', () => {
   ).toBe(0);
   expect(ensureVaultMediaGitignore(root)).toEqual({ updated: false, alreadyIgnored: true });
 });
+
+describe('Vault 相对目录托管', () => {
+  it('保留目录并跨目录复用同内容，拒绝非法目录', async () => {
+    const root = makeTempDir('sd-vault-relative-');
+    const vaultRoot = path.join(root, 'vault');
+    fs.mkdirSync(vaultRoot);
+    const a = writeVideo(path.join(root, 'a'), 'lecture.mp4', Buffer.from('first'));
+    const b = writeVideo(path.join(root, 'b'), 'lecture.mp4', Buffer.from('second'));
+    const c = writeVideo(path.join(root, 'c'), 'other.mp4', Buffer.from('first'));
+    const one = await hostLocalVideoToVault({ vaultRoot, sourcePath: a, mode: 'copy', relativeDir: 'chapter/one' });
+    const two = await hostLocalVideoToVault({ vaultRoot, sourcePath: b, mode: 'copy', relativeDir: 'chapter/two' });
+    const same = await hostLocalVideoToVault({ vaultRoot, sourcePath: c, mode: 'copy', relativeDir: 'chapter/two' });
+    expect(one.ok && one.relPath).toMatch(/^media\/videos\/chapter\/one\//);
+    expect(two.ok && two.relPath).toMatch(/^media\/videos\/chapter\/two\//);
+    expect(same.ok && same.relPath).toBe(one.ok && one.relPath);
+    expect(same.ok && same.reused).toBe(true);
+    for (const relativeDir of ['..', 'a/../b', 'a//b', 'a\\b', 'C:/x', '/x', 'CON', 'x.']) {
+      expect((await hostLocalVideoToVault({ vaultRoot, sourcePath: a, mode: 'copy', relativeDir })).ok).toBe(false);
+    }
+  });
+});

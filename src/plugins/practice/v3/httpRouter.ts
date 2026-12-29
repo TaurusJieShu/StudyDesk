@@ -286,7 +286,8 @@ function parseAnalyticsFilter(url: URL): PracticeV3AnalyticsFilter {
  */
 export function createPracticeV3Routes(
   service: PracticeV3Service,
-  log: (type: string, data?: object) => void = () => undefined
+  log: (type: string, data?: object) => void = () => undefined,
+  onChanged: (path: string) => void = () => undefined
 ): HttpRouteMatch {
   return async (req, res, url): Promise<boolean> => {
     const pathname = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, '') : url.pathname;
@@ -298,6 +299,16 @@ export function createPracticeV3Routes(
     }
     const method = (req.method ?? 'GET').toUpperCase();
     const subpath = pathname.slice(PRACTICE_V3_HTTP_PREFIX.length) || '/';
+    const sendSuccess = (response: http.ServerResponse, data: unknown): void => {
+      sendOk(response, data);
+      if (method !== 'GET' && subpath !== '/questions/context' && subpath !== '/images') {
+        try {
+          onChanged(subpath);
+        } catch {
+          /* notification must not affect a committed write */
+        }
+      }
+    };
     try {
       if (method === 'OPTIONS') {
         res.writeHead(204);
@@ -306,7 +317,7 @@ export function createPracticeV3Routes(
       }
 
       if (method === 'GET' && subpath === '/overview') {
-        sendOk(res, service.getOverview());
+        sendSuccess(res, service.getOverview());
         return true;
       }
 
@@ -319,7 +330,7 @@ export function createPracticeV3Routes(
         if (contentType === 'application/json' || contentType.endsWith('+json')) {
           const body = await readJsonBody(req, IMAGE_JSON_LIMIT_BYTES);
           if (!body) return true;
-          sendOk(res, service.uploadImage(body as unknown as PracticeV3ImageUploadInput));
+          sendSuccess(res, service.uploadImage(body as unknown as PracticeV3ImageUploadInput));
           return true;
         }
         if (
@@ -358,28 +369,31 @@ export function createPracticeV3Routes(
       }
 
       if (method === 'GET' && subpath === '/questions') {
-        sendOk(res, service.listQuestions(parseQuestionFilter(url)));
+        sendSuccess(res, service.listQuestions(parseQuestionFilter(url)));
         return true;
       }
 
       if (method === 'POST' && subpath === '/questions/save') {
         const body = await readJsonBody(req, QUESTIONS_SAVE_LIMIT_BYTES);
         if (!body) return true;
-        sendOk(res, service.saveQuestions(body as unknown as PracticeV3SaveQuestionsInput));
+        sendSuccess(res, service.saveQuestions(body as unknown as PracticeV3SaveQuestionsInput));
         return true;
       }
 
       if (method === 'POST' && subpath === '/questions/context') {
         const body = await readJsonBody(req, DEFAULT_JSON_LIMIT_BYTES);
         if (!body) return true;
-        sendOk(res, service.getQuestionContext(body as unknown as PracticeV3QuestionContextInput));
+        sendSuccess(
+          res,
+          service.getQuestionContext(body as unknown as PracticeV3QuestionContextInput)
+        );
         return true;
       }
 
       if (method === 'POST' && subpath === '/papers') {
         const body = await readJsonBody(req, DEFAULT_JSON_LIMIT_BYTES);
         if (!body) return true;
-        sendOk(res, service.createPaper(body as unknown as PracticeV3CreatePaperInput));
+        sendSuccess(res, service.createPaper(body as unknown as PracticeV3CreatePaperInput));
         return true;
       }
 
@@ -388,7 +402,7 @@ export function createPracticeV3Routes(
         const paperId = decodeSegment(paperDraftMatch[1]);
         const body = await readJsonBody(req, DEFAULT_JSON_LIMIT_BYTES);
         if (!body) return true;
-        sendOk(res, service.saveDraft(paperId, body as unknown as PracticeV3SaveDraftInput));
+        sendSuccess(res, service.saveDraft(paperId, body as unknown as PracticeV3SaveDraftInput));
         return true;
       }
 
@@ -397,7 +411,10 @@ export function createPracticeV3Routes(
         const paperId = decodeSegment(paperSubmitMatch[1]);
         const body = await readJsonBody(req, DEFAULT_JSON_LIMIT_BYTES);
         if (!body) return true;
-        sendOk(res, service.submitPaper(paperId, body as unknown as PracticeV3SubmitPaperInput));
+        sendSuccess(
+          res,
+          service.submitPaper(paperId, body as unknown as PracticeV3SubmitPaperInput)
+        );
         return true;
       }
 
@@ -406,7 +423,7 @@ export function createPracticeV3Routes(
         const paperId = decodeSegment(paperResultsMatch[1]);
         const body = await readJsonBody(req, DEFAULT_JSON_LIMIT_BYTES);
         if (!body) return true;
-        sendOk(
+        sendSuccess(
           res,
           service.recordResults(paperId, body as unknown as PracticeV3RecordResultsInput)
         );
@@ -418,7 +435,7 @@ export function createPracticeV3Routes(
         const paperId = decodeSegment(paperCorrectionsMatch[1]);
         const body = await readJsonBody(req, DEFAULT_JSON_LIMIT_BYTES);
         if (!body) return true;
-        sendOk(
+        sendSuccess(
           res,
           service.correctAttempt(paperId, body as unknown as PracticeV3CorrectAttemptInput)
         );
@@ -429,7 +446,7 @@ export function createPracticeV3Routes(
       if (method === 'GET' && paperMatch?.[1]) {
         const paperId = decodeSegment(paperMatch[1]);
         const includeAnswers = queryBoolean(url, 'includeAnswers');
-        sendOk(
+        sendSuccess(
           res,
           service.getPaper(paperId, includeAnswers === undefined ? undefined : { includeAnswers })
         );
@@ -437,19 +454,19 @@ export function createPracticeV3Routes(
       }
 
       if (method === 'GET' && subpath === '/grading-queue') {
-        sendOk(res, service.getGradingQueue(parseGradingQueueFilter(url)));
+        sendSuccess(res, service.getGradingQueue(parseGradingQueueFilter(url)));
         return true;
       }
 
       if (method === 'GET' && subpath === '/issues') {
-        sendOk(res, service.listIssues(parseIssueFilter(url)));
+        sendSuccess(res, service.listIssues(parseIssueFilter(url)));
         return true;
       }
 
       if (method === 'POST' && subpath === '/issues') {
         const body = await readJsonBody(req, DEFAULT_JSON_LIMIT_BYTES);
         if (!body) return true;
-        sendOk(res, service.createIssue(body as unknown as PracticeV3CreateIssueInput));
+        sendSuccess(res, service.createIssue(body as unknown as PracticeV3CreateIssueInput));
         return true;
       }
 
@@ -458,25 +475,31 @@ export function createPracticeV3Routes(
         const issueId = decodeSegment(issueMatch[1]);
         const body = await readJsonBody(req, DEFAULT_JSON_LIMIT_BYTES);
         if (!body) return true;
-        sendOk(res, service.updateIssue(issueId, body as unknown as PracticeV3UpdateIssueInput));
+        sendSuccess(
+          res,
+          service.updateIssue(issueId, body as unknown as PracticeV3UpdateIssueInput)
+        );
         return true;
       }
 
       if (method === 'GET' && subpath === '/blackboard') {
-        sendOk(res, service.getBlackboard(parseBlackboardQuery(url)));
+        sendSuccess(res, service.getBlackboard(parseBlackboardQuery(url)));
         return true;
       }
 
       if (method === 'POST' && subpath === '/blackboard/manage') {
         const body = await readJsonBody(req, DEFAULT_JSON_LIMIT_BYTES);
         if (!body) return true;
-        sendOk(res, service.manageBlackboard(body as unknown as PracticeV3ManageBlackboardInput));
+        sendSuccess(
+          res,
+          service.manageBlackboard(body as unknown as PracticeV3ManageBlackboardInput)
+        );
         return true;
       }
 
       if (method === 'GET' && subpath === '/tags') {
         const includeArchived = queryBoolean(url, 'includeArchived');
-        sendOk(
+        sendSuccess(
           res,
           service.listTags(includeArchived === undefined ? undefined : { includeArchived })
         );
@@ -486,13 +509,13 @@ export function createPracticeV3Routes(
       if (method === 'POST' && subpath === '/tags') {
         const body = await readJsonBody(req, DEFAULT_JSON_LIMIT_BYTES);
         if (!body) return true;
-        sendOk(res, service.saveTag(body as unknown as PracticeV3SaveTagInput));
+        sendSuccess(res, service.saveTag(body as unknown as PracticeV3SaveTagInput));
         return true;
       }
 
       if (method === 'GET' && subpath === '/study-sets') {
         const includeArchived = queryBoolean(url, 'includeArchived');
-        sendOk(
+        sendSuccess(
           res,
           service.listStudySets(includeArchived === undefined ? undefined : { includeArchived })
         );
@@ -502,31 +525,34 @@ export function createPracticeV3Routes(
       if (method === 'POST' && subpath === '/study-sets') {
         const body = await readJsonBody(req, DEFAULT_JSON_LIMIT_BYTES);
         if (!body) return true;
-        sendOk(res, service.saveStudySet(body as unknown as PracticeV3SaveStudySetInput));
+        sendSuccess(res, service.saveStudySet(body as unknown as PracticeV3SaveStudySetInput));
         return true;
       }
 
       if (method === 'POST' && subpath === '/reviews/manage') {
         const body = await readJsonBody(req, DEFAULT_JSON_LIMIT_BYTES);
         if (!body) return true;
-        sendOk(res, service.manageReview(body as unknown as PracticeV3ManageReviewInput));
+        sendSuccess(res, service.manageReview(body as unknown as PracticeV3ManageReviewInput));
         return true;
       }
 
       if (method === 'GET' && subpath === '/analytics') {
-        sendOk(res, service.getAnalytics(parseAnalyticsFilter(url)));
+        sendSuccess(res, service.getAnalytics(parseAnalyticsFilter(url)));
         return true;
       }
 
       if (method === 'GET' && subpath === '/preferences') {
-        sendOk(res, service.getPreferences());
+        sendSuccess(res, service.getPreferences());
         return true;
       }
 
       if (method === 'POST' && subpath === '/preferences') {
         const body = await readJsonBody(req, DEFAULT_JSON_LIMIT_BYTES);
         if (!body) return true;
-        sendOk(res, service.savePreferences(body as unknown as PracticeV3SavePreferencesInput));
+        sendSuccess(
+          res,
+          service.savePreferences(body as unknown as PracticeV3SavePreferencesInput)
+        );
         return true;
       }
 

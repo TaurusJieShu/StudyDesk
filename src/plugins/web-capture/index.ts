@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { buildPlaybackRateWatcher } from './playbackRate';
 import fs from 'node:fs';
 import type http from 'node:http';
 import type { PluginKernelContext, StudyDeskPlugin } from '../../core/contracts';
@@ -1480,25 +1481,12 @@ function setRateScript(rate: number): string {
     const v = __sdPickVideo();
     if (!v) return { ok: false, error: '没有找到视频播放器' };
     try {
-      v.playbackRate = ${JSON.stringify(rate)};
+      if (window.__studydeskRateController) window.__studydeskRateController.set(${JSON.stringify(rate)});
+      else { v.defaultPlaybackRate = ${JSON.stringify(rate)}; v.playbackRate = ${JSON.stringify(rate)}; }
     } catch (err) {
       return { ok: false, error: String((err && err.message) || err) };
     }
-    return { ok: true, rate: Number(v.playbackRate) || ${JSON.stringify(rate)} };
-  })()`;
-}
-
-function stepRateScript(rate: number): string {
-  return `(() => {
-    ${VIDEO_PICKER_FN}
-    const v = __sdPickVideo();
-    if (!v) return { ok: false, error: '没有找到视频播放器' };
-    try {
-      v.playbackRate = ${JSON.stringify(rate)};
-    } catch (err) {
-      return { ok: false, error: String((err && err.message) || err) };
-    }
-    return { ok: true, rate: Number(v.playbackRate) || ${JSON.stringify(rate)} };
+    return { ok: true, rate: Number(v.playbackRate) };
   })()`;
 }
 
@@ -2104,6 +2092,8 @@ class WebCapturePluginImpl implements WebCapturePlugin {
   private ctx: PluginKernelContext | null = null;
   private attachedWc: WebContentsLike | null = null;
   private nav: BrowserNavState = { ...EMPTY_BROWSER_NAV };
+  private targetPlaybackRate: number | null = null;
+  private rateNavigationGuardUntil = 0;
   private zoomFactor = COURSE_ZOOM_DEFAULT;
   private theaterActive = false;
   private lastSeenAt: string | null = null;
@@ -2137,6 +2127,7 @@ class WebCapturePluginImpl implements WebCapturePlugin {
     this.attachedWc = wc;
     try {
       wc.on('did-start-loading', () => {
+        this.rateNavigationGuardUntil = Date.now() + 2000;
         this.nav = { ...this.nav, loading: true };
         this.emitInputState({ editable: false, composing: false, known: false });
         this.notify();
@@ -2158,8 +2149,10 @@ class WebCapturePluginImpl implements WebCapturePlugin {
         this.refreshNavState();
       });
       wc.on('did-navigate-in-page', () => {
+        this.rateNavigationGuardUntil = Date.now() + 2000;
         this.refreshNavState();
         void this.syncTheaterState();
+        void this.installPlaybackRateWatcher(true);
       });
       wc.on('page-title-updated', () => {
         this.refreshNavState();
@@ -2394,9 +2387,12 @@ class WebCapturePluginImpl implements WebCapturePlugin {
           if (!result || result.ok !== true) {
             return { ok: false, error: stringField(result, 'error') ?? '没有找到视频播放器' };
           }
-          this.nav = { ...this.nav, playbackRate: rate };
+          this.targetPlaybackRate = rate;
+          const actual = Number(result.rate);
+          if (Number.isFinite(actual) && actual > 0)
+            this.nav = { ...this.nav, playbackRate: actual };
           this.notify();
-          return { ok: true, message: `${rate}x` };
+          return { ok: true, message: `${this.nav.playbackRate}x` };
         }
         case 'step-rate': {
           const delta = Number(command.delta);
@@ -2405,13 +2401,16 @@ class WebCapturePluginImpl implements WebCapturePlugin {
           }
           const current = Number(this.nav.playbackRate);
           const next = stepShortcutRate(current, delta);
-          const result = asRecord(await this.execScript(wc, stepRateScript(next), true));
+          const result = asRecord(await this.execScript(wc, setRateScript(next), true));
           if (!result || result.ok !== true) {
             return { ok: false, error: stringField(result, 'error') ?? '没有找到视频播放器' };
           }
-          this.nav = { ...this.nav, playbackRate: next };
+          this.targetPlaybackRate = next;
+          const actual = Number(result.rate);
+          if (Number.isFinite(actual) && actual > 0)
+            this.nav = { ...this.nav, playbackRate: actual };
           this.notify();
-          return { ok: true, message: `播放倍速 ${next}x` };
+          return { ok: true, message: `播放倍速 ${this.nav.playbackRate}x` };
         }
         case 'set-output-muted':
         case 'toggle-output-mute': {
@@ -2654,6 +2653,7 @@ class WebCapturePluginImpl implements WebCapturePlugin {
   }
 
   private async afterPageLoad(): Promise<void> {
+    await this.installPlaybackRateWatcher();
     await this.installInputWatcher();
     await this.installVideoShortcuts();
     await this.syncTheaterState();
@@ -2672,6 +2672,28 @@ class WebCapturePluginImpl implements WebCapturePlugin {
   private handleConsoleMessage(args: readonly unknown[]): void {
     const message = extractConsoleMessage(args);
     if (!message) return;
+    if (message.startsWith('__STUDYDESK_RATE__')) {
+      try {
+        const data = JSON.parse(message.slice('__STUDYDESK_RATE__'.length));
+        const rate = Number(data.rate);
+        if (Number.isFinite(rate) && rate > 0) {
+          // During navigation/lesson loading, a site-triggered rate reset can still arrive
+          // tagged manual; never let it overwrite the cross-lesson desired target rate.
+          // Once loading has settled (or the short guard window passes), genuine user
+          // changes in the native player — including back to 1x — persist normally.
+          const inNavigationLoadingGuard =
+            this.nav.loading && Date.now() < this.rateNavigationGuardUntil;
+          if (data.manual === true && !inNavigationLoadingGuard) this.targetPlaybackRate = rate;
+          if (rate !== this.nav.playbackRate) {
+            this.nav = { ...this.nav, playbackRate: rate };
+            this.notify();
+          }
+        }
+      } catch {
+        /* Ignore malformed page messages. */
+      }
+      return;
+    }
     const inputState = parseInputStateMessage(message);
     if (inputState) {
       this.emitInputState(inputState);
@@ -2691,6 +2713,7 @@ class WebCapturePluginImpl implements WebCapturePlugin {
 
   private handleShortcutMessage(message: ShortcutPageMessage): void {
     if (message.type === 'rate') {
+      this.targetPlaybackRate = message.rate;
       if (message.rate !== this.nav.playbackRate) {
         this.nav = { ...this.nav, playbackRate: message.rate };
         this.notify();
@@ -2703,6 +2726,22 @@ class WebCapturePluginImpl implements WebCapturePlugin {
     }
     if (message.command === 'toggle-theater') {
       void this.toggleTheaterViaShortcut();
+    }
+  }
+
+  private async installPlaybackRateWatcher(navigate = false): Promise<void> {
+    try {
+      const wc = this.currentWebContents();
+      if (!wc || !/^(https?:|file:)/i.test(this.safeUrl(wc))) return;
+      await withTimeout(
+        wc.executeJavaScript(
+          buildPlaybackRateWatcher(VIDEO_PICKER_FN, this.targetPlaybackRate, navigate),
+          false
+        ),
+        3000
+      );
+    } catch {
+      /* Navigation may replace the document while the script is installing. */
     }
   }
 

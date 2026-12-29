@@ -14,7 +14,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
-function setup(status = 'draft') {
+function setup(status = 'draft', active = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vault-security-'));
   roots.push(root);
   const p = (rel: string) => path.join(root, rel);
@@ -24,8 +24,8 @@ function setup(status = 'draft') {
   const protection = new VaultPublishLock({
     draftsDir,
     getTaskStatus: () => status,
-    getBoundTaskId: (rel) => getVaultBoundTaskId(root, rel),
-    hasPendingRun: () => false
+    hasActiveRun: () => active,
+    getBoundTaskId: (rel) => getVaultBoundTaskId(root, rel)
   });
   const relPathMigration = new VaultRelPathMigration(p('db.sqlite'));
   const assetMigrator = {
@@ -156,7 +156,7 @@ it('allows creation and moves with an unrelated completed intent', async () => {
   ).toBe(true);
 });
 it('blocks actual reserved paths and ancestors', async () => {
-  const { p, protection, workspace } = setup();
+  const { p, protection, workspace } = setup('draft', true);
   intent(p, 'notes/B/sub/reserved.md');
   expect(protection.inspectReservedTarget('notes/B/sub/reserved.md').locked).toBe(true);
   expect(protection.inspectReservedTarget('notes/B/sub').locked).toBe(true);
@@ -170,7 +170,7 @@ it('blocks actual reserved paths and ancestors', async () => {
   });
   expect(move.ok && move.allowed).toBe(false);
 });
-it('locks an existing file when binding reads fail', () => {
+it('does not lock an existing file when binding reads fail', () => {
   const { p, protection } = setup('distilled');
   fs.writeFileSync(p('notes/A/existing.md'), 'text');
   intent(p, 'notes/B/other.md');
@@ -186,9 +186,9 @@ it('locks an existing file when binding reads fail', () => {
     }
     return (original as (...args: unknown[]) => unknown)(file, ...args);
   }) as typeof fs.readFileSync);
-  expect(protection.inspectPathProtection('notes/A/existing.md')).toMatchObject({
-    locked: true,
-    state: 'pending_run'
+  expect(protection.inspectPathProtection('notes/A/existing.md')).toEqual({
+    locked: false,
+    state: 'none'
   });
 });
 it('permits internal literal wiki links and task checkboxes', async () => {

@@ -5,6 +5,7 @@ import {
 import { PNG } from 'pngjs';
 import type { SceneSensitivity, WebDistillDetectionMode } from '../../shared/tasks';
 import { clampPlaybackRate } from './timelineAudio';
+import { clampUnit, type FrameFeatures } from './framePool';
 
 /**
  * Lightweight, dependency-free (pngjs only) video frame-jump detector.
@@ -35,8 +36,14 @@ export const PIP_X_RATIO = 0.72;
 export const PIP_Y_RATIO = 0.65;
 export const PIP_WEIGHT = 0.2;
 export const SUBTITLE_BAND_RATIO = 0.18;
+export const PORTRAIT_SUBTITLE_BAND_RATIO = 0.25;
 export const SUBTITLE_WEIGHT = 0.12;
 export const CENTER_REGION_WEIGHT = 0.15;
+export const MIN_DHASH_VALID_BITS = 32;
+export const STRUCTURAL_EDGE_FACTOR = 2;
+export const STRUCTURAL_GAIN_SATURATION = 0.04;
+/** Candidate edges below this fraction of the valid area are probe noise. */
+export const STRUCTURAL_MIN_CANDIDATE_FRACTION = 0.0025;
 export const LOW_MOTION_BACKOFF_FACTOR = 1.5;
 export const MAX_LOW_MOTION_STREAK = 3;
 
@@ -55,6 +62,47 @@ const MAX_SAMPLE_COLS = 160;
 const MAX_SAMPLE_ROWS = 90;
 const DHASH_COLS = 9;
 const DHASH_ROWS = 8;
+const FULL_DHASH_MASK = (1n << 64n) - 1n;
+const ROW_CHANGE_MEMORY = 3;
+const ROW_CHANGE_MIN_MEAN = 2.5;
+
+export interface SubtitleBandInput {
+  width: number;
+  height: number;
+  videoWidth?: number | null;
+  videoHeight?: number | null;
+  /** Explicit viewport fallback cannot prove the embedded video bounds. */
+  viewportFallback?: boolean;
+  contentProfile?: DistillContentPresetId;
+  subtitleMaskEnabled?: boolean;
+}
+
+/**
+ * Choose the subtitle-band height from effective video geometry. Portrait
+ * videos use the lower quarter; an explicit viewport fallback and code_demo
+ * keep the conservative/no-mask behavior.
+ */
+export function resolveSubtitleBandRatio(input: SubtitleBandInput): number {
+  if (input.contentProfile === 'code_demo' || input.subtitleMaskEnabled === false) return 0;
+  const hasExplicitVideo =
+    typeof input.videoWidth === 'number' &&
+    Number.isFinite(input.videoWidth) &&
+    input.videoWidth > 0 &&
+    typeof input.videoHeight === 'number' &&
+    Number.isFinite(input.videoHeight) &&
+    input.videoHeight > 0;
+  const effectiveWidth = hasExplicitVideo ? input.videoWidth! : input.width;
+  const effectiveHeight = hasExplicitVideo ? input.videoHeight! : input.height;
+  if (
+    input.viewportFallback !== true &&
+    Number.isFinite(effectiveWidth) &&
+    Number.isFinite(effectiveHeight) &&
+    effectiveHeight > effectiveWidth
+  ) {
+    return PORTRAIT_SUBTITLE_BAND_RATIO;
+  }
+  return SUBTITLE_BAND_RATIO;
+}
 
 export interface SceneThresholds {
   madThreshold: number;
@@ -71,6 +119,10 @@ export const SENSITIVITY_PRESETS: Record<SceneSensitivity, SceneThresholds> = {
 export interface VisualSignature {
   width: number;
   height: number;
+  /** Effective video content geometry when it differs from the screenshot. */
+  videoWidth?: number;
+  videoHeight?: number;
+  subtitleBandRatio?: number;
   /** 32×18 row-major grayscale luma grid (0..255), 576 entries. */
   luma: Uint8Array;
   /** 6×4 macroblock luma means (24 entries, row-major). */
@@ -79,6 +131,10 @@ export interface VisualSignature {
   blockVariances: Float32Array;
   /** 64-bit horizontal gradient difference hash (8 rows × 8 comparisons). */
   dHash: bigint;
+  /** Mask of usable dHash bits (unmasked signatures use all 64 bits). */
+  dHashMask?: bigint;
+  /** Per-row change summaries retained by the detector after this probe. */
+  rowChangeSummary?: ReadonlyArray<number>;
 }
 
 export interface FrameJumpMetrics {
@@ -118,6 +174,8 @@ export interface FrameJumpContext {
   pipMaskEnabled?: boolean;
   /** Down-weight the bottom 15–20% subtitle band for scrolling captions. */
   subtitleMaskEnabled?: boolean;
+  /** Bottom band height; defaults to 18% landscape / 25% portrait. */
+  subtitleBandRatio?: number;
   /** Down-weight the central 2×2 macroblocks for talking-head motion. */
   centerMaskEnabled?: boolean;
   subtitleRegionWeight?: number;
@@ -147,6 +205,11 @@ export interface FrameJumpContext {
   capturedFrames?: ReadonlyArray<CapturedFrameReference>;
   /** Tolerance in video seconds for considering a rewound position an already-captured revisit (default 4.0s). */
   revisitWindowSeconds?: number;
+  /**
+   * Recent 3-probe row-change summaries (one score per luma row). Supplied by
+   * the capture loop after `updateRowChangeMemory`.
+   */
+  rowChangeSummary?: ReadonlyArray<number>;
 }
 
 export interface FrameJumpDecision {
@@ -154,6 +217,8 @@ export interface FrameJumpDecision {
   reason: FrameJumpReason;
   metrics: FrameJumpMetrics | null;
   thresholds: SceneThresholds;
+  /** Row history computed for this probe, even when the decision is a skip. */
+  rowChangeSummary?: number[];
 }
 
 const CELL_BLOCKS = (() => {
@@ -185,6 +250,59 @@ export function isPipCell(gx: number, gy: number): boolean {
 /** Bottom subtitle band: lower 15–20% of the frame. */
 export function isSubtitleCell(gy: number): boolean {
   return (gy + 0.5) / LUMA_ROWS >= 1 - SUBTITLE_BAND_RATIO;
+}
+
+/** Geometry-aware subtitle cell test, preserving the 18% default when omitted. */
+export function isSubtitleCellAtRatio(gy: number, ratio = SUBTITLE_BAND_RATIO): boolean {
+  if (!(ratio > 0)) return false;
+  return (gy + 0.5) / LUMA_ROWS >= 1 - Math.min(0.5, ratio);
+}
+
+/** Subtitle row inclusion under an effective crop, mapped to the 32×18 grid. */
+function isSubtitleCellForSignature(
+  gy: number,
+  signature: VisualSignature,
+  bandRatioOverride?: number
+): boolean {
+  const ratio =
+    typeof signature.subtitleBandRatio === 'number'
+      ? signature.subtitleBandRatio
+      : (bandRatioOverride ?? SUBTITLE_BAND_RATIO);
+  if (!(ratio > 0)) return false;
+  const videoHeight =
+    typeof signature.videoHeight === 'number' && signature.videoHeight > 0
+      ? signature.videoHeight
+      : signature.height;
+  const videoWidth =
+    typeof signature.videoWidth === 'number' && signature.videoWidth > 0
+      ? signature.videoWidth
+      : signature.width;
+  if (!(signature.height > 0) || !(signature.width > 0)) return false;
+  // The screenshot can contain letterboxing. Compute the subtitle boundary in
+  // normalized image rows using the effective video aspect only when it fits.
+  const videoAspect = videoWidth / videoHeight;
+  const imageAspect = signature.width / signature.height;
+  let top = 0;
+  let bottom = 1;
+  const representsEffectiveVideo =
+    Math.abs(videoAspect - imageAspect) <= 0.02 ||
+    signature.width <= LUMA_COLS ||
+    signature.height <= LUMA_ROWS;
+  if (!representsEffectiveVideo) {
+    if (videoAspect < imageAspect) {
+      const rendered = imageAspect / videoAspect;
+      top = (1 - 1 / rendered) / 2;
+      bottom = 1 - top;
+    } else {
+      const rendered = videoAspect / imageAspect;
+      top = (1 - rendered) / 2;
+      bottom = 1 + top;
+    }
+  }
+  const y = (gy + 0.5) / LUMA_ROWS;
+  if (y < top || y > bottom) return false;
+  const local = (y - top) / Math.max(1e-9, bottom - top);
+  return local >= 1 - Math.min(0.5, ratio);
 }
 
 function isPipBlock(block: number): boolean {
@@ -221,7 +339,19 @@ function lumaAt(data: Buffer, offset: number): number {
  * with a stride bounded to ~160×90 probes, so a 1080p frame never loops over
  * every pixel.
  */
-export function extractVisualSignature(png: Buffer): VisualSignature | null {
+export interface ExtractVisualSignatureOptions {
+  videoWidth?: number | null;
+  videoHeight?: number | null;
+  viewportFallback?: boolean;
+  contentProfile?: DistillContentPresetId;
+  subtitleMaskEnabled?: boolean;
+  subtitleBandRatio?: number;
+}
+
+export function extractVisualSignature(
+  png: Buffer,
+  options: ExtractVisualSignatureOptions = {}
+): VisualSignature | null {
   let image: PNG;
   try {
     image = PNG.sync.read(png);
@@ -290,9 +420,39 @@ export function extractVisualSignature(png: Buffer): VisualSignature | null {
     blockVariances[block] = Math.max(0, (blockSquareSums[block] ?? 0) / count - mean * mean);
   }
 
+  const bandRatio =
+    typeof options.subtitleBandRatio === 'number' && Number.isFinite(options.subtitleBandRatio)
+      ? Math.max(0, Math.min(0.5, options.subtitleBandRatio))
+      : resolveSubtitleBandRatio({
+          width,
+          height,
+          videoWidth: options.videoWidth ?? null,
+          videoHeight: options.videoHeight ?? null,
+          viewportFallback: options.viewportFallback,
+          contentProfile: options.contentProfile,
+          subtitleMaskEnabled: options.subtitleMaskEnabled
+        });
+  const result: VisualSignature = {
+    width,
+    height,
+    ...(typeof options.videoWidth === 'number' && options.videoWidth > 0
+      ? { videoWidth: options.videoWidth }
+      : {}),
+    ...(typeof options.videoHeight === 'number' && options.videoHeight > 0
+      ? { videoHeight: options.videoHeight }
+      : {}),
+    subtitleBandRatio: bandRatio,
+    luma,
+    blockMeans,
+    blockVariances,
+    dHash: 0n,
+    dHashMask: FULL_DHASH_MASK
+  };
+
   const thumbSums = new Float64Array(DHASH_COLS * DHASH_ROWS);
   const thumbCounts = new Uint32Array(DHASH_COLS * DHASH_ROWS);
   for (let gy = 0; gy < LUMA_ROWS; gy += 1) {
+    if (isSubtitleCellForSignature(gy, result, bandRatio)) continue;
     const ty = Math.min(DHASH_ROWS - 1, Math.floor((gy * DHASH_ROWS) / LUMA_ROWS));
     for (let gx = 0; gx < LUMA_COLS; gx += 1) {
       const tx = Math.min(DHASH_COLS - 1, Math.floor((gx * DHASH_COLS) / LUMA_COLS));
@@ -302,11 +462,17 @@ export function extractVisualSignature(png: Buffer): VisualSignature | null {
     }
   }
   let dHash = 0n;
+  const rowBitMasks = new Array<bigint>(DHASH_ROWS).fill(0n);
   let bit = 0n;
   for (let ty = 0; ty < DHASH_ROWS; ty += 1) {
     for (let tx = 0; tx < DHASH_COLS - 1; tx += 1) {
       const leftCell = ty * DHASH_COLS + tx;
       const rightCell = leftCell + 1;
+      if ((thumbCounts[leftCell] ?? 0) === 0 || (thumbCounts[rightCell] ?? 0) === 0) {
+        bit += 1n;
+        continue;
+      }
+      rowBitMasks[ty] = (rowBitMasks[ty] ?? 0n) | (1n << bit);
       const left = (thumbSums[leftCell] ?? 0) / Math.max(1, thumbCounts[leftCell] ?? 0);
       const right = (thumbSums[rightCell] ?? 0) / Math.max(1, thumbCounts[rightCell] ?? 0);
       if (left > right) dHash |= 1n << bit;
@@ -314,7 +480,637 @@ export function extractVisualSignature(png: Buffer): VisualSignature | null {
     }
   }
 
-  return { width, height, luma, blockMeans, blockVariances, dHash };
+  let dHashMask = 0n;
+  for (const rowMask of rowBitMasks) dHashMask |= rowMask;
+  result.dHash = dHash;
+  result.dHashMask = dHashMask;
+  return result;
+}
+
+export function maskedDHashDistance(left: VisualSignature, right: VisualSignature): number {
+  const mask = (left.dHashMask ?? FULL_DHASH_MASK) & (right.dHashMask ?? FULL_DHASH_MASK);
+  if (mask === 0n) return 0;
+  let validBits = 0;
+  let remainingMask = mask;
+  while (remainingMask !== 0n) {
+    remainingMask &= remainingMask - 1n;
+    validBits += 1;
+  }
+  if (validBits < MIN_DHASH_VALID_BITS) return 0;
+  const xor = (left.dHash ^ right.dHash) & mask;
+  const distance = (64 * popcount64(xor)) / validBits;
+  return Math.max(0, Math.min(64, distance));
+}
+
+function rowChangeDispersion(
+  prev: VisualSignature,
+  next: VisualSignature,
+  gy: number
+): { mean: number; dispersion: number; changedColumns: number } | null {
+  let sum = 0;
+  let cells = 0;
+  const perBlock = new Float64Array(BLOCK_COLS);
+  const perBlockCells = new Uint32Array(BLOCK_COLS);
+  for (let gx = 0; gx < LUMA_COLS; gx += 1) {
+    const index = gy * LUMA_COLS + gx;
+    const diff = Math.abs((prev.luma[index] ?? 0) - (next.luma[index] ?? 0));
+    if (!Number.isFinite(diff)) return null;
+    sum += diff;
+    cells += 1;
+    const blockCol = Math.min(BLOCK_COLS - 1, Math.floor((gx * BLOCK_COLS) / LUMA_COLS));
+    perBlock[blockCol] = (perBlock[blockCol] ?? 0) + diff;
+    perBlockCells[blockCol] = (perBlockCells[blockCol] ?? 0) + 1;
+  }
+  if (cells === 0) return null;
+  let changedColumns = 0;
+  for (let col = 0; col < BLOCK_COLS; col += 1) {
+    const columnMean = (perBlock[col] ?? 0) / Math.max(1, perBlockCells[col] ?? 0);
+    if (columnMean >= ROW_CHANGE_MIN_MEAN) changedColumns += 1;
+  }
+  const mean = sum / cells;
+  let variance = 0;
+  for (let gx = 0; gx < LUMA_COLS; gx += 1) {
+    const index = gy * LUMA_COLS + gx;
+    const diff = Math.abs((prev.luma[index] ?? 0) - (next.luma[index] ?? 0));
+    variance += (diff - mean) * (diff - mean);
+  }
+  variance /= cells;
+  return { mean: sum / cells, dispersion: Math.sqrt(variance), changedColumns };
+}
+
+/**
+ * Recent valid probe summaries plus the derived per-row down-weight scores.
+ * Keeping the two shapes separate prevents a single 18-row summary from being
+ * mistaken for three independent probes.
+ */
+export interface RowChangeMemory {
+  probes: ReadonlyArray<ReadonlyArray<number>>;
+  summary: ReadonlyArray<number>;
+}
+
+export const EMPTY_ROW_CHANGE_MEMORY: RowChangeMemory = { probes: [], summary: [] };
+
+/**
+ * Update the three-probe row history. A top/subtitle-like row is down-weighted
+ * only when the same row moves across ≥3 macroblock columns for at least two
+ * of three probes and the change is concentrated in the strip.
+ */
+export function updateRowChangeMemory(
+  memory: RowChangeMemory | undefined,
+  prev: VisualSignature,
+  next: VisualSignature,
+  options: {
+    subtitleBandRatio?: number;
+    outsideCalmThreshold?: number;
+    topRowLimit?: number;
+  } = {}
+): RowChangeMemory {
+  const subtitleRatio =
+    options.subtitleBandRatio ??
+    next.subtitleBandRatio ??
+    prev.subtitleBandRatio ??
+    SUBTITLE_BAND_RATIO;
+  const outsideCalmThreshold = options.outsideCalmThreshold ?? 6;
+  const topRowLimit = options.topRowLimit ?? Math.min(4, LUMA_ROWS);
+  const prior = (memory?.probes ?? []).slice(-ROW_CHANGE_MEMORY).map((probe) => probe.slice());
+  const rowScores: number[] = [];
+  let outsideSum = 0;
+  let outsideCells = 0;
+  for (let gy = 0; gy < LUMA_ROWS; gy += 1) {
+    if (isSubtitleCellForSignature(gy, next, subtitleRatio)) continue;
+    for (let gx = 0; gx < LUMA_COLS; gx += 1) {
+      const index = gy * LUMA_COLS + gx;
+      outsideSum += Math.abs((prev.luma[index] ?? 0) - (next.luma[index] ?? 0));
+      outsideCells += 1;
+    }
+  }
+  const outsideMean = outsideCells > 0 ? outsideSum / outsideCells : 0;
+  for (let gy = 0; gy < LUMA_ROWS; gy += 1) {
+    const summary = rowChangeDispersion(prev, next, gy);
+    if (!summary) {
+      rowScores.push(0);
+      continue;
+    }
+    const inSubtitleBand = isSubtitleCellForSignature(gy, next, subtitleRatio);
+    const inTopStrip = gy < topRowLimit;
+    const suspicious =
+      (inSubtitleBand || inTopStrip) &&
+      summary.mean >= ROW_CHANGE_MIN_MEAN &&
+      summary.changedColumns >= 3 &&
+      (outsideCells === 0 || outsideMean <= Math.max(outsideCalmThreshold * 2.5, 5));
+    rowScores.push(suspicious ? Math.min(1, summary.dispersion / 2.5) : 0);
+  }
+  prior.push(rowScores);
+  while (prior.length > ROW_CHANGE_MEMORY) prior.shift();
+  const combined = new Array<number>(LUMA_ROWS).fill(0);
+  for (let gy = 0; gy < LUMA_ROWS; gy += 1) {
+    let hits = 0;
+    let score = 0;
+    for (const rows of prior) {
+      const value = Math.max(0, Math.min(1, rows[gy] ?? 0));
+      if (value > 0) hits += 1;
+      score = Math.max(score, value);
+    }
+    combined[gy] = hits >= 2 ? Math.max(0, Math.min(1, score)) : 0;
+  }
+  return { probes: prior, summary: combined };
+}
+
+/** One-line, zero-OCR structural feature extraction for 160×90-ish gray images. */
+export interface ExtractFrameStructuralFeaturesInput {
+  /** Optional PNG; decoded exactly once here if no gray image is supplied. */
+  png?: Buffer | null;
+  /** Optional gray image (row-major, 0..255), preferably around 160×90. */
+  gray?: Uint8Array | null;
+  grayWidth?: number;
+  grayHeight?: number;
+  /** Effective subtitle/video geometry for masking. */
+  width?: number;
+  height?: number;
+  videoWidth?: number | null;
+  videoHeight?: number | null;
+  subtitleBandRatio?: number;
+  contentProfile?: DistillContentPresetId;
+  subtitleMaskEnabled?: boolean;
+  /** Structural edge threshold; presets normally pass blockMadThreshold. */
+  edgeThreshold?: number;
+  prevGray?: Uint8Array | null;
+  prevFeatures?: FrameFeatures | null;
+  /** Threshold normalizers for `change`, normally the active preset values. */
+  madThreshold?: number;
+  blockThreshold?: number;
+  dHashThreshold?: number;
+}
+
+export interface FrameStructuralFeatures extends FrameFeatures {
+  /** Number of flagged edge pixels in the non-subtitle area. */
+  edgePixels: number;
+  /** Non-subtitle valid pixel count. */
+  validPixels: number;
+  /** Flagged new edge pixels relative to `prevGray`. */
+  newEdgePixels: number;
+  /** New-edge bitmap from this probe; useful for optional reprobe confirmation. */
+  persistentEdgeCandidateMask: Uint8Array;
+  /** Probed image dimensions. */
+  width: number;
+  height: number;
+  subtitleBandRatio: number;
+  /** Downscaled gray probe (row-major) reused by the next comparison. */
+  gray: Uint8Array;
+  grayWidth: number;
+  grayHeight: number;
+}
+
+interface GrayFrame {
+  width: number;
+  height: number;
+  data: Uint8Array;
+}
+
+function grayFromPng(png: Buffer): GrayFrame | null {
+  let image: PNG;
+  try {
+    image = PNG.sync.read(png);
+  } catch {
+    return null;
+  }
+  if (!(image.width > 0 && image.height > 0)) return null;
+  const gray = new Uint8Array(image.width * image.height);
+  for (let index = 0; index < gray.length; index += 1) {
+    const offset = index * 4;
+    const alpha = (image.data[offset + 3] ?? 255) / 255;
+    const luma =
+      0.299 * (image.data[offset] ?? 0) +
+      0.587 * (image.data[offset + 1] ?? 0) +
+      0.114 * (image.data[offset + 2] ?? 0);
+    gray[index] = Math.max(0, Math.min(255, Math.round(luma * alpha + 255 * (1 - alpha))));
+  }
+  return { width: image.width, height: image.height, data: gray };
+}
+
+function resizeGray(
+  source: Uint8Array,
+  sourceWidth: number,
+  sourceHeight: number,
+  targetWidth: number,
+  targetHeight: number
+): Uint8Array | null {
+  if (!(sourceWidth > 0 && sourceHeight > 0 && targetWidth > 0 && targetHeight > 0)) return null;
+  if (source.length < sourceWidth * sourceHeight) return null;
+  if (sourceWidth === targetWidth && sourceHeight === targetHeight) {
+    return source.slice(0, targetWidth * targetHeight);
+  }
+  const output = new Uint8Array(targetWidth * targetHeight);
+  for (let y = 0; y < targetHeight; y += 1) {
+    const sourceY = Math.min(
+      sourceHeight - 1,
+      Math.floor(((y + 0.5) * sourceHeight) / targetHeight)
+    );
+    for (let x = 0; x < targetWidth; x += 1) {
+      const sourceX = Math.min(
+        sourceWidth - 1,
+        Math.floor(((x + 0.5) * sourceWidth) / targetWidth)
+      );
+      output[y * targetWidth + x] = source[sourceY * sourceWidth + sourceX] ?? 0;
+    }
+  }
+  return output;
+}
+
+interface StructuralGrid {
+  width: number;
+  height: number;
+  gray: Uint8Array;
+  gradient: Float32Array;
+  valid: Uint8Array;
+  bandRatio: number;
+  top: number;
+  bottom: number;
+}
+
+function structuralGrid(input: ExtractFrameStructuralFeaturesInput): StructuralGrid | null {
+  let gray: Uint8Array;
+  let width: number;
+  let height: number;
+  if (input.gray) {
+    width = Math.max(0, Math.floor(input.grayWidth ?? input.width ?? input.videoWidth ?? 0));
+    height = Math.max(0, Math.floor(input.grayHeight ?? input.height ?? input.videoHeight ?? 0));
+    if (!(width > 0 && height > 0) || input.gray.length < width * height) return null;
+    gray = input.gray;
+  } else if (input.png) {
+    const decoded = grayFromPng(input.png);
+    if (!decoded) return null;
+    width = decoded.width;
+    height = decoded.height;
+    gray = decoded.data;
+  } else {
+    return null;
+  }
+  const targetWidth = Math.max(
+    1,
+    Math.min(MAX_SAMPLE_COLS, Math.round(width * (90 / Math.max(1, height))))
+  );
+  const targetHeight = Math.max(
+    1,
+    Math.min(MAX_SAMPLE_ROWS, Math.round(height * (160 / Math.max(1, width))))
+  );
+  return makeStructuralGrid(gray, width, height, targetWidth, targetHeight, input);
+}
+
+function makeStructuralGrid(
+  gray: Uint8Array,
+  width: number,
+  height: number,
+  targetWidth: number,
+  targetHeight: number,
+  input: ExtractFrameStructuralFeaturesInput
+): StructuralGrid | null {
+  const resized = resizeGray(gray, width, height, targetWidth, targetHeight);
+  if (!resized) return null;
+  const screenshotWidth = input.width ?? width;
+  const screenshotHeight = input.height ?? height;
+  const videoWidth = input.videoWidth ?? null;
+  const videoHeight = input.videoHeight ?? null;
+  const bandRatio =
+    typeof input.subtitleBandRatio === 'number' && Number.isFinite(input.subtitleBandRatio)
+      ? Math.max(0, Math.min(0.5, input.subtitleBandRatio))
+      : resolveSubtitleBandRatio({
+          width: screenshotWidth,
+          height: screenshotHeight,
+          videoWidth,
+          videoHeight,
+          contentProfile: input.contentProfile,
+          subtitleMaskEnabled: input.subtitleMaskEnabled
+        });
+  const imageAspect = width / Math.max(1, height);
+  const effectiveWidth = videoWidth && videoWidth > 0 ? videoWidth : screenshotWidth;
+  const effectiveHeight = videoHeight && videoHeight > 0 ? videoHeight : screenshotHeight;
+  const videoAspect = effectiveWidth / Math.max(1, effectiveHeight);
+  let top = 0;
+  let bottom = 1;
+  if (Math.abs(videoAspect - imageAspect) > 0.02) {
+    if (videoAspect < imageAspect) {
+      const rendered = imageAspect / videoAspect;
+      top = (1 - 1 / rendered) / 2;
+      bottom = 1 - top;
+    } else {
+      const rendered = videoAspect / imageAspect;
+      top = (1 - rendered) / 2;
+      bottom = 1 + top;
+    }
+  }
+  const valid = new Uint8Array(targetWidth * targetHeight);
+  const gradient = new Float32Array(targetWidth * targetHeight);
+  for (let y = 0; y < targetHeight; y += 1) {
+    const normalizedY = (y + 0.5) / targetHeight;
+    for (let x = 0; x < targetWidth; x += 1) {
+      const index = y * targetWidth + x;
+      const inVideo = normalizedY >= top && normalizedY <= bottom;
+      const localY = Math.max(0, Math.min(1, (normalizedY - top) / Math.max(1e-9, bottom - top)));
+      const inSubtitle = bandRatio > 0 && localY >= 1 - Math.min(0.5, bandRatio);
+      if (inVideo && !inSubtitle) valid[index] = 1;
+      if (x === 0 || y === 0) continue;
+      const left = resized[index - 1] ?? 0;
+      const up = resized[index - targetWidth] ?? 0;
+      const center = resized[index] ?? 0;
+      gradient[index] = Math.max(Math.abs(center - left), Math.abs(center - up));
+    }
+  }
+  return {
+    width: targetWidth,
+    height: targetHeight,
+    gray: resized,
+    gradient,
+    valid,
+    bandRatio,
+    top,
+    bottom
+  };
+}
+
+function buildEdgeMask(grid: StructuralGrid, threshold: number): Uint8Array {
+  const mask = new Uint8Array(grid.width * grid.height);
+  for (let index = 0; index < mask.length; index += 1) {
+    if (!grid.valid[index] || (grid.gradient[index] ?? 0) < threshold) continue;
+    mask[index] = 1;
+  }
+  return mask;
+}
+
+/** Scale structural thresholds to the normalized 160×90 probe grid. */
+function scaledThreshold(grid: StructuralGrid, baseThreshold: number): number {
+  const baseArea = MAX_SAMPLE_COLS * MAX_SAMPLE_ROWS;
+  return (
+    baseThreshold *
+    STRUCTURAL_EDGE_FACTOR *
+    Math.sqrt(baseArea / Math.max(1, grid.width * grid.height))
+  );
+}
+
+function edgeInNeighborhood(
+  width: number,
+  height: number,
+  gradient: Float32Array,
+  x: number,
+  y: number,
+  threshold: number
+): boolean {
+  for (let dy = -1; dy <= 1; dy += 1) {
+    const ny = y + dy;
+    if (ny < 0 || ny >= height) continue;
+    for (let dx = -1; dx <= 1; dx += 1) {
+      const nx = x + dx;
+      if (nx < 0 || nx >= width) continue;
+      if ((gradient[ny * width + nx] ?? 0) >= threshold) return true;
+    }
+  }
+  return false;
+}
+
+function computeChangeNormalizers(
+  prev: StructuralGrid,
+  next: StructuralGrid
+): { medianMad: number; blockRate: number } {
+  const pad = prev.width / BLOCK_COLS;
+  const rowPad = prev.height / BLOCK_ROWS;
+  const madList: number[] = [];
+  let movedBlocks = 0;
+  let validBlocks = 0;
+  for (let block = 0; block < BLOCK_COUNT; block += 1) {
+    const x0 = Math.floor((block % BLOCK_COLS) * pad);
+    const x1 = Math.floor(((block % BLOCK_COLS) + 1) * pad);
+    const y0 = Math.floor(Math.floor(block / BLOCK_COLS) * rowPad);
+    const y1 = Math.floor((Math.floor(block / BLOCK_COLS) + 1) * rowPad);
+    let total = 0;
+    let count = 0;
+    for (let y = y0; y < y1; y += 1) {
+      for (let x = x0; x < x1; x += 1) {
+        const index = y * next.width + x;
+        if (!next.valid[index] || !prev.valid[index]) continue;
+        total += Math.abs((next.gray[index] ?? 0) - (prev.gray[index] ?? 0));
+        count += 1;
+      }
+    }
+    if (count === 0) continue;
+    const mad = total / count;
+    madList.push(mad);
+    validBlocks += 1;
+    if (mad >= BLOCK_MAD_THRESHOLD) movedBlocks += 1;
+  }
+  madList.sort((left, right) => left - right);
+  const median =
+    madList.length === 0
+      ? 0
+      : madList.length % 2 === 1
+        ? (madList[Math.floor(madList.length / 2)] ?? 0)
+        : ((madList[madList.length / 2 - 1] ?? 0) + (madList[madList.length / 2] ?? 0)) / 2;
+  return { medianMad: median, blockRate: validBlocks > 0 ? movedBlocks / validBlocks : 0 };
+}
+
+function maskedHashDistanceFromGray(prev: StructuralGrid, next: StructuralGrid): number {
+  let validBits = 0;
+  let differing = 0;
+  for (let row = 0; row < DHASH_ROWS; row += 1) {
+    for (let column = 0; column < DHASH_COLS - 1; column += 1) {
+      let leftValid = false;
+      let rightValid = false;
+      let leftLuma = 0;
+      let rightLuma = 0;
+      let leftCount = 0;
+      let rightCount = 0;
+      for (let y = 0; y < next.height; y += 1) {
+        if (Math.min(DHASH_ROWS - 1, Math.floor((y * DHASH_ROWS) / next.height)) !== row) continue;
+        for (let x = 0; x < next.width; x += 1) {
+          const cellX = Math.min(DHASH_COLS - 1, Math.floor((x * DHASH_COLS) / next.width));
+          if (cellX !== column && cellX !== column + 1) continue;
+          const index = y * next.width + x;
+          if (!next.valid[index] || !prev.valid[index]) continue;
+          if (cellX === column) {
+            leftLuma += next.gray[index] ?? 0;
+            leftCount += 1;
+            leftValid = true;
+          } else {
+            rightLuma += next.gray[index] ?? 0;
+            rightCount += 1;
+            rightValid = true;
+          }
+        }
+      }
+      if (!leftValid || !rightValid || leftCount === 0 || rightCount === 0) continue;
+      validBits += 1;
+      let prevLeft = 0;
+      let prevRight = 0;
+      let prevLeftCount = 0;
+      let prevRightCount = 0;
+      for (let y = 0; y < prev.height; y += 1) {
+        if (Math.min(DHASH_ROWS - 1, Math.floor((y * DHASH_ROWS) / prev.height)) !== row) continue;
+        for (let x = 0; x < prev.width; x += 1) {
+          const cellX = Math.min(DHASH_COLS - 1, Math.floor((x * DHASH_COLS) / prev.width));
+          if (cellX !== column && cellX !== column + 1) continue;
+          const index = y * prev.width + x;
+          if (!prev.valid[index] || !next.valid[index]) continue;
+          if (cellX === column) {
+            prevLeft += prev.gray[index] ?? 0;
+            prevLeftCount += 1;
+          } else {
+            prevRight += prev.gray[index] ?? 0;
+            prevRightCount += 1;
+          }
+        }
+      }
+      if (prevLeftCount === 0 || prevRightCount === 0) continue;
+      const nextBit = leftLuma / leftCount > rightLuma / rightCount;
+      const prevBit = prevLeft / prevLeftCount > prevRight / prevRightCount;
+      if (nextBit !== prevBit) differing += 1;
+    }
+  }
+  return validBits >= MIN_DHASH_VALID_BITS ? (64 * differing) / validBits : 0;
+}
+
+function structuralMasks(
+  current: StructuralGrid,
+  previous: StructuralGrid | null,
+  threshold: number
+): { edgeMask: Uint8Array; newMask: Uint8Array; edgePixels: number; newEdgePixels: number } {
+  const edgeMask = buildEdgeMask(current, threshold);
+  const newMask = new Uint8Array(edgeMask.length);
+  let edgePixels = 0;
+  let newEdgePixels = 0;
+  for (let y = 0; y < current.height; y += 1) {
+    for (let x = 0; x < current.width; x += 1) {
+      const index = y * current.width + x;
+      if (!edgeMask[index]) continue;
+      edgePixels += 1;
+      if (!previous) continue;
+      const had =
+        previous.gradient[index] !== undefined &&
+        edgeInNeighborhood(
+          previous.width,
+          previous.height,
+          previous.gradient,
+          x,
+          y,
+          threshold * 0.5
+        );
+      if (!had) {
+        newMask[index] = 1;
+        newEdgePixels += 1;
+      }
+    }
+  }
+  return { edgeMask, newMask, edgePixels, newEdgePixels };
+}
+
+export function extractFrameStructuralFeatures(
+  input: ExtractFrameStructuralFeaturesInput
+): FrameStructuralFeatures | null {
+  const current = structuralGrid(input);
+  if (!current) return null;
+  const baseThreshold = Math.max(
+    1,
+    Number.isFinite(input.edgeThreshold) ? input.edgeThreshold! : 14
+  );
+  const edgeThreshold = scaledThreshold(current, baseThreshold);
+  let previous: StructuralGrid | null = null;
+  if (input.prevGray) {
+    previous = makeStructuralGrid(
+      input.prevGray,
+      input.grayWidth ?? input.width ?? input.videoWidth ?? current.width,
+      input.grayHeight ?? input.height ?? input.videoHeight ?? current.height,
+      current.width,
+      current.height,
+      input
+    );
+    if (previous) {
+      previous.valid.set(current.valid);
+      previous.bandRatio = current.bandRatio;
+      previous.top = current.top;
+      previous.bottom = current.bottom;
+    }
+  }
+  const masks = structuralMasks(current, previous, edgeThreshold);
+  let validPixels = 0;
+  let gradientSquareSum = 0;
+  let edgeGradientSquareSum = 0;
+  for (let index = 0; index < current.valid.length; index += 1) {
+    if (!current.valid[index]) continue;
+    validPixels += 1;
+    const gradient = current.gradient[index] ?? 0;
+    gradientSquareSum += gradient * gradient;
+    if (masks.edgeMask[index]) edgeGradientSquareSum += gradient * gradient;
+  }
+  if (validPixels === 0) return null;
+  const edges = clampUnit((4 * masks.edgePixels) / validPixels);
+  const clarity = clampUnit(
+    Math.sqrt(edgeGradientSquareSum / Math.max(1, masks.edgePixels)) / (4 * baseThreshold)
+  );
+  const medianData = computeChangeNormalizers(
+    previous ??
+      makeStructuralGrid(
+        input.gray ?? current.gray,
+        current.width,
+        current.height,
+        current.width,
+        current.height,
+        input
+      )!,
+    current
+  );
+  const hashDistance = previous ? maskedHashDistanceFromGray(previous, current) : 0;
+  const madNeeds = Math.max(1, input.madThreshold ?? 10.5);
+  const blockRatioNeeds = Math.max(1e-6, input.blockThreshold ?? 0.18);
+  const hashNeeds = Math.max(1, input.dHashThreshold ?? 10);
+  let change: number;
+  if (previous) {
+    const normalized = [
+      Math.max(0, medianData.medianMad / madNeeds),
+      Math.max(0, medianData.blockRate / blockRatioNeeds),
+      Math.max(0, hashDistance / hashNeeds)
+    ].sort((left, right) => left - right);
+    change = clampUnit(normalized[1] ?? 0);
+  } else if (input.prevFeatures) {
+    change = clampUnit(input.prevFeatures.change);
+  } else {
+    change = clampUnit(Math.max(0.15, edges * 0.5, clarity * 0.5));
+  }
+  void gradientSquareSum;
+  const persistentNewEdgePixels = masks.newEdgePixels;
+  const gain =
+    previous &&
+    validPixels > 0 &&
+    persistentNewEdgePixels >= validPixels * STRUCTURAL_MIN_CANDIDATE_FRACTION
+      ? clampUnit(persistentNewEdgePixels / validPixels / STRUCTURAL_GAIN_SATURATION)
+      : 0;
+  return {
+    change,
+    gain,
+    edges,
+    clarity,
+    edgePixels: masks.edgePixels,
+    validPixels,
+    newEdgePixels: persistentNewEdgePixels,
+    persistentEdgeCandidateMask: masks.newMask,
+    width: current.width,
+    height: current.height,
+    subtitleBandRatio: current.bandRatio,
+    gray: current.gray.slice(),
+    grayWidth: current.width,
+    grayHeight: current.height
+  };
+}
+
+export function computeRateAwarePollMs(basePollMs: number, playbackRate: number): number {
+  const base =
+    typeof basePollMs === 'number' && Number.isFinite(basePollMs) && basePollMs > 0
+      ? basePollMs
+      : 1500;
+  const rate = typeof playbackRate === 'number' && Number.isFinite(playbackRate) ? playbackRate : 1;
+  return Math.max(350, Math.round(base / Math.max(1, rate)));
+}
+
+export function computeShortReprobeDelayMs(playbackRate: number): number {
+  const rate = typeof playbackRate === 'number' && Number.isFinite(playbackRate) ? playbackRate : 1;
+  return Math.max(100, Math.min(400, Math.round(400 / Math.max(1, rate))));
 }
 
 export function compareVisualSignatures(
@@ -327,6 +1123,8 @@ export function compareVisualSignatures(
     subtitleRegionWeight?: number;
     centerRegionWeight?: number;
     blockMadThreshold?: number;
+    subtitleBandRatio?: number;
+    rowChangeSummary?: ReadonlyArray<number>;
   } = {}
 ): FrameJumpMetrics {
   const pipMaskEnabled = options.pipMaskEnabled !== false;
@@ -334,6 +1132,10 @@ export function compareVisualSignatures(
   const centerMaskEnabled = options.centerMaskEnabled === true;
   const subtitleWeight = Math.max(0, Math.min(1, options.subtitleRegionWeight ?? SUBTITLE_WEIGHT));
   const centerWeight = Math.max(0, Math.min(1, options.centerRegionWeight ?? CENTER_REGION_WEIGHT));
+  const subtitleRatio =
+    options.subtitleBandRatio ?? next.subtitleBandRatio ?? prev.subtitleBandRatio;
+  const rowChangeSummary =
+    options.rowChangeSummary ?? next.rowChangeSummary ?? prev.rowChangeSummary;
   let subtitleDiff = 0;
   let subtitleCells = 0;
   let mainDiff = 0;
@@ -345,7 +1147,7 @@ export function compareVisualSignatures(
   for (let index = 0; index < LUMA_CELLS; index += 1) {
     const diff = Math.abs((prev.luma[index] ?? 0) - (next.luma[index] ?? 0));
     const gy = Math.floor(index / LUMA_COLS);
-    if (isSubtitleCell(gy)) {
+    if (isSubtitleCellForSignature(gy, next, subtitleRatio)) {
       subtitleDiff += diff;
       subtitleCells += 1;
     } else {
@@ -365,7 +1167,11 @@ export function compareVisualSignatures(
   const mainMean = mainCells > 0 ? mainDiff / mainCells : 0;
   const centerMean = centerCells > 0 ? centerDiff / centerCells : 0;
   const outerMean = outerCells > 0 ? outerDiff / outerCells : 0;
-  const applySubtitleMask = subtitleMaskEnabled && subtitleMean > Math.max(2, mainMean * 1.6);
+  const applySubtitleMask =
+    subtitleMaskEnabled &&
+    subtitleRatio !== 0 &&
+    (subtitleMean > Math.max(2, mainMean * 1.6) ||
+      (rowChangeSummary?.some((value) => value >= 0.35) === true && subtitleMean >= 2));
   const applyCenterMask = centerMaskEnabled && centerMean > Math.max(2, outerMean * 1.4);
   const blockDiffSums = new Float64Array(BLOCK_COUNT);
   let weightedSum = 0;
@@ -377,7 +1183,12 @@ export function compareVisualSignatures(
     const gx = index % LUMA_COLS;
     let weight = 1;
     if (pipMaskEnabled && isPipCell(gx, gy)) weight = Math.min(weight, PIP_WEIGHT);
-    if (applySubtitleMask && isSubtitleCell(gy)) weight = Math.min(weight, subtitleWeight);
+    if (applySubtitleMask && isSubtitleCellForSignature(gy, next, subtitleRatio)) {
+      weight = Math.min(weight, subtitleWeight);
+    }
+    if (applySubtitleMask && rowChangeSummary && (rowChangeSummary[gy] ?? 0) >= 0.35) {
+      weight = Math.min(weight, Math.max(0.2, 1 - (rowChangeSummary[gy] ?? 0) * 0.8));
+    }
     if (applyCenterMask && isCenterFaceBlock(block)) weight = Math.min(weight, centerWeight);
     weightedSum += diff * weight;
     weightTotal += weight;
@@ -391,7 +1202,15 @@ export function compareVisualSignatures(
     if (pipMaskEnabled && isPipBlock(block)) continue;
     if (applySubtitleMask) {
       const row = Math.floor(block / BLOCK_COLS);
-      if ((row + 0.5) / BLOCK_ROWS >= 1 - SUBTITLE_BAND_RATIO) continue;
+      if (
+        isSubtitleCellForSignature(
+          Math.min(LUMA_ROWS - 1, Math.floor(((row + 0.5) / BLOCK_ROWS) * LUMA_ROWS)),
+          next,
+          subtitleRatio
+        )
+      ) {
+        continue;
+      }
     }
     if (applyCenterMask && isCenterFaceBlock(block)) continue;
     countBlocks += 1;
@@ -403,7 +1222,7 @@ export function compareVisualSignatures(
     weightedMad,
     changedBlocks,
     changedBlockRatio: countBlocks > 0 ? changedBlocks / countBlocks : 0,
-    dHashDistance: popcount64(prev.dHash ^ next.dHash)
+    dHashDistance: maskedDHashDistance(prev, next)
   };
 }
 
@@ -435,6 +1254,8 @@ export function isRevisitDuplicate(
     subtitleRegionWeight?: number;
     centerRegionWeight?: number;
     blockMadThreshold?: number;
+    subtitleBandRatio?: number;
+    rowChangeSummary?: ReadonlyArray<number>;
   } = {}
 ): boolean {
   return capturedFrames.some((frame) => {
@@ -520,13 +1341,19 @@ export function evaluateFrameJump(
     }
     return { action: 'capture', reason: 'first_frame', metrics: null, thresholds };
   }
+  const subtitleBandRatio =
+    context.subtitleBandRatio ?? next.subtitleBandRatio ?? prev.subtitleBandRatio;
+  const rowChangeSummary =
+    context.rowChangeSummary ?? next.rowChangeSummary ?? prev.rowChangeSummary;
   const metrics = compareVisualSignatures(prev, next, {
     pipMaskEnabled,
     subtitleMaskEnabled,
     centerMaskEnabled,
     subtitleRegionWeight: context.subtitleRegionWeight,
     centerRegionWeight: context.centerRegionWeight,
-    blockMadThreshold: context.blockMadThreshold ?? preset?.blockMadThreshold
+    blockMadThreshold: context.blockMadThreshold ?? preset?.blockMadThreshold,
+    subtitleBandRatio,
+    rowChangeSummary
   });
   if (settleBlocked) {
     return { action: 'skip', reason: 'seeking_settle_skip', metrics, thresholds };
@@ -562,7 +1389,9 @@ export function evaluateFrameJump(
         centerMaskEnabled,
         subtitleRegionWeight: context.subtitleRegionWeight,
         centerRegionWeight: context.centerRegionWeight,
-        blockMadThreshold: context.blockMadThreshold ?? preset?.blockMadThreshold
+        blockMadThreshold: context.blockMadThreshold ?? preset?.blockMadThreshold,
+        subtitleBandRatio,
+        rowChangeSummary
       }
     )
   ) {

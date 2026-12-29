@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import os from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { PNG } from 'pngjs';
 import { fileURLToPath } from 'node:url';
 
 /** Read and validate PNG chunk structure; optionally inflate/decode all image data. */
@@ -92,15 +95,94 @@ export function buildIcoBuffer(pngBuffers) {
   });
   return Buffer.concat([header, ...pngBuffers]);
 }
+export const WINDOWS_ICON_SIZES = [16, 24, 32, 48, 64, 128, 256];
+
+export function validateWindowsIco(ico) {
+  if (
+    ico.length < 6 ||
+    ico.readUInt16LE(0) !== 0 ||
+    ico.readUInt16LE(2) !== 1 ||
+    ico.readUInt16LE(4) !== WINDOWS_ICON_SIZES.length ||
+    ico.length < 6 + WINDOWS_ICON_SIZES.length * 16
+  )
+    throw new Error('Invalid seven-size ICO header');
+  const sizes = [];
+  for (let i = 0; i < WINDOWS_ICON_SIZES.length; i++) {
+    const at = 6 + i * 16,
+      width = ico[at] || 256,
+      height = ico[at + 1] || 256;
+    const length = ico.readUInt32LE(at + 8),
+      offset = ico.readUInt32LE(at + 12);
+    if (offset < 6 + WINDOWS_ICON_SIZES.length * 16 || offset + length > ico.length)
+      throw new Error('Invalid ICO entry');
+    const dims = readPngDimensions(ico.subarray(offset, offset + length), { strict: true });
+    if (dims.width !== width || dims.height !== height || width !== height)
+      throw new Error('Invalid ICO image dimensions');
+    sizes.push(width);
+  }
+  if (sizes.sort((a, b) => a - b).join(',') !== WINDOWS_ICON_SIZES.join(','))
+    throw new Error('ICO must contain all seven standard sizes');
+}
+
+// Area averaging gives stable, antialiased downsampling without platform tools.
+function resizePng(source, size) {
+  const image = PNG.sync.read(source);
+  const out = new PNG({ width: size, height: size });
+  for (let y = 0; y < size; y++)
+    for (let x = 0; x < size; x++) {
+      const x0 = (x * image.width) / size,
+        x1 = ((x + 1) * image.width) / size;
+      const y0 = (y * image.height) / size,
+        y1 = ((y + 1) * image.height) / size;
+      let weight = 0,
+        alpha = 0,
+        r = 0,
+        g = 0,
+        b = 0;
+      for (let sy = Math.floor(y0); sy < Math.ceil(y1); sy++)
+        for (let sx = Math.floor(x0); sx < Math.ceil(x1); sx++) {
+          const w =
+            (Math.min(x1, sx + 1) - Math.max(x0, sx)) * (Math.min(y1, sy + 1) - Math.max(y0, sy));
+          const i = (sy * image.width + sx) * 4,
+            a = image.data[i + 3] / 255;
+          weight += w;
+          alpha += w * a;
+          r += w * a * image.data[i];
+          g += w * a * image.data[i + 1];
+          b += w * a * image.data[i + 2];
+        }
+      const i = (y * size + x) * 4;
+      out.data[i] = alpha ? Math.round(r / alpha) : 0;
+      out.data[i + 1] = alpha ? Math.round(g / alpha) : 0;
+      out.data[i + 2] = alpha ? Math.round(b / alpha) : 0;
+      out.data[i + 3] = Math.round((alpha / weight) * 255);
+    }
+  return PNG.sync.write(out);
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-  const pngs = [16, 32, 48, 128].map((size) => {
-    const png = fs.readFileSync(path.join(root, 'extension', 'icons', `icon${size}.png`));
-    const dims = readPngDimensions(png, { strict: true });
-    if (dims.width !== size || dims.height !== size) {
-      throw new Error(`Icon ${size}.png must be ${size}x${size}`);
+  const iconDir = path.join(root, 'resources', 'icons');
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studydesk-win-icon-'));
+  try {
+    const master = path.join(tempDir, 'master.png');
+    let source;
+    if (process.platform === 'darwin') {
+      const result = spawnSync(
+        'sips',
+        ['-s', 'format', 'png', path.join(iconDir, 'studydesk-fox.svg'), '--out', master],
+        { timeout: 30000 }
+      );
+      if (result.status === 0 && fs.existsSync(master)) source = fs.readFileSync(master);
     }
-    return png;
-  });
-  fs.writeFileSync(path.join(root, 'resources', 'icons', 'StudyDesk.ico'), buildIcoBuffer(pngs));
+    const checkedIn = path.join(iconDir, 'StudyDesk-256.png');
+    source ??= fs.readFileSync(
+      fs.existsSync(checkedIn) ? checkedIn : path.join(root, 'extension', 'icons', 'icon128.png')
+    );
+    const pngs = WINDOWS_ICON_SIZES.map((size) => resizePng(source, size));
+    fs.writeFileSync(checkedIn, pngs.at(-1));
+    fs.writeFileSync(path.join(iconDir, 'StudyDesk.ico'), buildIcoBuffer(pngs));
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
 }

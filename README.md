@@ -12,7 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-blue?style=flat-square" alt="License: GPL-3.0-only" /></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20arm64-black?style=flat-square" alt="macOS 14+ arm64" />
   <img src="https://img.shields.io/badge/Windows-x64-0078D4?style=flat-square" alt="Windows x64" />
-  <img src="https://img.shields.io/badge/MCP-40%20tools-6f42c1?style=flat-square" alt="40 MCP tools" />
+  <img src="https://img.shields.io/badge/MCP-46%20core%20tools-6f42c1?style=flat-square" alt="46 core MCP tools" />
 </p>
 
 <p align="center"><strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a></p>
@@ -28,8 +28,30 @@ your own vault, captured material stays in the app data directory, and nothing
 is sent anywhere unless you explicitly configure a remote endpoint or invoke an
 optional external tool.
 
-Current release: **0.7.8**. See [CHANGELOG.md](CHANGELOG.md) for the full
+Current release: **0.7.9**. See [CHANGELOG.md](CHANGELOG.md) for the full
 history.
+
+## What's new in v0.7.9
+
+- **More resilient background distillation** — interrupted jobs resume from
+  their last checkpoint, a bounded priority pool balances coverage across the
+  video, and eight quick speed presets stay in sync when you switch courses.
+- **A stronger study desk** — six new local workbench MCP tools, real page and
+  part titles for web courses, ordered batch import, grouped and collapsible
+  lists, open-first primary actions, recursive folder import with structure,
+  visible failure reasons with `yt-dlp` preflight, and free-form project
+  filing and archiving.
+- **Frame value feedback loop** — optional, off-by-default soft marks for useful
+  and discarded frames keep the original image and support undo; when enabled,
+  two additional MCP tools make the 46-tool core surface a 48-tool surface.
+- **Mistake practice V3 and a faster interface** — 15 common practice-flow
+  fixes, a searchable grouped settings page, a four-state shortcut reference,
+  drag-resizable sidebars, a 360px thumbnail cache, smoother 60fps scrolling,
+  and a fully user-selected vault directory.
+- **A substantially better Windows build** — a Chinese NSIS installer with
+  custom location, shortcuts, uninstall entry, and launch-on-finish; the fox
+  ICO embedded in the installer and EXE; dynamic Windows title-bar clearance;
+  native font and scrollbar handling; and Node 24 compatibility.
 
 ## Why StudyDesk
 
@@ -44,7 +66,7 @@ history.
 - **Fast mistake practice** — quick multiple-choice drills, flexible tags, a
   fullscreen questioning flow, and a blackboard for reviewing batches of
   mistakes side by side.
-- **40-tool local MCP server** — connect Claude, Codex, or another external
+- **46-tool local MCP server** — connect Claude, Codex, or another external
   agent directly; the server needs no host Node.js when using a packaged build
   and never puts a token in your client configuration.
 
@@ -101,9 +123,9 @@ tags for mistakes, a fullscreen questioning state that keeps you in flow, and a
 blackboard where batches of mistakes can be compared and worked through side by
 side. Every attempt keeps an evidence chain back to the captured material.
 
-### 40-tool local MCP server
+### 46-tool local MCP server
 
-StudyDesk exposes 40 tools over a zero-token local stdio server:
+StudyDesk exposes 46 core tools over a zero-token local stdio server:
 
 - 14 VPM-compatible material-pack tools;
 - 7 note writeback and task tools;
@@ -111,7 +133,13 @@ StudyDesk exposes 40 tools over a zero-token local stdio server:
 - 4 learning tools for task coverage, flashcard summaries, due cards, and Anki
   export;
 - 14 `practice_*` tools for practice ingestion, papers, grading, issues, and
-  blackboard batches.
+  blackboard batches;
+- 6 local workbench tools for study projects and desk items.
+
+When **Settings → Local useful-frame sample library → Collect useful-frame
+samples** is enabled, two additional tools (`mark_frame_feedback` and
+`get_frame_feedback`) appear, bringing the surface to 48 tools. When the
+setting is off, those tools are hidden from `tools/list`.
 
 The launcher reads the receiver URL and pairing token from local
 `config.json`, so client configuration snippets never contain a secret. A
@@ -162,7 +190,7 @@ npm run package:win
 ## MCP quick start
 
 ```bash
-npm run mcp        # start the 40-tool MCP stdio server
+npm run mcp        # start the 46-core-tool MCP stdio server
 npm run mcp:check  # live self-check without printing secrets
 ```
 

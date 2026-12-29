@@ -18,7 +18,6 @@ export type {
   DeskArchiveProjectInput,
   DeskArchiveProjectResult,
   DeskBatchAddDetail,
-  DeskBatchAddInput,
   DeskBatchAddResult,
   DeskBatchEntryInput,
   DeskBatchEntryKind,
@@ -30,7 +29,6 @@ export type {
   DeskErrorResult,
   DeskHideItemInput,
   DeskHideItemResult,
-  DeskHomeClient,
   DeskIpcChannel,
   DeskItemActionResolution,
   DeskItemKind,
@@ -39,6 +37,7 @@ export type {
   DeskOpenSourceTarget,
   DeskPickLocalResult,
   DeskProjectColor,
+  DeskProjectSummary,
   DeskSaveProjectInput,
   DeskSaveProjectResult,
   DeskStartDistillResult,
@@ -48,8 +47,6 @@ export type {
   DeskVaultVideoListResult,
   DeskVaultVideoOption,
   DeskWindowBridge,
-  StudyDeskItem,
-  StudyDeskSnapshot,
   StudyDeskSnapshotCounts,
   StudyProject,
   StudyProjectProgress
@@ -109,3 +106,29 @@ export interface IntakeAnalysis {
   todoCount: number;
   invalidCount: number;
 }
+
+import type {
+  DeskHomeClient as BaseClient,
+  DeskBatchAddInput as BaseBatch,
+  StudyDeskItem as BaseItem,
+  StudyDeskSnapshot as BaseSnapshot,
+  DeskErrorResult
+} from '../../../../shared/studyDeskHomeContract';
+export type StudyDeskItem = BaseItem & {
+  relativeDir?: string | null;
+  linkedTaskError?: string | null;
+};
+export type StudyDeskSnapshot = Omit<BaseSnapshot, 'items'> & { items: StudyDeskItem[] };
+export type DeskBatchAddInput = BaseBatch & { newProjectName?: string | null };
+export type DeskHomeClient = Omit<BaseClient, 'pickLocal' | 'addBatch' | 'getSnapshot'> & {
+  getSnapshot(): Promise<StudyDeskSnapshot>;
+  pickLocal(options?: { mode?: 'files' | 'directory' }): ReturnType<BaseClient['pickLocal']>;
+  addBatch(input: DeskBatchAddInput): ReturnType<BaseClient['addBatch']>;
+  moveItems?(input: {
+    itemIds: string[];
+    projectId: string | null;
+  }): Promise<{ ok: true; moved: number } | DeskErrorResult>;
+  refreshTitle?(input: {
+    itemId: string;
+  }): Promise<{ ok: true; queued: boolean } | DeskErrorResult>;
+};

@@ -121,7 +121,7 @@
   border: 1px solid #ded8ce;
   box-shadow: 0 1px 0 #d2cbc0;
   color: #454039;
-  font-family: ui-monospace, monospace;
+  font-family: var(--font-mono);
 }
 .pipeline-body {
   display: flex;

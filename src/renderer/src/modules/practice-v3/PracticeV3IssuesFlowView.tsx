@@ -1,8 +1,14 @@
+import {
+  hasShortcutCommandModifier,
+  matchesShortcutEvent
+} from '../../../../shared/shortcutRegistry';
+import { useEffectiveShortcuts } from '../../features/shortcuts/effectiveShortcuts';
+import { PracticeV3Images } from './PracticeV3Images';
+import { desktopShortcutLabels } from '../../../../shared/shortcutLabels';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import {
   ISSUE_STATUS_LABELS_V3,
   QUESTION_TYPE_LABELS_V3,
-  answerImageSrc,
   excludedOptionCodes,
   formatElapsedSeconds,
   formatShortDate,
@@ -11,6 +17,7 @@ import {
   parseAnswerCodes,
   verdictLabel,
   type BlackboardBatchV3,
+  type BlackboardCardV3,
   type IssueWithContextV3,
   type PracticeV3IssueStatus,
   type PracticeV3ToastHandler
@@ -94,16 +101,61 @@ export interface IssuesFlowShortcutContext {
   editableTarget?: boolean;
 }
 
+export interface IssuesFlowShortcutOverrides {
+  resolve?: string | null;
+  pin?: string | null;
+  previous?: string | null;
+  next?: string | null;
+}
+
 export function resolveIssuesFlowShortcut(
-  context: IssuesFlowShortcutContext
+  context: IssuesFlowShortcutContext,
+  bindings?: IssuesFlowShortcutOverrides,
+  platform?: string
 ): IssuesFlowShortcutIntent {
-  if (context.composing) return null;
+  if (context.composing || context.repeat) return null;
+  const isEditable = Boolean(context.editableTarget);
+  const hit = (binding: string | null | undefined): boolean =>
+    Boolean(
+      binding &&
+        matchesShortcutEvent(
+          {
+            key: context.key,
+            metaKey: context.metaKey,
+            ctrlKey: context.ctrlKey,
+            altKey: context.altKey,
+            shiftKey: context.shiftKey,
+            repeat: context.repeat,
+            isComposing: context.composing
+          },
+          binding,
+          platform
+        )
+    );
+
+  if (bindings) {
+    if (isEditable) {
+      // Command semantics inside inputs: pin / previous / next are explicitly "not in
+      // text inputs"; resolve is an explicit command action allowed only when its
+      // binding carries Mod/Ctrl/Meta (never a bare Enter or letter that edits text).
+      if (hasShortcutCommandModifier(bindings.resolve) && hit(bindings.resolve)) {
+        return { kind: 'resolve' };
+      }
+      return null;
+    }
+    if (hit(bindings.resolve)) return { kind: 'resolve' };
+    if (hit(bindings.next)) return { kind: 'next' };
+    if (hit(bindings.previous)) return { kind: 'previous' };
+    if (hit(bindings.pin)) return { kind: 'pin' };
+    return null;
+  }
+
   if (context.key === 'Enter' && (context.metaKey || context.ctrlKey)) {
-    if (context.editableTarget) return null;
+    if (isEditable) return null;
     return { kind: 'resolve' };
   }
   if (context.metaKey || context.ctrlKey || context.altKey) return null;
-  if (context.editableTarget || context.repeat) return null;
+  if (isEditable || context.repeat) return null;
   const key = context.key.length === 1 ? context.key.toLowerCase() : context.key;
   if (key === 'j') return { kind: 'next' };
   if (key === 'k') return { kind: 'previous' };
@@ -181,16 +233,20 @@ export interface PinIssueToBlackboardInput {
 export interface PracticeV3IssuesFlowViewProps {
   issues: readonly IssueWithContextV3[];
   batches?: readonly BlackboardBatchV3[];
+  cards?: readonly BlackboardCardV3[];
   initialSelectedIssueId?: string | null;
   initialQueueCollapsed?: boolean;
   initialBatchId?: string | null;
   busy?: boolean;
-  onResolveIssue: (issueId: string) => void | Promise<void>;
-  onPinIssue: (input: PinIssueToBlackboardInput) => void | Promise<boolean | void>;
+  onResolveIssue: (issueId: string) => boolean | Promise<boolean>;
+  onSelectedIssueChange?: (issueId: string | null) => void;
+  onSelectedBatchChange?: (batchId: string | null) => void;
+  onPinIssue: (input: PinIssueToBlackboardInput) => string | null | Promise<string | null>;
   onToast?: PracticeV3ToastHandler;
 }
 
 export function PracticeV3IssuesFlowView(props: PracticeV3IssuesFlowViewProps): ReactElement {
+  const effectiveShortcuts = useEffectiveShortcuts();
   const { issues, batches = [], busy = false, onResolveIssue, onPinIssue, onToast } = props;
   const layout = useMemo(() => groupIssuesForQueue(issues), [issues]);
   const activeBatches = useMemo(
@@ -232,6 +288,11 @@ export function PracticeV3IssuesFlowView(props: PracticeV3IssuesFlowViewProps): 
 
   useEffect(() => {
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    props.onSelectedIssueChange?.(selected?.id ?? null);
+    const rows = document.querySelectorAll<HTMLElement>('.pv3-flow-queue [data-issue-id]');
+    Array.from(rows)
+      .find((row) => row.dataset.issueId === selected?.id)
+      ?.scrollIntoView?.({ block: 'nearest' });
   }, [selected?.id]);
 
   const selectedRef = useRef<IssueWithContextV3 | null>(selected);
@@ -240,6 +301,7 @@ export function PracticeV3IssuesFlowView(props: PracticeV3IssuesFlowViewProps): 
   layoutRef.current = layout;
   const batchIdRef = useRef(batchId);
   batchIdRef.current = batchId;
+  const pinningRef = useRef(false);
   const busyRef = useRef(busy);
   busyRef.current = busy;
 
@@ -251,7 +313,8 @@ export function PracticeV3IssuesFlowView(props: PracticeV3IssuesFlowViewProps): 
 
   const handlePin = useCallback(() => {
     const current = selectedRef.current;
-    if (!current || busyRef.current) return;
+    if (!current || busyRef.current || pinningRef.current) return;
+    pinningRef.current = true;
     const targetBatchId = batchIdRef.current;
     const compareNote = pinCompareNoteForIssue(current);
     void Promise.resolve(
@@ -262,11 +325,18 @@ export function PracticeV3IssuesFlowView(props: PracticeV3IssuesFlowViewProps): 
         newBatchTitle: targetBatchId === null ? '疑问心流 · 待消化' : undefined,
         compareNote
       })
-    ).then((ok) => {
-      if (ok === false) return;
-      setPinnedIds((previous) => ({ ...previous, [current.id]: true }));
-      onToast?.('success', '已贴入心流黑板');
-    });
+    )
+      .then((actualBatchId) => {
+        if (!actualBatchId) return;
+        batchIdRef.current = actualBatchId;
+        setBatchId(actualBatchId);
+        setPinnedIds((previous) => ({ ...previous, [`${actualBatchId}:${current.id}`]: true }));
+        onToast?.('success', '已贴入心流黑板');
+      })
+      .catch(() => onToast?.('error', '贴入黑板失败，请重试'))
+      .finally(() => {
+        pinningRef.current = false;
+      });
   }, [onPinIssue, onToast]);
 
   const handleResolve = useCallback(() => {
@@ -277,24 +347,40 @@ export function PracticeV3IssuesFlowView(props: PracticeV3IssuesFlowViewProps): 
       return;
     }
     const nextId = selectIssueAfterResolve(layoutRef.current.ordered, current.id);
-    void Promise.resolve(onResolveIssue(current.id)).then(() => {
-      if (nextId !== null) setSelectedId(nextId);
+    void Promise.resolve(onResolveIssue(current.id)).then((ok) => {
+      if (ok && nextId !== null) setSelectedId(nextId);
     });
   }, [handleStep, onResolveIssue]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const onKeyDown = (event: KeyboardEvent): void => {
-      const intent = resolveIssuesFlowShortcut({
-        key: event.key,
-        metaKey: event.metaKey,
-        ctrlKey: event.ctrlKey,
-        altKey: event.altKey,
-        shiftKey: event.shiftKey,
-        repeat: event.repeat,
-        composing: event.isComposing,
-        editableTarget: isEditableElement(event.target)
-      });
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        (window as unknown as { __studydeskShortcutCapture?: boolean }).__studydeskShortcutCapture
+      ) {
+        return;
+      }
+      const intent = resolveIssuesFlowShortcut(
+        {
+          key: event.key,
+          metaKey: event.metaKey,
+          ctrlKey: event.ctrlKey,
+          altKey: event.altKey,
+          shiftKey: event.shiftKey,
+          repeat: event.repeat,
+          composing: event.isComposing,
+          editableTarget: isEditableElement(event.target)
+        },
+        {
+          resolve: effectiveShortcuts['practice.resolveIssue'],
+          pin: effectiveShortcuts['practice.pinToBlackboard'],
+          previous: effectiveShortcuts['practice.previousItem'],
+          next: effectiveShortcuts['practice.nextItem']
+        }
+      );
       if (!intent) return;
       event.preventDefault();
       if (intent.kind === 'next') handleStep(1);
@@ -304,11 +390,11 @@ export function PracticeV3IssuesFlowView(props: PracticeV3IssuesFlowViewProps): 
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleStep, handleResolve, handlePin]);
+  }, [handleStep, handleResolve, handlePin, effectiveShortcuts]);
 
   const context = selected?.studyContext ?? null;
   const attempt = context?.attempt ?? null;
-  const question = context?.question ?? attempt?.snapshot ?? null;
+  const question = attempt?.snapshot ?? context?.question ?? null;
   const selectedCodes = parseAnswerCodes(attempt?.userAnswer ?? '');
   const correctCodes = parseAnswerCodes(question?.answer ?? '');
   const excludedCodes = excludedOptionCodes(attempt?.excludedOptions ?? []);
@@ -317,7 +403,11 @@ export function PracticeV3IssuesFlowView(props: PracticeV3IssuesFlowViewProps): 
   const replies = context?.replies ?? [];
   const answerText = question?.answer ?? attempt?.snapshot.answer ?? '';
   const analysisText = question?.analysis ?? attempt?.snapshot.analysis ?? '';
-  const pinned = selected ? pinnedIds[selected.id] === true : false;
+  const pinned =
+    selected && batchId
+      ? pinnedIds[`${batchId}:${selected.id}`] === true ||
+        (props.cards ?? []).some((card) => card.batchId === batchId && card.issueId === selected.id)
+      : false;
 
   return (
     <div
@@ -458,9 +548,11 @@ export function PracticeV3IssuesFlowView(props: PracticeV3IssuesFlowViewProps): 
                   className="pv3-select pv3-select--compact"
                   aria-label="目标黑板批次"
                   value={batchId ?? 'new'}
-                  onChange={(event) =>
-                    setBatchId(event.target.value === 'new' ? null : event.target.value)
-                  }
+                  onChange={(event) => {
+                    const next = event.target.value === 'new' ? null : event.target.value;
+                    setBatchId(next);
+                    props.onSelectedBatchChange?.(next);
+                  }}
                 >
                   {activeBatches.map((batch) => (
                     <option key={batch.id} value={batch.id}>
@@ -487,7 +579,7 @@ export function PracticeV3IssuesFlowView(props: PracticeV3IssuesFlowViewProps): 
                 >
                   <PracticeV3CheckIcon />
                   已理解，下一条
-                  <span className="pv3-kbd-hint">⌘↵</span>
+                  <span className="pv3-kbd-hint">{desktopShortcutLabels().mod}↵</span>
                 </button>
               </div>
             </header>
@@ -496,18 +588,7 @@ export function PracticeV3IssuesFlowView(props: PracticeV3IssuesFlowViewProps): 
               <div className="pv3-flow-card__main">
                 <div className="pv3-flow-question">
                   <h1 className="pv3-question-stem">{question.stem}</h1>
-                  {question.images.length > 0 ? (
-                    <div className="pv3-question-images">
-                      {question.images.map((src, index) => (
-                        <img
-                          key={`${src.slice(0, 24)}-${index}`}
-                          className="pv3-question-image"
-                          src={answerImageSrc(src)}
-                          alt={`题目配图 ${index + 1}`}
-                        />
-                      ))}
-                    </div>
-                  ) : null}
+                  <PracticeV3Images images={question.images} label="题目配图" />
                 </div>
 
                 {(question.type === 'single' || question.type === 'multi') && (
@@ -567,18 +648,7 @@ export function PracticeV3IssuesFlowView(props: PracticeV3IssuesFlowViewProps): 
                   </div>
                 ) : null}
 
-                {attempt?.answerImages && attempt.answerImages.length > 0 ? (
-                  <ul className="pv3-image-thumbs" aria-label="我的手写图">
-                    {attempt.answerImages.map((src, index) => (
-                      <li
-                        key={`${src.slice(0, 24)}-${index}`}
-                        className="pv3-image-thumb pv3-image-thumb--static"
-                      >
-                        <img src={answerImageSrc(src)} alt={`手写图 ${index + 1}`} />
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
+                <PracticeV3Images images={attempt?.answerImages ?? []} label="手写图" />
 
                 <section className="pv3-flow-signals" aria-label="我的作答信号">
                   <div className="pv3-flow-signal">
@@ -704,7 +774,7 @@ export function PracticeV3IssuesFlowView(props: PracticeV3IssuesFlowViewProps): 
                 <kbd className="pv3-kbd">K</kbd> 切换上下条
               </span>
               <span>
-                <kbd className="pv3-kbd">⌘</kbd>
+                <kbd className="pv3-kbd">{desktopShortcutLabels().mod}</kbd>
                 <kbd className="pv3-kbd">↵</kbd> 已理解，下一条
               </span>
               <span>

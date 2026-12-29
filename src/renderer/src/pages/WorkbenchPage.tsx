@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactElement
@@ -17,6 +18,21 @@ import {
   type OptionalModuleId
 } from '../../../shared/modules';
 import { resolveLessonDedupeKey } from '../../../shared/mediaIdentity';
+import type { ViewportBounds } from '../../../shared/modules';
+import {
+  matchesShortcutEvent,
+  validateShortcutRecording,
+  type ShortcutCommandId
+} from '../../../shared/shortcutRegistry';
+import {
+  checkShortcutCommandGate,
+  type ShortcutTriggerSource
+} from '../../../shared/mainShortcutDispatch';
+import {
+  setShortcutOverrides,
+  useEffectiveShortcuts
+} from '../features/shortcuts/effectiveShortcuts';
+import { runBackgroundDistillToggle } from '../features/shortcuts/toggleBackgroundDistill';
 import { isSameLessonUrl } from '../../../shared/url';
 import { useCourseAudio } from '../features/audio/useCourseAudio';
 import {
@@ -28,6 +44,13 @@ import {
   type CourseOpenFlow
 } from '../features/studyDesk/useStudyDesk';
 import { hasVisibleModalOverlay } from '../features/studyDesk/modalOverlayPresence';
+import type { CourseBoundsEnvelope } from '../features/studyDesk/courseBoundsDeduper';
+import { createRafLatestConsumer } from '../features/studyDesk/rafThrottler';
+import {
+  createWorkbenchModuleSessionCache,
+  type WorkbenchModuleSessionCache
+} from '../features/studyDesk/moduleSessionCache';
+import { getTopModalCount } from '../ui/topModalStack';
 import { DistillQueueModule } from '../modules/DistillQueueModule';
 import { ModuleErrorBoundary } from '../modules/ModuleErrorBoundary';
 import {
@@ -55,7 +78,13 @@ import { ShortcutHelpModal } from '../ui/ShortcutHelpModal';
 import { SidebarNav } from '../ui/SidebarNav';
 import { ToastStack } from '../ui/ToastStack';
 import { TopBar } from '../ui/TopBar';
+import { useResizablePane } from '../ui/useResizablePane';
 import { ZoomHud } from '../ui/ZoomHud';
+
+const MAIN_SIDEBAR_STORAGE_KEY = 'studydesk.sidebarWidth';
+const MAIN_SIDEBAR_DEFAULT_WIDTH = 216;
+const MAIN_SIDEBAR_MIN_WIDTH = 176;
+const MAIN_SIDEBAR_MAX_WIDTH = 320;
 
 function readStoredSplitMode(): CourseSplitOrientation {
   try {
@@ -69,7 +98,16 @@ function readStoredSplitMode(): CourseSplitOrientation {
 
 export function WorkbenchPage(): ReactElement {
   const standaloneModule = parseStandaloneModule();
+  const moduleSessionCacheRef = useRef<WorkbenchModuleSessionCache | null>(null);
+  if (!moduleSessionCacheRef.current) {
+    moduleSessionCacheRef.current = createWorkbenchModuleSessionCache();
+  }
+  const moduleSessionCache = moduleSessionCacheRef.current;
   const [activeModule, setActiveModuleState] = useState<ModuleId>(standaloneModule ?? 'home');
+  const lastNonSettingsModuleRef = useRef<ModuleId>(standaloneModule ?? 'home');
+  useEffect(() => {
+    if (activeModule !== 'settings') lastNonSettingsModuleRef.current = activeModule;
+  }, [activeModule]);
   const [sidebarManual, setSidebarManual] = useState<boolean | null>(null);
   const [narrowWindow, setNarrowWindow] = useState<boolean>(() => window.innerWidth < 1160);
   const [splitMode, setSplitMode] = useState<CourseSplitOrientation>(readStoredSplitMode);
@@ -79,6 +117,16 @@ export function WorkbenchPage(): ReactElement {
   const splitRatio = splitRatios.horizontal;
   const verticalRatio = splitRatios.vertical;
   const [focusAddressNonce, setFocusAddressNonce] = useState(0);
+  const appRootRef = useRef<HTMLDivElement>(null);
+  const mainSidebar = useResizablePane({
+    storageKey: MAIN_SIDEBAR_STORAGE_KEY,
+    defaultWidth: MAIN_SIDEBAR_DEFAULT_WIDTH,
+    minWidth: MAIN_SIDEBAR_MIN_WIDTH,
+    maxWidth: MAIN_SIDEBAR_MAX_WIDTH,
+    label: '调整主侧栏宽度',
+    cssVariable: '--sidebar-width',
+    targetRef: appRootRef
+  });
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [openLocalRequested, setOpenLocalRequested] = useState(false);
   const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
@@ -88,6 +136,8 @@ export function WorkbenchPage(): ReactElement {
     relPath: string;
     nonce: number;
   } | null>(null);
+  const [vaultNewNoteRequest, setVaultNewNoteRequest] = useState<{ nonce: number } | null>(null);
+  const vaultNewNoteSeqRef = useRef(0);
   const [pdfOpenRequest, setPdfOpenRequest] = useState<{
     docId: string;
     page?: number | null;
@@ -129,7 +179,34 @@ export function WorkbenchPage(): ReactElement {
   const nativeViewVisible =
     videoMounted && !paletteOpen && !shortcutHelpOpen && !strategyModalOpen && !domOverlayOpen;
 
+  // Live modal/lock check at event time (MutationObserver + rAF updates `domOverlayOpen`
+  // asynchronously, so native/DOM shortcut dispatch must also query DOM and modal stack now).
+  const isModalBlockingNow = useCallback((): boolean => {
+    if (paletteOpen || shortcutHelpOpen || strategyModalOpen || domOverlayOpen) return true;
+    if (typeof window !== 'undefined') {
+      if ((window as unknown as { __studydeskShortcutCapture?: boolean }).__studydeskShortcutCapture) {
+        return true;
+      }
+      if (getTopModalCount() > 0) return true;
+      if (typeof document !== 'undefined' && hasVisibleModalOverlay(document)) return true;
+    }
+    return false;
+  }, [domOverlayOpen, paletteOpen, shortcutHelpOpen, strategyModalOpen]);
+
+  const isCaptureLockActiveNow = useCallback((): boolean => {
+    return Boolean(
+      typeof window !== 'undefined' &&
+        (window as unknown as { __studydeskShortcutCapture?: boolean }).__studydeskShortcutCapture
+    );
+  }, []);
+
   const desk = useStudyDesk({ courseShortcutsEnabled: nativeViewVisible });
+  const effectiveShortcuts = useEffectiveShortcuts();
+  const effectiveShortcutsRef = useRef(effectiveShortcuts);
+  effectiveShortcutsRef.current = effectiveShortcuts;
+  useEffect(() => {
+    setShortcutOverrides(desk.state?.settingsSummary?.shortcuts);
+  }, [desk.state?.settingsSummary?.shortcuts]);
   const vaultHost = useVaultWorkspaceHost({
     vaultPath: desk.state?.vaultPath ?? '',
     onToast: desk.pushToast
@@ -286,11 +363,32 @@ export function WorkbenchPage(): ReactElement {
     setCourseBounds({ x: 0, y: 0, width: 0, height: 0, visible: false });
   }, [nativeViewVisible, setCourseBounds, standaloneModule]);
 
+  // Keep main's modal-open and active-module flags current even when the native view is
+  // already hidden or unmounted (e.g. settings page, vault modals, shortcut recording).
+  useLayoutEffect(() => {
+    const envelope: CourseBoundsEnvelope = {
+      x: 0,
+      y: 0,
+      width: 0,
+      height: 0,
+      visible: false,
+      modalOpen:
+        paletteOpen ||
+        shortcutHelpOpen ||
+        strategyModalOpen ||
+        domOverlayOpen ||
+        (typeof document !== 'undefined' && hasVisibleModalOverlay(document)),
+      activeModule,
+      modalOnly: true
+    };
+    setCourseBounds(envelope);
+  }, [activeModule, domOverlayOpen, paletteOpen, shortcutHelpOpen, strategyModalOpen, setCourseBounds]);
+
   // Post-commit, pre-paint guard for child-owned modals on the same React commit.
   useLayoutEffect(() => {
     if (standaloneModule) return;
     if (!nativeViewVisible || hasVisibleModalOverlay(document)) {
-      setCourseBounds({ x: 0, y: 0, width: 0, height: 0, visible: false });
+      sendWorkbenchBoundsNow({ x: 0, y: 0, width: 0, height: 0, visible: false });
     }
   });
 
@@ -567,82 +665,408 @@ export function WorkbenchPage(): ReactElement {
     return unsubscribe;
   }, [standaloneModule, hiddenModules, plugins, desk.pushToast, setActiveModule]);
 
-  // Renderer keyboard shortcuts (Cmd/Ctrl +/-/0, Cmd+B, Cmd+Shift+L, Cmd+L, Cmd+K, Cmd+,, ?)
+  const toggleBackgroundDistillNow = useCallback(async (
+    triggerSource: ShortcutTriggerSource = 'dom'
+  ): Promise<void> => {
+    await runBackgroundDistillToggle({
+      state: desk.state,
+      distillTransition: desk.distillTransition,
+      startWebDistill: handleStartWebDistill,
+      stopWebDistill: handleStopWebDistill,
+      toast: desk.pushToast,
+      modalOpen: isModalBlockingNow(),
+      captureActive: isCaptureLockActiveNow(),
+      activeModule: activeModuleRef.current,
+      standaloneModule,
+      source: triggerSource
+    });
+  }, [desk.state, desk.distillTransition, desk.pushToast, handleStartWebDistill, handleStopWebDistill, isCaptureLockActiveNow, isModalBlockingNow, standaloneModule]);
+
+  const openSettingsFromShortcut = useCallback(() => {
+    setPaletteOpen(false);
+    setShortcutHelpOpen(false);
+    setActiveModule('settings');
+  }, [setActiveModule]);
+
+  const executeShortcutCommand = useCallback(
+    (
+      commandId: ShortcutCommandId,
+      origin: 'dom' | 'native' = 'dom',
+      triggerSource?: ShortcutTriggerSource
+    ): void => {
+      const resolvedTriggerSource: ShortcutTriggerSource =
+        triggerSource ?? (origin === 'dom' ? 'dom' : 'main-window');
+      const gate = checkShortcutCommandGate(commandId, {
+        modalOpen: isModalBlockingNow(),
+        captureActive: isCaptureLockActiveNow(),
+        activeModule: activeModuleRef.current,
+        standaloneModule,
+        source: resolvedTriggerSource
+      });
+      if (!gate.allowed) return;
+      const source = origin;
+      const currentModule = activeModuleRef.current;
+      const inWorkbenchContext =
+        currentModule === 'workbench' || currentModule === 'video' || currentModule === 'notes';
+      switch (commandId) {
+        case 'workbench.toggleBackgroundDistill':
+          if (source === 'native' || inWorkbenchContext) {
+            void toggleBackgroundDistillNow(resolvedTriggerSource);
+          }
+          return;
+        case 'global.commandPalette':
+          setShortcutHelpOpen(false);
+          setPaletteOpen((open) => !open);
+          return;
+        case 'global.openSettings':
+          openSettingsFromShortcut();
+          return;
+        case 'global.toggleSidebar':
+          setSidebarManual((prev) => !(prev !== null ? prev : window.innerWidth < 1160));
+          return;
+        case 'global.shortcutHelp':
+          setPaletteOpen(false);
+          setShortcutHelpOpen((open) => !open);
+          return;
+        case 'global.focusAddressBar':
+          if (standaloneModule) {
+            if (standaloneModule !== 'video') return;
+          } else if (currentModule !== 'workbench' && currentModule !== 'video') {
+            setActiveModule('workbench');
+          }
+          setFocusAddressNonce((n) => n + 1);
+          return;
+        case 'global.openModuleHome':
+          setActiveModule('home');
+          return;
+        case 'global.openModuleWorkbench':
+          setActiveModule('workbench');
+          return;
+        case 'global.openModuleTasks':
+          setActiveModule('tasks');
+          return;
+        case 'global.openModuleVault':
+          setActiveModule('vault');
+          return;
+        case 'global.openModulePdf':
+          setActiveModule('pdf');
+          return;
+        case 'global.openModulePractice':
+          setActiveModule('practice');
+          return;
+        case 'global.zoomIn':
+          handleSmartZoom('in');
+          return;
+        case 'global.zoomOut':
+          handleSmartZoom('out');
+          return;
+        case 'global.zoomReset':
+          handleSmartZoom('reset');
+          return;
+        case 'workbench.toggleSplitOrientation':
+          toggleSplitOrientation();
+          return;
+        case 'workbench.captureFrame':
+          if (source === 'native') void window.studydesk?.startSelection();
+          return;
+        case 'workbench.grabAudioTranscript':
+          if (source === 'native') void desk.requestAudioGrab();
+          return;
+        case 'workbench.toggleOutputMute':
+          if (source === 'dom') void desk.runWebOp({ op: 'toggle-output-mute' });
+          return;
+        case 'workbench.courseZoomIn':
+          if (source === 'dom') void desk.adjustZoom({ target: 'course', action: 'in' });
+          return;
+        case 'workbench.courseZoomOut':
+          if (source === 'dom') void desk.adjustZoom({ target: 'course', action: 'out' });
+          return;
+        case 'workbench.courseZoomReset':
+          if (source === 'dom') void desk.adjustZoom({ target: 'course', action: 'reset' });
+          return;
+        case 'workbench.detachCurrentModule': {
+          const detachable: ModuleId[] = ['video', 'notes', 'tasks', 'vault', 'pdf', 'practice'];
+          const targetModule: ModuleId = detachable.includes(activeModule)
+            ? activeModule
+            : 'notes';
+          void desk.openModuleWindow(targetModule).then((res) => {
+            if (!res.ok && res.error) desk.pushToast('error', res.error);
+          });
+          return;
+        }
+        case 'notes.saveNote':
+        case 'notes.insertTimestamp':
+        case 'notes.toggleSourceMode': {
+          if (
+            currentModule !== 'workbench' &&
+            currentModule !== 'notes' &&
+            currentModule !== 'vault'
+          ) {
+            return;
+          }
+          window.dispatchEvent(
+            new CustomEvent('studydesk:shortcut-command', { detail: { commandId } })
+          );
+          return;
+        }
+        case 'notes.newNote': {
+          if (standaloneModule && standaloneModule !== 'vault') return;
+          // One-shot pending request consumed by VaultNotesModule once `active` is true,
+          // mirroring openRelPath. Never dispatch synchronously across a module switch.
+          vaultNewNoteSeqRef.current += 1;
+          setVaultNewNoteRequest({
+            nonce: Date.now() * 1000 + vaultNewNoteSeqRef.current
+          });
+          if (!standaloneModule && currentModule !== 'vault') {
+            setActiveModule('vault');
+          }
+          return;
+        }
+        case 'notes.openInObsidian':
+          if (standaloneModule && standaloneModule !== 'vault') {
+            desk.pushToast('info', '请在主窗口的笔记库打开一篇笔记后按快捷键在 Obsidian 中打开');
+          } else if (currentModule !== 'vault') {
+            setActiveModule('vault');
+            desk.pushToast('info', '请在笔记库打开一篇笔记后按快捷键在 Obsidian 中打开');
+          } else {
+            window.dispatchEvent(
+              new CustomEvent('studydesk:shortcut-command', { detail: { commandId } })
+            );
+          }
+          return;
+        case 'practice.resolveIssue':
+        case 'practice.pinToBlackboard':
+        case 'practice.previousItem':
+        case 'practice.nextItem':
+          return;
+        case 'practice.newPaper': {
+          if (standaloneModule && standaloneModule !== 'practice') return;
+          if (currentModule !== 'practice') {
+            try {
+              window.sessionStorage.setItem('studydesk.practice.pendingNewPaper', '1');
+            } catch {
+              // ignore storage errors
+            }
+            if (!standaloneModule) setActiveModule('practice');
+          } else {
+            window.dispatchEvent(
+              new CustomEvent('studydesk:shortcut-command', { detail: { commandId } })
+            );
+          }
+          return;
+        }
+        default:
+          return;
+      }
+    },
+    [
+      desk,
+      handleSmartZoom,
+      isCaptureLockActiveNow,
+      isModalBlockingNow,
+      openSettingsFromShortcut,
+      setActiveModule,
+      standaloneModule,
+      toggleBackgroundDistillNow,
+      toggleSplitOrientation,
+      videoMounted
+    ]
+  );
+
+  // Main-process forwarded commands (embedded course WebContentsView focus, application menu, detached windows).
+  useEffect(() => {
+    const unsub = window.studydesk?.onShortcutTriggered?.((payload) => {
+      if (!payload?.commandId) return;
+      if (standaloneModule) {
+        if (payload.commandId === 'notes.newNote') {
+          if (standaloneModule !== 'vault') return;
+          vaultNewNoteSeqRef.current += 1;
+          setVaultNewNoteRequest({
+            nonce: Date.now() * 1000 + vaultNewNoteSeqRef.current
+          });
+          return;
+        }
+        if (payload.commandId === 'notes.saveNote') {
+          if (standaloneModule !== 'notes' && standaloneModule !== 'vault') return;
+          window.dispatchEvent(
+            new CustomEvent('studydesk:shortcut-command', { detail: { commandId: payload.commandId } })
+          );
+          return;
+        }
+        return;
+      }
+      executeShortcutCommand(payload.commandId, 'native', payload.source ?? 'main-window');
+    });
+    return () => unsub?.();
+  }, [executeShortcutCommand, standaloneModule]);
+
+  // Renderer keyboard shortcuts driven by shortcutRegistry + user overrides (single source of truth).
   useEffect(() => {
     const isTypingTarget = (target: EventTarget | null): boolean => {
       if (!(target instanceof HTMLElement)) return false;
       const tag = target.tagName;
       return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
     };
+    const isCaptureLockActive = (): boolean =>
+      Boolean((window as unknown as { __studydeskShortcutCapture?: boolean }).__studydeskShortcutCapture);
+
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.isComposing || event.keyCode === 229) return;
+      if (isCaptureLockActive() || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      const bindings = effectiveShortcutsRef.current;
+      const typing = isTypingTarget(event.target);
+      const modalNow = isModalBlockingNow();
+
+      // Check all bindable commands against effective shortcuts.
+      const order: ShortcutCommandId[] = [
+        'workbench.toggleBackgroundDistill',
+        'global.commandPalette',
+        'global.openSettings',
+        'global.toggleSidebar',
+        'global.openModuleHome',
+        'global.openModuleWorkbench',
+        'global.openModuleTasks',
+        'global.openModuleVault',
+        'global.openModulePdf',
+        'global.openModulePractice',
+        'global.zoomIn',
+        'global.zoomOut',
+        'global.zoomReset',
+        'global.shortcutHelp',
+        'global.focusAddressBar',
+        'workbench.toggleSplitOrientation',
+        'workbench.toggleOutputMute',
+        'workbench.courseZoomIn',
+        'workbench.courseZoomOut',
+        'workbench.courseZoomReset',
+        'workbench.detachCurrentModule',
+        'notes.saveNote',
+        'notes.insertTimestamp',
+        'notes.newNote',
+        'notes.toggleSourceMode',
+        'notes.openInObsidian',
+        'practice.resolveIssue',
+        'practice.newPaper'
+      ];
+      for (const id of order) {
+        const binding = bindings[id];
+        if (!binding) continue;
+        if (!validateShortcutRecording(id, binding).ok) continue;
+        // Bare single keys (S, A, P, K, J) never fire inside text inputs; let their dedicated owners handle them.
+        const isBareKey = !binding.includes('+');
+        if (isBareKey) continue; // bare keys are owned by their scoped modules so typing is never hijacked
+        if (!matchesShortcutEvent(event, binding)) continue;
+        // Notes commands when NotesPanel/Vault is active are handled by their own capture listeners to preserve caret; skip duplicates.
+        if (
+          (id === 'notes.saveNote' || id === 'notes.insertTimestamp' || id === 'notes.toggleSourceMode') &&
+          (activeModule === 'workbench' || activeModule === 'notes' || activeModule === 'vault')
+        ) {
+          continue;
+        }
+        if (id === 'notes.newNote' && activeModule === 'vault') {
+          continue; // VaultNotesModule owns its own active keydown once in every window
+        }
+        if (id === 'practice.resolveIssue') {
+          continue; // owned by PracticeV3IssuesFlowView
+        }
+        if (!checkShortcutCommandGate(id, { modalOpen: modalNow, source: 'dom' }).allowed) continue;
+        if (modalNow && !(id === 'global.shortcutHelp' && shortcutHelpOpen)) continue;
+        event.preventDefault();
+        executeShortcutCommand(id, 'dom');
+        return;
+      }
+
+      // Keep `?` as a convenient non-conflicting companion for opening shortcut help.
       if (
         !event.metaKey &&
         !event.ctrlKey &&
         !event.altKey &&
         event.key === '?' &&
-        !isTypingTarget(event.target) &&
+        !typing &&
         !paletteOpen
       ) {
         event.preventDefault();
         setShortcutHelpOpen((open) => !open);
-        return;
-      }
-      if (!event.metaKey && !event.ctrlKey) return;
-      if (event.altKey) return;
-      const key = event.key;
-      if (key === '=' || key === '+' || event.code === 'Equal' || event.code === 'NumpadAdd') {
-        event.preventDefault();
-        handleSmartZoom('in');
-      } else if (
-        key === '-' ||
-        key === '_' ||
-        event.code === 'Minus' ||
-        event.code === 'NumpadSubtract'
-      ) {
-        event.preventDefault();
-        handleSmartZoom('out');
-      } else if (key === '0' || event.code === 'Digit0' || event.code === 'Numpad0') {
-        event.preventDefault();
-        handleSmartZoom('reset');
-      } else if (event.shiftKey && key.toLowerCase() === 'l') {
-        event.preventDefault();
-        toggleSplitOrientation();
-      } else if (!event.shiftKey && key.toLowerCase() === 'b') {
-        event.preventDefault();
-        setSidebarManual((prev) => !(prev !== null ? prev : window.innerWidth < 1160));
-      } else if (!event.shiftKey && key.toLowerCase() === 'l') {
-        event.preventDefault();
-        if (!videoMounted) setActiveModule('workbench');
-        setFocusAddressNonce((n) => n + 1);
-      } else if (!event.shiftKey && key.toLowerCase() === 'k') {
-        event.preventDefault();
-        setShortcutHelpOpen(false);
-        setPaletteOpen((open) => !open);
-      } else if (!event.shiftKey && key === ',') {
-        event.preventDefault();
-        setActiveModule('settings');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleSmartZoom, toggleSplitOrientation, videoMounted, standaloneModule, paletteOpen]);
+  }, [
+    activeModule,
+    domOverlayOpen,
+    executeShortcutCommand,
+    paletteOpen,
+    shortcutHelpOpen,
+    strategyModalOpen
+  ]);
 
   // Route menu/main Cmd+L directly to the single browser address bar (removes duplicate TopBar URL form).
   useEffect(() => {
     if (!desk.urlEditorOpen) return;
+    if (isModalBlockingNow()) return;
     desk.setUrlEditorOpen(false);
-    if (!videoMounted) setActiveModule('workbench');
+    if (standaloneModule) {
+      if (standaloneModule !== 'video') return;
+    } else if (!videoMounted) {
+      setActiveModule('workbench');
+    }
     setFocusAddressNonce((n) => n + 1);
-  }, [desk, videoMounted]);
+  }, [desk, videoMounted, standaloneModule, isModalBlockingNow]);
+
+  const consumeFocusAddressRequest = useCallback(() => {
+    setFocusAddressNonce(0);
+  }, []);
+
+  const consumeVaultNewNoteRequest = useCallback(() => {
+    setVaultNewNoteRequest(null);
+  }, []);
+
+  const sendWorkbenchBoundsNow = useCallback(
+    (bounds: ViewportBounds): void => {
+      const envelope: CourseBoundsEnvelope = {
+        ...bounds,
+        modalOpen: isModalBlockingNow(),
+        activeModule: activeModuleRef.current
+      };
+      setCourseBounds(envelope);
+    },
+    [isModalBlockingNow, setCourseBounds]
+  );
+
+  const handleWorkbenchSetBounds = useCallback(
+    (bounds: ViewportBounds) => {
+      if (!bounds.visible) {
+        boundsRafConsumerRef.current?.cancel();
+        sendWorkbenchBoundsNow(bounds);
+        return;
+      }
+      boundsRafConsumerRef.current?.schedule(bounds);
+    },
+    [sendWorkbenchBoundsNow]
+  );
+
+  const boundsRafConsumerRef = useRef<ReturnType<
+    typeof createRafLatestConsumer<ViewportBounds>
+  > | null>(null);
+  const sendWorkbenchBoundsNowRef = useRef(sendWorkbenchBoundsNow);
+  sendWorkbenchBoundsNowRef.current = sendWorkbenchBoundsNow;
+  if (!boundsRafConsumerRef.current) {
+    boundsRafConsumerRef.current = createRafLatestConsumer<ViewportBounds>((bounds) => {
+      sendWorkbenchBoundsNowRef.current(bounds);
+    });
+  }
 
   useEffect(() => {
     return () => {
       dividerCleanupRef.current?.();
       dividerCleanupRef.current = null;
+      boundsRafConsumerRef.current?.cancel();
     };
   }, []);
 
+  /**
+   * Pure drag-ratio computation: latest pointer coordinates are consumed once
+   * per animation frame; pointerup flushes the final unconsumed pointer position.
+   */
   const startDividerDrag = (event: ReactPointerEvent<HTMLDivElement>): void => {
     const container = splitContainerRef.current;
     if (!container) return;
@@ -656,38 +1080,61 @@ export function WorkbenchPage(): ReactElement {
       // ignore if capture is unsupported
     }
     const isVertical = splitMode === 'vertical';
-    const onMove = (moveEvent: PointerEvent): void => {
-      if (moveEvent.pointerId !== pointerId) return;
+
+    const consumer = createRafLatestConsumer<{ clientX: number; clientY: number }>((point) => {
       const rect = container.getBoundingClientRect();
       if (isVertical) {
         if (rect.height <= 0) return;
-        const ratio = (moveEvent.clientY - rect.top) / rect.height;
+        const ratio = (point.clientY - rect.top) / rect.height;
         applySplitRatio('vertical', ratio);
       } else {
         if (rect.width <= 0) return;
-        const ratio = (moveEvent.clientX - rect.left) / rect.width;
+        const ratio = (point.clientX - rect.left) / rect.width;
         applySplitRatio('horizontal', ratio);
       }
+    });
+
+    const onMove = (moveEvent: PointerEvent): void => {
+      if (moveEvent.pointerId !== pointerId) return;
+      consumer.schedule({ clientX: moveEvent.clientX, clientY: moveEvent.clientY });
     };
-    const cleanup = (): void => {
+    const onFinish = (finishEvent?: Event): void => {
+      if (
+        finishEvent &&
+        'pointerId' in finishEvent &&
+        typeof finishEvent.pointerId === 'number' &&
+        finishEvent.pointerId !== pointerId
+      ) {
+        return;
+      }
+      if (finishEvent && finishEvent.type === 'pointerup' && 'clientX' in finishEvent) {
+        const pointerUp = finishEvent as PointerEvent;
+        consumer.flush({ clientX: pointerUp.clientX, clientY: pointerUp.clientY });
+        cleanup(false);
+        return;
+      }
+      cleanup(true);
+    };
+    const cleanup = (flushPending = true): void => {
+      if (flushPending) consumer.flush();
+      else consumer.cancel();
       try {
         if (dividerEl.hasPointerCapture(pointerId)) dividerEl.releasePointerCapture(pointerId);
       } catch {
         // ignore
       }
       window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', cleanup);
-      window.removeEventListener('pointercancel', cleanup);
-      window.removeEventListener('blur', cleanup);
+      window.removeEventListener('pointerup', onFinish);
+      window.removeEventListener('pointercancel', onFinish);
+      window.removeEventListener('blur', onFinish);
       dividerCleanupRef.current = null;
     };
     dividerCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', cleanup);
-    window.addEventListener('pointercancel', cleanup);
-    window.addEventListener('blur', cleanup);
+    window.addEventListener('pointerup', onFinish);
+    window.addEventListener('pointercancel', onFinish);
+    window.addEventListener('blur', onFinish);
   };
-
   const handleDividerKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
     const orientation: CourseSplitOrientation =
       splitMode === 'vertical' ? 'vertical' : 'horizontal';
@@ -758,7 +1205,7 @@ export function WorkbenchPage(): ReactElement {
     }
     if (mod === 'tasks') {
       return (
-        <ModuleErrorBoundary moduleName="待蒸馏任务">
+        <ModuleErrorBoundary moduleName="蒸馏池任务">
           <DistillQueueModule
             state={desk.state}
             surfaceMode="detached"
@@ -770,13 +1217,17 @@ export function WorkbenchPage(): ReactElement {
             onPromoteManual={desk.promoteManualSession}
             onUpdateTask={desk.updateTask}
             onDeleteTask={desk.deleteTask}
+            onAssignTasksProject={desk.assignTasksProject}
+            onSetTasksArchived={desk.setTasksArchived}
             onRunOfflineAsr={desk.runOfflineAsr}
+            onFinishPreparation={desk.finishPreparation}
             onGenerateAiDraft={desk.generateAiDraft}
             onReadAiDraft={desk.readAiDraft}
             onPublishAiDraft={desk.publishAiDraft}
             onInspectTask={desk.inspectTask}
             onFetchTaskThumbs={desk.fetchTaskThumbs}
             onDeleteTaskFrame={desk.deleteTaskFrame}
+            onDeleteTaskFrames={desk.deleteTaskFrames}
             onGetTaskCoverage={desk.getTaskCoverage}
             onStartBackfill={desk.startTaskBackfill}
             localVideoHostingMode={desk.state?.settingsSummary?.localVideoHostingMode ?? 'move'}
@@ -800,6 +1251,9 @@ export function WorkbenchPage(): ReactElement {
             notes={desk.state?.notes ?? []}
             surfaceMode="detached"
             openRelPath={vaultOpenRequest}
+            newNoteRequest={vaultNewNoteRequest}
+            onConsumeNewNoteRequest={consumeVaultNewNoteRequest}
+            active
             vaultHost={vaultHost}
             flashcardsApi={desk.flashcardsApi}
             onRevealPath={desk.revealPath}
@@ -849,7 +1303,8 @@ export function WorkbenchPage(): ReactElement {
           nativeViewVisible={nativeViewVisible}
           uiZoomFactor={uiZoomFactor}
           focusAddressNonce={focusAddressNonce}
-          onSetBounds={desk.setCourseBounds}
+          onConsumeFocusAddress={consumeFocusAddressRequest}
+          onSetBounds={handleWorkbenchSetBounds}
           onOpenCourse={desk.openCourse}
           onReloadCourse={desk.reloadCourse}
           onStartSelection={desk.startSelection}
@@ -923,7 +1378,7 @@ export function WorkbenchPage(): ReactElement {
           onOpenShortcutHelp={() => setShortcutHelpOpen(true)}
           onRevealPath={desk.revealPath}
         />
-        <ShortcutHelpModal open={shortcutHelpOpen} onClose={() => setShortcutHelpOpen(false)} />
+        <ShortcutHelpModal open={shortcutHelpOpen} onClose={() => setShortcutHelpOpen(false)} overrides={desk.state?.settingsSummary?.shortcuts} />
         <DistillStrategyModal
           open={strategyModalOpen}
           summary={desk.state?.settingsSummary}
@@ -940,7 +1395,11 @@ export function WorkbenchPage(): ReactElement {
   }
 
   return (
-    <div className={`app${sidebarCollapsed ? ' is-sidebar-collapsed' : ''}`}>
+    <div
+      ref={appRootRef}
+      className={`app${sidebarCollapsed ? ' is-sidebar-collapsed' : ''}`}
+      style={{ '--sidebar-width': `${mainSidebar.width}px` } as CSSProperties}
+    >
       <SidebarNav
         activeModule={activeModule}
         collapsed={sidebarCollapsed}
@@ -952,6 +1411,7 @@ export function WorkbenchPage(): ReactElement {
         onToggleCollapse={() => setSidebarManual(!sidebarCollapsed)}
         onOpenSearch={() => setPaletteOpen(true)}
         onHideModule={handleHideModule}
+        resizeHandleProps={mainSidebar.handleProps}
       />
 
       <div className="app-shell">
@@ -989,6 +1449,7 @@ export function WorkbenchPage(): ReactElement {
               state={desk.state}
               hiddenModules={hiddenModules}
               plugins={plugins}
+              sessionCache={moduleSessionCache}
               onNavigate={setActiveModule}
               onSearch={() => setPaletteOpen(true)}
               onOpenNote={(relPath) => {
@@ -1030,7 +1491,8 @@ export function WorkbenchPage(): ReactElement {
                   nativeViewVisible={nativeViewVisible}
                   uiZoomFactor={uiZoomFactor}
                   focusAddressNonce={focusAddressNonce}
-                  onSetBounds={desk.setCourseBounds}
+                  onConsumeFocusAddress={consumeFocusAddressRequest}
+                  onSetBounds={handleWorkbenchSetBounds}
                   onOpenCourse={desk.openCourse}
                   onReloadCourse={desk.reloadCourse}
                   onStartSelection={desk.startSelection}
@@ -1116,7 +1578,8 @@ export function WorkbenchPage(): ReactElement {
                 nativeViewVisible={nativeViewVisible}
                 uiZoomFactor={uiZoomFactor}
                 focusAddressNonce={focusAddressNonce}
-                onSetBounds={desk.setCourseBounds}
+                onConsumeFocusAddress={consumeFocusAddressRequest}
+                onSetBounds={handleWorkbenchSetBounds}
                 onOpenCourse={desk.openCourse}
                 onReloadCourse={desk.reloadCourse}
                 onStartSelection={desk.startSelection}
@@ -1167,10 +1630,11 @@ export function WorkbenchPage(): ReactElement {
           ) : null}
 
           {activeModule === 'tasks' ? (
-            <ModuleErrorBoundary moduleName="待蒸馏">
+            <ModuleErrorBoundary moduleName="蒸馏池">
               <DistillQueueModule
                 state={desk.state}
                 surfaceMode="focused"
+                sessionCache={moduleSessionCache}
                 distillTransition={desk.distillTransition}
                 onPickLocalVideo={desk.pickLocalVideo}
                 onSubmitLocalVideo={desk.submitLocalVideo}
@@ -1179,13 +1643,17 @@ export function WorkbenchPage(): ReactElement {
                 onPromoteManual={desk.promoteManualSession}
                 onUpdateTask={desk.updateTask}
                 onDeleteTask={desk.deleteTask}
+                onAssignTasksProject={desk.assignTasksProject}
+                onSetTasksArchived={desk.setTasksArchived}
                 onRunOfflineAsr={desk.runOfflineAsr}
+                onFinishPreparation={desk.finishPreparation}
                 onGenerateAiDraft={desk.generateAiDraft}
                 onReadAiDraft={desk.readAiDraft}
                 onPublishAiDraft={desk.publishAiDraft}
                 onInspectTask={desk.inspectTask}
                 onFetchTaskThumbs={desk.fetchTaskThumbs}
                 onDeleteTaskFrame={desk.deleteTaskFrame}
+                onDeleteTaskFrames={desk.deleteTaskFrames}
                 onGetTaskCoverage={desk.getTaskCoverage}
                 onStartBackfill={desk.startTaskBackfill}
                 localVideoHostingMode={desk.state?.settingsSummary?.localVideoHostingMode ?? 'move'}
@@ -1217,6 +1685,8 @@ export function WorkbenchPage(): ReactElement {
                 surfaceMode="focused"
                 active={activeModule === 'vault'}
                 openRelPath={vaultOpenRequest}
+                newNoteRequest={vaultNewNoteRequest}
+                onConsumeNewNoteRequest={consumeVaultNewNoteRequest}
                 vaultHost={vaultHost}
                 flashcardsApi={desk.flashcardsApi}
                 onRevealPath={desk.revealPath}
@@ -1233,6 +1703,7 @@ export function WorkbenchPage(): ReactElement {
             <ModuleErrorBoundary moduleName="文档">
               <PdfPptModule
                 surfaceMode="focused"
+                sessionCache={moduleSessionCache}
                 zoomCommand={pdfZoomCommand}
                 openDocRequest={pdfOpenRequest}
                 onToast={desk.pushToast}
@@ -1264,6 +1735,7 @@ export function WorkbenchPage(): ReactElement {
             <ModuleErrorBoundary moduleName="设置">
               <SettingsModule
                 state={desk.state}
+                onBack={() => setActiveModule(lastNonSettingsModuleRef.current ?? 'home')}
                 uiZoomFactor={uiZoomFactor}
                 onGetSettings={desk.getSettings}
                 onUpdateSettings={desk.updateSettings}
@@ -1310,7 +1782,7 @@ export function WorkbenchPage(): ReactElement {
         onOpenShortcutHelp={() => setShortcutHelpOpen(true)}
         onRevealPath={desk.revealPath}
       />
-      <ShortcutHelpModal open={shortcutHelpOpen} onClose={() => setShortcutHelpOpen(false)} />
+      <ShortcutHelpModal open={shortcutHelpOpen} onClose={() => setShortcutHelpOpen(false)} overrides={desk.state?.settingsSummary?.shortcuts} />
       <DistillStrategyModal
         open={strategyModalOpen}
         summary={desk.state?.settingsSummary}

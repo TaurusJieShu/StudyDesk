@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { PNG } from 'pngjs';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AnnotationStore } from '../../src/core/annotationStore';
 import type { PluginKernelContext } from '../../src/core/contracts';
 import { EventBus } from '../../src/core/eventBus';
@@ -110,9 +110,11 @@ let tmpRoot: string;
 
 beforeEach(() => {
   tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'studydesk-v05-'));
+  vi.stubEnv('STUDYDESK_CONFIG_DIR', path.join(tmpRoot, 'settings-a'));
 });
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   while (servers.length > 0) {
     const server = servers.pop();
     if (server) await server.close();
@@ -505,6 +507,29 @@ describe('v0.5 dual-track cards, lesson notes and canonical VPM packs', () => {
 });
 
 describe('v0.5 web speed step + output mute', () => {
+  it('reports the actual rate when the page clamps a requested speed', async () => {
+    const fake = {
+      on: () => undefined,
+      isDestroyed: () => false,
+      getURL: () => 'https://example.test/lesson',
+      getTitle: () => 'Lesson',
+      reload: () => undefined,
+      insertCSS: async () => 'css',
+      executeJavaScript: async () => ({ ok: true, rate: 2 })
+    };
+    const plugin = createWebCapturePlugin({
+      getWebContents: () => fake,
+      getSession: () => null,
+      getExtensionDir: () => ''
+    });
+    plugin.attach();
+    expect(await plugin.runWebOp({ op: 'set-rate', rate: 3 })).toMatchObject({
+      ok: true,
+      message: '2x'
+    });
+    expect(plugin.getBrowserNavState().playbackRate).toBe(2);
+  });
+
   it('clamps playback-rate steps to 0.5–3.0 and mirrors speaker mute state', async () => {
     const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
     const fake = {
@@ -519,7 +544,10 @@ describe('v0.5 web speed step + output mute', () => {
       getTitle: () => '示例课程',
       reload: () => undefined,
       insertCSS: async () => 'css',
-      executeJavaScript: async () => ({ ok: true, rate: 1.25 })
+      executeJavaScript: async (script: string) => ({
+        ok: true,
+        rate: Number(script.match(/defaultPlaybackRate = ([\d.]+)/)?.[1] ?? 1)
+      })
     };
     let muted = false;
     const plugin = createWebCapturePlugin({

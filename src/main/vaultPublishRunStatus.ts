@@ -31,6 +31,38 @@ export interface VaultPublishRunAssessment {
   malformed: boolean;
 }
 
+/**
+ * True only when a live pipeline run is currently executing its `write_vault`
+ * step. A run that is still transcribing/drafting (or any historical
+ * failed/interrupted/succeeded record) must never hold a Vault path lock.
+ */
+export function isVaultWritePhaseRun(run: unknown, taskId: string): boolean {
+  if (!run || typeof run !== 'object' || Array.isArray(run)) return false;
+  const record = run as {
+    taskId?: unknown;
+    status?: unknown;
+    currentStepIndex?: unknown;
+    steps?: unknown;
+    stepRuns?: unknown;
+  };
+  if (record.taskId !== taskId) return false;
+  if (record.status !== 'running' && record.status !== 'queued') return false;
+  const steps = Array.isArray(record.steps) ? record.steps : [];
+  const stepRuns = Array.isArray(record.stepRuns) ? record.stepRuns : [];
+  const index = typeof record.currentStepIndex === 'number' ? record.currentStepIndex : null;
+  if (index !== null) {
+    const step = steps[index] as { kind?: unknown; enabled?: unknown } | undefined;
+    if (step && step.kind === 'write_vault' && step.enabled !== false) return true;
+    const stepRun = stepRuns[index] as { kind?: unknown; status?: unknown } | undefined;
+    if (stepRun && stepRun.kind === 'write_vault' && stepRun.status === 'running') return true;
+  }
+  return stepRuns.some((entry) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+    const stepRun = entry as { kind?: unknown; status?: unknown };
+    return stepRun.kind === 'write_vault' && stepRun.status === 'running';
+  });
+}
+
 interface NormalizedStepRun {
   kind: string;
   status: string;

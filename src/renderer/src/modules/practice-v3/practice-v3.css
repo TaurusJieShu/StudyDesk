@@ -1513,7 +1513,7 @@
   display: block;
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
 }
 
 .pv3-image-thumb__remove {
@@ -3848,13 +3848,8 @@
     padding: 0 9px;
   }
 
-  .pv3-flow-card__body {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .pv3-flow-card__side {
-    padding-top: 12px;
-    border-top: 1px solid var(--color-border-soft);
+  .pv3-flow {
+    grid-template-columns: 180px minmax(0, 1fr);
   }
 
   .pv3-result-stats {
@@ -3867,10 +3862,6 @@
 }
 
 @media (max-width: 980px) {
-  .pv3-board-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
   .pv3-arena-hero {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -3921,7 +3912,7 @@
   }
 
   .pv3-flow {
-    grid-template-columns: 200px minmax(0, 1fr);
+    grid-template-columns: 140px minmax(0, 1fr);
   }
 
   .pv3-flow.is-queue-collapsed {
@@ -3954,4 +3945,89 @@
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
   }
+}
+
+/* Preserve line breaks and indentation in study text. */
+.pv3-flow-notes,
+.pv3-flow-reply,
+.pv3-board-card__stem {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.pv3-flow-card p,
+.pv3-flow-card li,
+.pv3-board-card p,
+.pv3-result-card p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.pv3-flow-card pre,
+.pv3-board-card pre {
+  overflow-x: auto;
+  white-space: pre;
+}
+.pv3-board-card__actions > button,
+.pv3-board-card__actions > span {
+  min-width: 92px;
+}
+
+.pv3-image-preview {
+  border: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  cursor: zoom-in;
+}
+.pv3-image-preview img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.pv3-image-missing {
+  display: block;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+}
+.pv3-image-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: grid;
+  place-items: center;
+  background: var(--overlay-veil-strong);
+}
+.pv3-image-lightbox img {
+  max-width: 95vw;
+  max-height: 92vh;
+  object-fit: contain;
+}
+.pv3-image-lightbox button {
+  position: absolute;
+  right: 18px;
+  top: 12px;
+  font-size: 32px;
+  color: var(--on-solid);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+
+.pv3-board-status-slot {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  width: 114px;
+  min-width: 114px;
+  height: 34px;
+}
+@container (max-width: 650px) {
+  .pv3-flow-card__body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.pv3-flow-card {
+  container-type: inline-size;
 }

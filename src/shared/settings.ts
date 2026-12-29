@@ -1,6 +1,8 @@
+import { FRAME_FEEDBACK_DEFAULT_MAX_MB, type FrameFeedbackMaxMb } from './frameFeedback';
 import type { DistillContentPresetId } from './distillPolicy';
 import type { LocalVideoHostingMode, SceneSensitivity, WebDistillDetectionMode } from './tasks';
 import type { OptionalModuleId } from './modules';
+import type { ShortcutOverrides } from './shortcutRegistry';
 
 export type BrandLogoId = 'owl' | 'fox' | 'bear' | 'cat';
 
@@ -72,6 +74,9 @@ export interface OpenAiEndpointUpdate {
 }
 
 export interface StudyDeskSettings {
+  vaultDir: string | null;
+  frameFeedbackEnabled: boolean;
+  frameFeedbackMaxMb: FrameFeedbackMaxMb;
   asr: {
     mode: AsrMode;
     provider: AsrProvider;
@@ -100,9 +105,16 @@ export interface StudyDeskSettings {
   plugins: {
     hiddenModules: OptionalModuleId[];
   };
+  /** User shortcut overrides only (null = explicitly unassigned; absent = use registry default). */
+  shortcuts: ShortcutOverrides;
 }
 
 export interface PublicStudyDeskSettings {
+  vaultDir: string | null;
+  frameFeedbackEnabled: boolean;
+  frameFeedbackMaxMb: FrameFeedbackMaxMb;
+  effectiveVaultDir: string;
+  pendingVaultDir: string | null;
   asr: {
     mode: AsrMode;
     provider: AsrProvider;
@@ -131,6 +143,7 @@ export interface PublicStudyDeskSettings {
   plugins: {
     hiddenModules: OptionalModuleId[];
   };
+  shortcuts: ShortcutOverrides;
   vaultPath: string;
   /** Path to user-editable YAML config file (default `~/.studydesk/config.yaml`). */
   configPath?: string;
@@ -145,6 +158,9 @@ export interface PublicStudyDeskSettings {
 }
 
 export interface UpdateSettingsInput {
+  vaultDir?: string | null;
+  frameFeedbackEnabled?: boolean;
+  frameFeedbackMaxMb?: FrameFeedbackMaxMb;
   /** Optional field snapshot from the caller's last read; concurrent changes on other fields merge cleanly. */
   expectedBase?: SettingsExpectedBase;
   asr?: {
@@ -175,9 +191,13 @@ export interface UpdateSettingsInput {
   plugins?: {
     hiddenModules?: OptionalModuleId[];
   };
+  shortcuts?: ShortcutOverrides;
 }
 
 export type SettingsExpectedBase = {
+  vaultDir?: string | null;
+  frameFeedbackEnabled?: boolean;
+  frameFeedbackMaxMb?: FrameFeedbackMaxMb;
   asr?: Partial<Omit<NonNullable<UpdateSettingsInput['asr']>, 'openai'>> & {
     openai?: Partial<OpenAiEndpointUpdate>;
   };
@@ -188,6 +208,7 @@ export type SettingsExpectedBase = {
   plugins?: {
     hiddenModules?: OptionalModuleId[];
   };
+  shortcuts?: ShortcutOverrides;
 };
 
 export interface SettingsFieldConflict {
@@ -210,6 +231,7 @@ export interface SettingsSummary {
   brandLogo: BrandLogoId;
   defaultSplitOrientation: 'horizontal' | 'vertical';
   hiddenModules: OptionalModuleId[];
+  shortcuts: ShortcutOverrides;
   hasOpenAiAsr: boolean;
   hasLlmConfigured: boolean;
   hasEmbeddingConfigured: boolean;
@@ -250,6 +272,9 @@ export function pickPublicSettingsExpectedBase(
   settings: PublicStudyDeskSettings
 ): SettingsExpectedBase {
   return {
+    vaultDir: settings.vaultDir,
+    frameFeedbackEnabled: settings.frameFeedbackEnabled,
+    frameFeedbackMaxMb: settings.frameFeedbackMaxMb,
     asr: {
       mode: settings.asr.mode,
       provider: settings.asr.provider,
@@ -263,12 +288,16 @@ export function pickPublicSettingsExpectedBase(
       dimensions: settings.embedding.dimensions
     },
     appearance: { ...settings.appearance },
-    plugins: { hiddenModules: [...settings.plugins.hiddenModules] }
+    plugins: { hiddenModules: [...settings.plugins.hiddenModules] },
+    shortcuts: { ...settings.shortcuts }
   };
 }
 
 export function pickSettingsExpectedBase(settings: StudyDeskSettings): SettingsExpectedBase {
   return {
+    vaultDir: settings.vaultDir,
+    frameFeedbackEnabled: settings.frameFeedbackEnabled,
+    frameFeedbackMaxMb: settings.frameFeedbackMaxMb,
     asr: {
       mode: settings.asr.mode,
       provider: settings.asr.provider,
@@ -299,7 +328,8 @@ export function pickSettingsExpectedBase(settings: StudyDeskSettings): SettingsE
         : {})
     },
     appearance: { ...settings.appearance },
-    plugins: { hiddenModules: [...settings.plugins.hiddenModules] }
+    plugins: { hiddenModules: [...settings.plugins.hiddenModules] },
+    shortcuts: { ...settings.shortcuts }
   };
 }
 
@@ -315,6 +345,9 @@ export interface TestEndpointResult {
 }
 
 export const DEFAULT_STUDYDESK_SETTINGS: StudyDeskSettings = {
+  vaultDir: null,
+  frameFeedbackEnabled: false,
+  frameFeedbackMaxMb: FRAME_FEEDBACK_DEFAULT_MAX_MB,
   asr: {
     mode: 'realtime',
     provider: 'local-whisper',
@@ -356,7 +389,8 @@ export const DEFAULT_STUDYDESK_SETTINGS: StudyDeskSettings = {
   },
   plugins: {
     hiddenModules: []
-  }
+  },
+  shortcuts: {}
 };
 
 export function maskApiKey(raw: string): string {

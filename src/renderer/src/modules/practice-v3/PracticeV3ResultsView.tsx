@@ -1,8 +1,8 @@
+import { PracticeV3Images } from './PracticeV3Images';
 import { useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import {
   QUESTION_TYPE_LABELS_V3,
   VERDICT_LABELS_V3,
-  answerImageSrc,
   excludedOptionCodes,
   formatElapsedSeconds,
   formatShortDate,
@@ -434,6 +434,7 @@ export function PracticeV3ResultsView(props: PracticeV3ResultsViewProps): ReactE
 
                 <h2 className="pv3-result-card__stem">{question.stem}</h2>
 
+                <PracticeV3Images images={question.images} label="题目配图" />
                 <ResultOptions item={item} />
 
                 {!isChoice ? (
@@ -451,15 +452,7 @@ export function PracticeV3ResultsView(props: PracticeV3ResultsViewProps): ReactE
                   </div>
                 ) : null}
 
-                {item.answerImages.length > 0 ? (
-                  <ul className="pv3-image-thumbs" aria-label="手写图">
-                    {item.answerImages.map((src, imageIndex) => (
-                      <li key={`${src.slice(0, 32)}-${imageIndex}`} className="pv3-image-thumb">
-                        <img src={answerImageSrc(src)} alt={`手写图 ${imageIndex + 1}`} />
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
+                <PracticeV3Images images={item.answerImages} label="手写图" />
 
                 {item.tags.length > 0 || item.excludedOptions.length > 0 ? (
                   <div className="pv3-result-card__signals">

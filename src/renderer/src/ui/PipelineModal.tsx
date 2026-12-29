@@ -1019,7 +1019,7 @@ export function PipelineModal({
             </div>
             {tasks.length === 0 ? (
               <p className="pipeline-empty">
-                任务队列为空。请先在「待蒸馏」提交本地视频、链接或摘录入池。
+                任务队列为空。请先在「蒸馏池」提交本地视频、链接或摘录入池。
               </p>
             ) : (
               <select

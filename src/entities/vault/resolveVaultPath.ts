@@ -1,4 +1,5 @@
 import path from 'node:path';
+import fs from 'node:fs';
 
 export interface VaultPathSources {
   explicit?: string | null;
@@ -39,15 +40,39 @@ export function parseCourseArg(argv: string[]): string | null {
   return null;
 }
 
-export function resolveVaultPath(sources: VaultPathSources): string {
-  const rawCandidates = [sources.explicit, sources.env?.STUDYDESK_VAULT, sources.config?.vaultPath];
-  for (const candidate of rawCandidates) {
-    const trimmed = (candidate ?? '').trim();
-    if (!trimmed) continue;
-    const expanded = trimmed.startsWith('~/')
-      ? path.join(sources.homeDir, trimmed.slice(2))
-      : trimmed;
-    return path.resolve(expanded);
+export function resolveEffectiveVaultDir({
+  envVault,
+  configuredVaultDir,
+  homeDir
+}: {
+  envVault?: string | null;
+  configuredVaultDir?: string | null;
+  homeDir: string;
+}): string {
+  for (const candidate of [envVault, configuredVaultDir]) {
+    const value = candidate?.trim();
+    if (value)
+      return path.resolve(
+        value === '~'
+          ? homeDir
+          : value.startsWith('~/')
+            ? path.join(homeDir, value.slice(2))
+            : value
+      );
   }
-  return path.join(sources.homeDir, 'StudyDeskNotes');
+  const legacy = path.join(homeDir, 'StudyDeskVault');
+  try {
+    if (fs.statSync(legacy).isDirectory()) return legacy;
+  } catch {
+    /* No legacy directory. */
+  }
+  return path.join(homeDir, 'StudyDeskNotes');
+}
+
+export function resolveVaultPath(sources: VaultPathSources): string {
+  return resolveEffectiveVaultDir({
+    envVault: sources.explicit || sources.env?.STUDYDESK_VAULT,
+    configuredVaultDir: sources.config?.vaultPath,
+    homeDir: sources.homeDir
+  });
 }

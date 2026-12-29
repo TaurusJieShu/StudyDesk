@@ -1,3 +1,4 @@
+import type { FrameFeedbackStore } from '../feedback/frameFeedbackStore';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { TaskStore } from '../../core/taskStore';
@@ -34,7 +35,12 @@ export type TaskInspectorStudyStore = Pick<
   StudyStore,
   'listDay' | 'deleteCard' | 'getLessonNote' | 'resolveAsset'
 > &
-  Partial<Pick<StudyStore, 'findCardReferences' | 'readCardWithMeta' | 'listAllWithMeta'>>;
+  Partial<
+    Pick<
+      StudyStore,
+      'findCardReferences' | 'readCardWithMeta' | 'listAllWithMeta' | 'readUserFrameValues'
+    >
+  >;
 
 export type TaskInspectorTaskStore = Pick<TaskStore, 'getTask' | 'updateTask' | 'listAudioChunks'> &
   Partial<
@@ -47,6 +53,7 @@ export type TaskInspectorTaskStore = Pick<TaskStore, 'getTask' | 'updateTask' | 
 export interface TaskInspectorDeps {
   store: TaskInspectorStudyStore;
   tasks: TaskInspectorTaskStore;
+  frameFeedback?: FrameFeedbackStore;
   /** Converts a store-relative asset path (e.g. `assets/2026-12-25/c1.jpg`) into a display URL. */
   resolveAssetUrl: (imageRelPath: string) => string;
   /** Optional Vault root used to verify hosted local-video availability. */
@@ -876,6 +883,7 @@ function snapshotWithError(
     packId: task.packId,
     kind: task.kind,
     status: task.status,
+    interruptedAt: task.interruptedAt ?? null,
     summary,
     stats: summary.stats,
     ...metadata,
@@ -941,6 +949,56 @@ function missingTaskSnapshot(taskId: string): TaskMaterialSnapshot {
   };
 }
 
+export function setTaskFrameValues(
+  deps: TaskInspectorDeps & {
+    store: TaskInspectorStudyStore & Pick<StudyStore, 'readCardWithMeta' | 'setUserFrameValues'>;
+  },
+  payload: unknown
+): {
+  ok: boolean;
+  changed: Array<{
+    cardId: string;
+    before: 'useful' | 'unnecessary' | null;
+    after: 'useful' | 'unnecessary' | null;
+  }>;
+  error?: string;
+} {
+  if (!payload || typeof payload !== 'object') return { ok: false, changed: [], error: '无效请求' };
+  const request = payload as { taskId?: unknown; changes?: unknown };
+  if (
+    typeof request.taskId !== 'string' ||
+    !request.taskId.trim() ||
+    !Array.isArray(request.changes)
+  )
+    return { ok: false, changed: [], error: '无效请求' };
+  const snapshot = inspectTaskMaterials(deps, request.taskId, {
+    maxFrames: Number.MAX_SAFE_INTEGER
+  });
+  if (snapshot.error) return { ok: false, changed: [], error: snapshot.error };
+  const allowed = new Set(snapshot.frames.map((frame) => frame.cardId));
+  const changes = new Map<string, 'useful' | 'unnecessary' | null>();
+  for (const raw of request.changes) {
+    if (
+      !raw ||
+      typeof raw !== 'object' ||
+      typeof raw.cardId !== 'string' ||
+      (raw.value !== null && raw.value !== 'useful' && raw.value !== 'unnecessary')
+    )
+      return { ok: false, changed: [], error: '无效标记' };
+    if (!allowed.has(raw.cardId)) {
+      if (!deps.store.readCardWithMeta(raw.cardId)) continue;
+      return { ok: false, changed: [], error: '画面不属于该任务' };
+    }
+    changes.set(raw.cardId, raw.value);
+  }
+  return {
+    ok: true,
+    changed: deps.store.setUserFrameValues(
+      [...changes].map(([cardId, value]) => ({ cardId, value }))
+    )
+  };
+}
+
 /**
  * Builds the complete inspection snapshot for one task: chronological visual
  * frames, chronological transcripts, audio/ASR status, linked foreground note
@@ -978,6 +1036,12 @@ export function inspectTaskMaterials(
     .filter(isVisualCard)
     .map((card) => buildFramePreview(deps, card, fileExists))
     .sort(compareFramesChronologically);
+
+  const frameValues = deps.store.readUserFrameValues?.(allFrames.map((frame) => frame.cardId));
+  for (const frame of allFrames) {
+    const value = frameValues?.get(frame.cardId);
+    if (value) frame.userFrameValue = value;
+  }
 
   const allTranscripts = buildTranscriptLines(taskCards);
 
@@ -1106,6 +1170,7 @@ export function inspectTaskMaterials(
     packId: task.packId,
     kind: task.kind,
     status: task.status,
+    interruptedAt: task.interruptedAt ?? null,
     summary,
     stats: summary.stats,
     ...metadata,
@@ -1217,6 +1282,19 @@ export function listTaskFrameThumbs(
  */
 export interface DeleteTaskFrameOptions {
   activeNoteRefs?: Array<{ cardId: string; lessonLabel: string }>;
+}
+
+export function settleTaskFrameFeedback(
+  feedback: FrameFeedbackStore,
+  store: TaskInspectorStudyStore,
+  task: DistillTask
+): void {
+  if (!feedback.enabled) return;
+  feedback.settle(
+    task,
+    () => resolveTaskCards(task, dayCardsForTask({ store }, task), store).filter(isVisualCard),
+    (image) => store.resolveAsset(image)
+  );
 }
 
 export function deleteTaskFrame(
@@ -1404,6 +1482,15 @@ export function deleteTaskFrame(
     // best-effort discovery
   }
 
+  const finishFeedback = deps.frameFeedback?.enabled
+    ? deps.frameFeedback.prepareDeletion(
+        task,
+        freshMeta ?? target,
+        () => deps.store.resolveAsset(target.image),
+        visualFrames.findIndex((card) => card.id === targetId),
+        visualFrames.length
+      )
+    : undefined;
   let deleted = false;
   try {
     deleted = deps.store.deleteCard(deleteDay, targetId, {
@@ -1421,6 +1508,8 @@ export function deleteTaskFrame(
       remainingFrames: visualFrames.length,
       error: `删除画面失败：${errorMessage(error)}`
     };
+  } finally {
+    finishFeedback?.(deleted);
   }
   if (!deleted) {
     let storedReferences: string[] = [];

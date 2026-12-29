@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+  type RefObject
+} from 'react';
 import {
   formatCoverageClock,
   type GapBackfillStartResult,
@@ -29,6 +38,8 @@ import type {
   OpenModuleWindowResult,
   PairingTokenInfo,
   PickLocalVideoResult,
+  PlaybackState,
+  PlaybackTickPayload,
   PromoteManualSessionInput,
   PublishAiDraftInput,
   PublicStudyDeskSettings,
@@ -39,9 +50,13 @@ import type {
   SnapshotPayload,
   StartWebDistillInput,
   SubmitLocalVideoInput,
+  TaskAssignProjectInput,
+  TaskAssignProjectResult,
   TaskOpenWebSourceInput,
   TaskOpenWebSourceResult,
   TaskRelinkLocalVideoInput,
+  TaskSetArchivedInput,
+  TaskSetArchivedResult,
   TaskVideoActionInput,
   TaskVideoActionResult,
   TestEndpointResult,
@@ -59,13 +74,19 @@ import type {
 import type { ModuleId, OptionalModuleId } from '../../../../shared/modules';
 import type { OrganizeResult } from '../../../../shared/organize';
 import type {
+  BatchDeleteTaskFramesResult,
   DeleteTaskFrameResult,
   TaskFrameThumb,
   TaskMaterialSnapshot
 } from '../../../../shared/taskInspector';
 import { sanitizeUserErrorSummary } from '../../../../shared/sanitizeError';
+import { matchesShortcutEvent } from '../../../../shared/shortcutRegistry';
+import type { MediaIdentity } from '../../../../shared/mediaIdentity';
 import { desktopShortcutLabels } from '../../../../shared/shortcutLabels';
+import { getEffectiveShortcuts, setShortcutOverrides } from '../shortcuts/effectiveShortcuts';
 import { normalizeCourseUrl } from '../../../../shared/url';
+import { CourseBoundsDeduper, type CourseBoundsEnvelope } from './courseBoundsDeduper';
+import { publishPlaybackTick, syncPlaybackClockFromState } from './playbackClockStore';
 import type { FlashcardsClientApi } from '../../ui/FlashcardsReviewDrawer';
 import {
   cardsReducer,
@@ -127,6 +148,84 @@ export function buildTaskFrameDeleteRequestOptions(
     ok: true,
     options: { activeNoteRefs: scan.refs, recoveryRefsOk: true }
   };
+}
+
+/**
+ * Batch frame-delete preflight: scans localStorage draft recovery ONCE for the
+ * entire batch, then attaches the union of matching recovery refs plus the
+ * explicit `recoveryRefsOk: true` proof for main-process fail-closed guards.
+ */
+export function buildBatchTaskFrameDeleteRequestOptions(
+  cardIds: readonly string[],
+  options?: DraftRecoveryOptions
+):
+  | { ok: true; options: { activeNoteRefs: Array<{ cardId: string; lessonLabel: string }>; recoveryRefsOk: true } }
+  | { ok: false; error: string } {
+  const targetIds = new Set(cardIds);
+  const collected = collectRecoveryRefSyncPayloadsResult(options);
+  if (!collected.ok) return { ok: false, error: collected.error };
+  const merged = new Map<string, { cardId: string; lessonLabel: string }>();
+  for (const payload of collected.payloads) {
+    for (const ref of payload.refs) {
+      if (!targetIds.has(ref.cardId)) continue;
+      merged.set(`${ref.cardId}::${ref.lessonLabel}`, {
+        cardId: ref.cardId,
+        lessonLabel: ref.lessonLabel
+      });
+    }
+  }
+  return {
+    ok: true,
+    options: { activeNoteRefs: [...merged.values()], recoveryRefsOk: true }
+  };
+}
+
+/**
+ * C01: replaces `playback.currentTime` on the cached AppState object in-place so
+ * event-time readers (timestamp insertion, audio ring offsets, background
+ * distill metadata) always see the latest tick WITHOUT triggering a React
+ * re-render of `useStudyDesk`'s owner (WorkbenchPage).
+ */
+export function applyPlaybackTickToAppState(
+  state: AppState | null,
+  tick: PlaybackTickPayload
+): AppState | null {
+  if (!state) return state;
+  const prev = state.playback;
+  const media: MediaIdentity | null | undefined = prev.media
+    ? { ...prev.media, paused: tick.paused, ended: tick.ended }
+    : prev.media;
+  const nextPlayback: PlaybackState = {
+    ...prev,
+    currentTime: tick.currentTime,
+    duration: tick.duration,
+    paused: tick.paused,
+    ended: tick.ended,
+    seeking: tick.seeking,
+    playbackRate: tick.playbackRate,
+    ...(media !== undefined ? { media } : {}),
+    ...(tick.mediaKey ? { mediaKey: tick.mediaKey } : {})
+  };
+  state.playback = nextPlayback;
+  return state;
+}
+
+/**
+ * Live playback clock reader for event handlers (timestamp insert / inline image
+ * anchor) and audio gating. Reads the latest ref so callers never need root re-renders.
+ */
+export function useLivePlaybackState(state: AppState | null): {
+  playbackRef: RefObject<PlaybackState | null>;
+  getCurrentPlayback: () => PlaybackState | null;
+} {
+  const playbackRef = useRef<PlaybackState | null>(state?.playback ?? null);
+  useLayoutEffect(() => {
+    playbackRef.current = state?.playback ?? null;
+  }, [state?.playback]);
+  // Update synchronously on every render too so immediate callbacks read latest.
+  playbackRef.current = state?.playback ?? null;
+  const getCurrentPlayback = useCallback(() => playbackRef.current, []);
+  return { playbackRef, getCurrentPlayback };
 }
 
 export const VAULT_SWITCH_BLOCK_MESSAGE = '笔记尚未保存，请结束输入或解决保存冲突后再切换模块';
@@ -329,6 +428,8 @@ export function createCourseOpenFlow(deps: CourseOpenFlowDeps): CourseOpenFlow {
 
 export interface StudyDeskController {
   state: AppState | null;
+  playbackRef: RefObject<PlaybackState | null>;
+  getCurrentPlayback: () => PlaybackState | null;
   cardsState: CardsUiState;
   toasts: ToastItem[];
   focusRequest: { cardId: string; nonce: number } | null;
@@ -365,6 +466,8 @@ export interface StudyDeskController {
   promoteManualSession: (input: PromoteManualSessionInput) => Promise<DistillTaskActionResult>;
   updateTask: (input: UpdateDistillTaskInput) => Promise<DistillTaskActionResult>;
   deleteTask: (taskId: string) => Promise<boolean>;
+  assignTasksProject: (input: TaskAssignProjectInput) => Promise<TaskAssignProjectResult>;
+  setTasksArchived: (input: TaskSetArchivedInput) => Promise<TaskSetArchivedResult>;
   deleteAnnotation: (id: string) => Promise<boolean>;
   openModuleWindow: (moduleId: ModuleId) => Promise<OpenModuleWindowResult>;
   revealChromeExtension: () => void;
@@ -382,6 +485,7 @@ export interface StudyDeskController {
   reindexKb: () => Promise<KbReindexResult | null>;
   searchKb: (query: string, limit?: number) => Promise<KbSearchResult>;
   runOfflineAsr: (taskId: string) => Promise<DistillTaskActionResult>;
+  finishPreparation: (taskId: string) => Promise<DistillTaskActionResult>;
   generateAiDraft: (taskId: string) => Promise<AiDraftResult>;
   readAiDraft: (taskId: string) => Promise<AiDraftResult>;
   publishAiDraft: (input: PublishAiDraftInput) => Promise<AiDraftResult>;
@@ -391,6 +495,10 @@ export interface StudyDeskController {
     maxPerTask?: number
   ) => Promise<Record<string, TaskFrameThumb[]>>;
   deleteTaskFrame: (taskId: string, cardId: string) => Promise<DeleteTaskFrameResult>;
+  deleteTaskFrames: (
+    taskId: string,
+    cardIds: string[]
+  ) => Promise<BatchDeleteTaskFramesResult>;
   getTaskCoverage: (taskId: string) => Promise<TaskCoverageReport | null>;
   startTaskBackfill: (input: {
     taskId: string;
@@ -555,6 +663,13 @@ export function useStudyDesk(options?: { courseShortcutsEnabled?: boolean }): St
   const shortcutsEnabledRef = useRef(courseShortcutsEnabled);
   shortcutsEnabledRef.current = courseShortcutsEnabled;
   const [state, setState] = useState<AppState | null>(null);
+  const stateRef = useRef<AppState | null>(null);
+  const playbackRef = useRef<PlaybackState | null>(null);
+  const getCurrentPlayback = useCallback(() => playbackRef.current, []);
+  const courseBoundsDeduperRef = useRef<CourseBoundsDeduper | null>(null);
+  if (!courseBoundsDeduperRef.current) {
+    courseBoundsDeduperRef.current = new CourseBoundsDeduper();
+  }
   const [cardsState, dispatch] = useReducer(cardsReducer, initialCardsState);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [focusRequest, setFocusRequest] = useState<{ cardId: string; nonce: number } | null>(null);
@@ -584,7 +699,11 @@ export function useStudyDesk(options?: { courseShortcutsEnabled?: boolean }): St
   }, []);
 
   const applySnapshot = useCallback((snapshot: SnapshotPayload) => {
+    stateRef.current = snapshot.state;
+    playbackRef.current = snapshot.state?.playback ?? null;
+    syncPlaybackClockFromState(snapshot.state?.playback);
     setState(snapshot.state);
+    setShortcutOverrides(snapshot.state?.settingsSummary?.shortcuts);
     dispatch({
       type: 'cards/loaded',
       payload: {
@@ -604,11 +723,23 @@ export function useStudyDesk(options?: { courseShortcutsEnabled?: boolean }): St
     });
     const unsubscribers = [
       api.onState((next) => {
-        setState(next);
-        if (next.currentCardId) {
+        stateRef.current = next;
+        playbackRef.current = next?.playback ?? null;
+        syncPlaybackClockFromState(next?.playback);
+        setState((prev) => (prev === next ? prev : next));
+        setShortcutOverrides(next?.settingsSummary?.shortcuts);
+        if (next.currentCardId && next.currentCardId !== currentCardRef.current) {
           dispatch({ type: 'cards/setCurrent', cardId: next.currentCardId });
         }
       }),
+      api.onPlaybackTick?.((tick) => {
+        publishPlaybackTick(tick);
+        const current = stateRef.current;
+        if (!current) return;
+        const updated = applyPlaybackTickToAppState(current, tick);
+        stateRef.current = updated;
+        playbackRef.current = updated?.playback ?? null;
+      }) ?? (() => undefined),
       api.onCards((payload) => dispatch({ type: 'cards/loaded', payload })),
       api.onFocusNote(({ cardId }) => setFocusRequest({ cardId, nonce: Date.now() })),
       api.onToast((toast) => pushToast(toast.tone, toast.text)),
@@ -706,14 +837,14 @@ export function useStudyDesk(options?: { courseShortcutsEnabled?: boolean }): St
       ) {
         return;
       }
-      const key = event.key.toLowerCase();
-      if (key === 's' && shortcutsEnabledRef.current) {
+      const effective = getEffectiveShortcuts();
+      if (matchesShortcutEvent(event, effective['workbench.captureFrame']) && shortcutsEnabledRef.current) {
         event.preventDefault();
         void window.studydesk?.startSelection();
-      } else if (key === 'a' && shortcutsEnabledRef.current) {
+      } else if (matchesShortcutEvent(event, effective['workbench.grabAudioTranscript']) && shortcutsEnabledRef.current) {
         event.preventDefault();
         void window.studydesk?.requestAudioGrab();
-      } else if (key === 'e') {
+      } else if (event.key.toLowerCase() === 'e') {
         const currentCardId = currentCardRef.current;
         if (currentCardId) {
           event.preventDefault();
@@ -842,6 +973,10 @@ export function useStudyDesk(options?: { courseShortcutsEnabled?: boolean }): St
   }, []);
 
   const setCourseBounds = useCallback((bounds: ViewportBounds) => {
+    const deduper = courseBoundsDeduperRef.current!;
+    const envelope = bounds as CourseBoundsEnvelope;
+    if (!deduper.shouldSend(envelope)) return;
+    deduper.markSent(envelope);
     window.studydesk?.setCourseBounds?.(bounds);
   }, []);
 
@@ -981,6 +1116,26 @@ export function useStudyDesk(options?: { courseShortcutsEnabled?: boolean }): St
     [pushToast]
   );
 
+  const assignTasksProject = useCallback(
+    async (input: TaskAssignProjectInput): Promise<TaskAssignProjectResult> => {
+      if (!window.studydesk?.assignTasksProject) {
+        return { ok: false, error: '项目归入接口尚未就绪' };
+      }
+      return window.studydesk.assignTasksProject(input);
+    },
+    []
+  );
+
+  const setTasksArchived = useCallback(
+    async (input: TaskSetArchivedInput): Promise<TaskSetArchivedResult> => {
+      if (!window.studydesk?.setTasksArchived) {
+        return { ok: false, error: '任务归档接口尚未就绪' };
+      }
+      return window.studydesk.setTasksArchived(input);
+    },
+    []
+  );
+
   const deleteAnnotation = useCallback(async (id: string): Promise<boolean> => {
     if (!window.studydesk?.deleteAnnotation) return false;
     const res = await window.studydesk.deleteAnnotation(id);
@@ -1034,7 +1189,10 @@ export function useStudyDesk(options?: { courseShortcutsEnabled?: boolean }): St
       if (!window.studydesk?.updateSettings) {
         return { ok: false, error: '设置保存接口尚未就绪' };
       }
-      return window.studydesk.updateSettings(input);
+      const res = await window.studydesk.updateSettings(input);
+      if (res.settings?.shortcuts) setShortcutOverrides(res.settings.shortcuts);
+      else if (res.ok && input.shortcuts) setShortcutOverrides(input.shortcuts);
+      return res;
     },
     []
   );
@@ -1133,6 +1291,30 @@ export function useStudyDesk(options?: { courseShortcutsEnabled?: boolean }): St
         return res;
       } catch (error) {
         const message = `未能完成语音转写：${error instanceof Error ? error.message : String(error)}`;
+        pushToast('error', message);
+        return { ok: false, error: message };
+      }
+    },
+    [pushToast]
+  );
+
+  const finishPreparation = useCallback(
+    async (taskId: string): Promise<DistillTaskActionResult> => {
+      if (!window.studydesk?.finishPreparation) {
+        const error = '结束备料接口尚未就绪';
+        pushToast('error', error);
+        return { ok: false, error };
+      }
+      try {
+        const res = await window.studydesk.finishPreparation(taskId);
+        if (res.ok) {
+          pushToast('success', res.message || '已结束备料，现有素材已进入待蒸馏');
+        } else {
+          pushToast('error', res.error || '结束备料失败');
+        }
+        return res;
+      } catch (error) {
+        const message = `结束备料失败：${error instanceof Error ? error.message : String(error)}`;
         pushToast('error', message);
         return { ok: false, error: message };
       }
@@ -1241,6 +1423,86 @@ export function useStudyDesk(options?: { courseShortcutsEnabled?: boolean }): St
       return window.studydesk.tasks.deleteFrame(taskId, cardId, preflight.options);
     },
     [pushToast]
+  );
+
+  const deleteTaskFrames = useCallback(
+    async (taskId: string, cardIds: string[]): Promise<BatchDeleteTaskFramesResult> => {
+      const uniqueIds = Array.from(new Set(cardIds.filter((id) => typeof id === 'string' && id)));
+      if (uniqueIds.length === 0) {
+        return {
+          ok: true,
+          taskId,
+          okCount: 0,
+          failCount: 0,
+          deletedCardIds: [],
+          failedCardIds: [],
+          remainingFrames: 0,
+          results: []
+        };
+      }
+      if (!window.studydesk?.tasks?.deleteFrames) {
+        // Fallback only for legacy bridges without batch IPC.
+        if (!window.studydesk?.tasks?.deleteFrame) {
+          return {
+            ok: false,
+            taskId,
+            okCount: 0,
+            failCount: uniqueIds.length,
+            deletedCardIds: [],
+            failedCardIds: uniqueIds,
+            remainingFrames: 0,
+            results: uniqueIds.map((cardId) => ({
+              cardId,
+              ok: false,
+              error: '批量删帧接口尚未就绪'
+            })),
+            error: '批量删帧接口尚未就绪'
+          };
+        }
+        const results: BatchDeleteTaskFramesResult['results'] = [];
+        for (const cardId of uniqueIds) {
+          const single = await deleteTaskFrame(taskId, cardId);
+          results.push({
+            cardId,
+            ok: single.ok,
+            ...(single.error ? { error: single.error } : {}),
+            remainingFrames: single.remainingFrames
+          });
+        }
+        const deletedCardIds = results.filter((item) => item.ok).map((item) => item.cardId);
+        const failedCardIds = results.filter((item) => !item.ok).map((item) => item.cardId);
+        const lastFailure = results.find((item) => !item.ok);
+        return {
+          ok: failedCardIds.length === 0,
+          taskId,
+          okCount: deletedCardIds.length,
+          failCount: failedCardIds.length,
+          deletedCardIds,
+          failedCardIds,
+          remainingFrames: results.at(-1)?.remainingFrames ?? 0,
+          results,
+          ...(lastFailure?.error ? { lastError: lastFailure.error } : {})
+        };
+      }
+      const preflight = buildBatchTaskFrameDeleteRequestOptions(uniqueIds);
+      if (!preflight.ok) {
+        pushToast('error', `${preflight.error}，已拒绝删除所选截图，请重试`);
+        return {
+          ok: false,
+          taskId,
+          okCount: 0,
+          failCount: uniqueIds.length,
+          deletedCardIds: [],
+          failedCardIds: [...uniqueIds],
+          remainingFrames: 0,
+          results: uniqueIds.map((cardId) => ({ cardId, ok: false, error: preflight.error })),
+          lastError: preflight.error,
+          error: preflight.error
+        };
+      }
+      return window.studydesk.tasks.deleteFrames(taskId, uniqueIds, preflight.options);
+    },
+    [deleteTaskFrame, pushToast]
   );
 
   const getTaskCoverage = useCallback(
@@ -1363,6 +1625,8 @@ export function useStudyDesk(options?: { courseShortcutsEnabled?: boolean }): St
 
   return {
     state,
+    playbackRef,
+    getCurrentPlayback,
     cardsState,
     toasts,
     focusRequest,
@@ -1399,6 +1663,8 @@ export function useStudyDesk(options?: { courseShortcutsEnabled?: boolean }): St
     promoteManualSession,
     updateTask,
     deleteTask,
+    assignTasksProject,
+    setTasksArchived,
     deleteAnnotation,
     openModuleWindow,
     revealChromeExtension,
@@ -1416,12 +1682,14 @@ export function useStudyDesk(options?: { courseShortcutsEnabled?: boolean }): St
     reindexKb,
     searchKb,
     runOfflineAsr,
+    finishPreparation,
     generateAiDraft,
     readAiDraft,
     publishAiDraft,
     inspectTask,
     fetchTaskThumbs,
     deleteTaskFrame,
+    deleteTaskFrames,
     getTaskCoverage,
     startTaskBackfill,
     videoActionOnTask,

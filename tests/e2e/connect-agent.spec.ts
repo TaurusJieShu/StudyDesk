@@ -30,7 +30,7 @@ afterAll(() => {
 });
 
 describe('设置 → 外部连接（MCP / Chrome）', () => {
-  test('显示接收端/命令/配置（不含 token），自检列出 40 个工具并拿到 pack，可复制配置', async () => {
+  test('显示接收端/命令/配置（不含 token），自检列出 46 个核心工具并拿到 pack，可复制配置', async () => {
     const { app, page } = await launchApp({
       vaultDir,
       userDataDir,
@@ -54,7 +54,9 @@ describe('设置 → 外部连接（MCP / Chrome）', () => {
       );
 
       const connectionsText = await page.getByTestId('settings-module').innerText();
-      expect(connectionsText).toContain('连接外部 Agent（本机 MCP · 40 工具）');
+      expect(connectionsText).toContain(
+        '连接外部 Agent（本机 MCP · 46 核心工具；开启样本收集后 48）'
+      );
       expect(connectionsText).toContain('Chrome 扩展联动与 Cookie 复用');
       expect(connectionsText).toContain(receiver.url);
       expect(connectionsText).toContain('本机鉴权已就绪');
@@ -75,9 +77,9 @@ describe('设置 → 外部连接（MCP / Chrome）', () => {
       const result = page.getByTestId('agent-check-output');
       await expect(result).toBeVisible({ timeout: 30_000 });
       await expect(result).toContainText('连接自检通过', { timeout: 30_000 });
-      await expect(result).toContainText('MCP 工具：40 个', { timeout: 30_000 });
+      await expect(result).toContainText('MCP 工具：46 个', { timeout: 30_000 });
       const checkText = await result.innerText();
-      expect(checkText).toContain('MCP 工具：40 个');
+      expect(checkText).toContain('MCP 工具：46 个');
       expect(checkText).toContain('list_distill_tasks');
       expect(checkText).toContain('mark_task_distilled');
       expect(checkText).toContain('search_knowledge_base');

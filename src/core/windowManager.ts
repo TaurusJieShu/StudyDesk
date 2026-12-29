@@ -65,6 +65,21 @@ export interface WindowManagerOptions {
 
 const MIN_VISIBLE_SIDE = 8;
 
+interface NativeViewCache {
+  bounds: BoundsRect | null;
+  visible: boolean | null;
+}
+
+function sameBounds(left: BoundsRect | null, right: BoundsRect): boolean {
+  return (
+    left !== null &&
+    left.x === right.x &&
+    left.y === right.y &&
+    left.width === right.width &&
+    left.height === right.height
+  );
+}
+
 function clamp(value: number, min: number, max: number): number {
   if (max < min) return min;
   return Math.min(max, Math.max(min, value));
@@ -102,6 +117,8 @@ export class WindowManager {
   private courseVisible = false;
   private uiZoomFactor = 1;
   private disposed = false;
+  private readonly courseViewCache: NativeViewCache = { bounds: null, visible: null };
+  private readonly selectorViewCache: NativeViewCache = { bounds: null, visible: null };
 
   constructor(options: WindowManagerOptions) {
     this.window = options.window;
@@ -381,6 +398,36 @@ export class WindowManager {
     };
   }
 
+  /**
+   * Applies bounds and visibility to one native view only when something
+   * actually changed. Splitter drags and sidebar toggles report the same rect
+   * through multiple paths (sync, rAF, ResizeObserver, window resize); this
+   * keeps redundant native `setBounds` calls off the main thread (C07).
+   * Visibility changes — especially hiding — are never skipped.
+   */
+  private applyNativeView(
+    view: ViewLike,
+    cache: NativeViewCache,
+    rect: BoundsRect,
+    visible: boolean
+  ): void {
+    const boundsChanged = !sameBounds(cache.bounds, rect);
+    const visibilityChanged = cache.visible !== visible;
+    if (!boundsChanged && !visibilityChanged) return;
+    try {
+      if (boundsChanged) {
+        view.setBounds(rect);
+        cache.bounds = { ...rect };
+      }
+      if (visibilityChanged) {
+        view.setVisible(visible);
+        cache.visible = visible;
+      }
+    } catch {
+      // A destroyed view must not break layout for the rest of the app.
+    }
+  }
+
   private applyLayout(): void {
     if (this.disposed) return;
     try {
@@ -396,18 +443,13 @@ export class WindowManager {
       ? this.domBounds.visible && rect.width >= MIN_VISIBLE_SIDE && rect.height >= MIN_VISIBLE_SIDE
       : false;
     this.courseVisible = visible;
-    try {
-      this.courseView.setBounds(rect);
-      this.courseView.setVisible(visible);
-    } catch {
-      // A destroyed view must not break layout for the rest of the app.
-    }
-    try {
-      this.selectorView.setBounds(rect);
-      this.selectorView.setVisible(visible && this.selectionActive);
-    } catch {
-      // ignore
-    }
+    this.applyNativeView(this.courseView, this.courseViewCache, rect, visible);
+    this.applyNativeView(
+      this.selectorView,
+      this.selectorViewCache,
+      rect,
+      visible && this.selectionActive
+    );
   }
 
   private focusMainWindow(): void {

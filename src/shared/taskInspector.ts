@@ -17,6 +17,7 @@ export interface TaskFrameThumb {
 }
 
 export interface TaskFramePreview {
+  userFrameValue?: 'useful' | 'unnecessary';
   cardId: string;
   anchorSeconds: number | null;
   anchorLabel: string;
@@ -62,6 +63,8 @@ export interface TaskMaterialSnapshot {
   packId: string | null;
   kind: DistillTaskKind;
   status: DistillTaskStatus;
+  /** ISO time when a resumable interruption was recorded (web-auto only). */
+  interruptedAt?: string | null;
   summary: TaskHumanSummary;
   /** Unified KPI stats for the detail-page stat strip. */
   stats?: UnifiedTaskSummaryStats;
@@ -91,5 +94,25 @@ export interface DeleteTaskFrameResult {
   taskId: string;
   cardId: string;
   remainingFrames: number;
+  error?: string;
+}
+
+export interface BatchDeleteTaskFrameItem {
+  cardId: string;
+  ok: boolean;
+  error?: string;
+  remainingFrames?: number;
+}
+
+export interface BatchDeleteTaskFramesResult {
+  ok: boolean;
+  taskId: string;
+  okCount: number;
+  failCount: number;
+  deletedCardIds: string[];
+  failedCardIds: string[];
+  remainingFrames: number;
+  results: BatchDeleteTaskFrameItem[];
+  lastError?: string;
   error?: string;
 }

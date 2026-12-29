@@ -82,6 +82,8 @@ const MACH_O_MAGICS = new Set([
 // Only these reviewed binary assets are permitted in a public snapshot.
 const APPROVED_BINARY_PATHS = new Set([
   'resources/icons/StudyDesk.icns',
+  'resources/icons/StudyDesk.ico',
+  'resources/icons/StudyDesk-256.png',
   'tests/fixtures/course-fixture.mp4',
   ...['concept-4', 'concept-18', 'derivation-6', 'derivation-17'].map(
     (name) => `tests/fixtures/single-distill/${name}.png`
@@ -120,6 +122,8 @@ export function normalizeRepoRelPath(relPath) {
 export function isForbiddenArtifactPath(rawRelPath) {
   const rel = normalizeRepoRelPath(rawRelPath);
   const base = path.posix.basename(rel).toLowerCase();
+  if (rel.toLowerCase().split('/').includes('frame-feedback')) return true;
+  if (base === 'dataset.jsonl' || base === 'summary.json') return true;
   if (FORBIDDEN_ARTIFACT_BASENAMES.has(base)) return true;
   if (base.startsWith('.env.')) return true;
   if (FORBIDDEN_ARTIFACT_SUFFIXES.some((suffix) => base.endsWith(suffix))) return true;

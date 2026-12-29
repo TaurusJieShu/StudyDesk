@@ -374,7 +374,7 @@ v.currentTime=12; v.paused=false; v.play=()=>Promise.resolve();
     await expect(page.getByTestId('distill-strategy-modal')).toHaveCount(0);
 
     const detachPromise = app.waitForEvent('window', { timeout: 8_000 });
-    await page.getByRole('button', { name: '独立窗口打开待蒸馏页' }).click();
+    await page.getByRole('button', { name: '独立窗口打开蒸馏池页' }).click();
     const queueWin = await detachPromise;
     await queueWin.waitForLoadState('domcontentloaded');
     queueWin.setDefaultTimeout(8_000);

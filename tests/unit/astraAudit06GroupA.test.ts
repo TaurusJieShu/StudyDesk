@@ -1147,11 +1147,12 @@ describe('Astra #06 P1-07 — NSIS manifest anchoring', () => {
       .filter((line) => /^(?:Delete \/REBOOTOK|RMDir) "/.test(line));
     expect(manifestLines.length).toBeGreaterThan(3);
     for (const line of manifestLines) {
-      if (line === 'RMDir "$INSTDIR"') continue;
+      if (line === 'RMDir "$INSTDIR"' || line === 'RMDir "$SMPROGRAMS\\StudyDesk"') continue;
       expect(line).toContain('"$INSTDIR\\');
     }
     expect(section).toContain('Delete /REBOOTOK "$INSTDIR\\resources\\app\\$$helper.js"');
     expect(section).toContain('RMDir "$INSTDIR\\resources\\app\\dist"');
+    expect(section).toContain('RMDir "$SMPROGRAMS\\StudyDesk"');
     expect(section).not.toMatch(/RMDir\s+\/r/i);
 
     for (const invalid of [

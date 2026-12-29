@@ -61,6 +61,9 @@ export interface DistillTask {
   audioCardIds?: string[];
   /** True when the session visual frame budget was reached. */
   frameLimitReached?: boolean;
+  /** Item 284: current visual pool fill and successful prioritized replacements. */
+  poolSize?: number;
+  replacedFrames?: number;
   /** Same-page media identity for URL-stable feeds (Douyin/feed platforms). */
   mediaKey?: string | null;
   /** Private AI draft file path (never written directly to Vault until explicit user publish). */
@@ -79,6 +82,22 @@ export interface DistillTask {
   sourceOriginalPath?: string | null;
   /** Monotonic per-task draft generation counter; bumped on pack rebinding and each generation claim. */
   draftGenerationSeq?: number;
+  /** Explicit StudyDesk desk project (`study_projects.id`); null means ungrouped. */
+  projectId: string | null;
+  /**
+   * ISO timestamp when the user explicitly removed this task from project
+   * grouping. While set, linked desk source names must not auto-regroup it.
+   */
+  projectRemovedAt?: string | null;
+  /** ISO timestamp when the task was archived; null means active. */
+  archivedAt: string | null;
+  /**
+   * ISO timestamp when a `web-auto` background distill session was interrupted
+   * (app quit / crash) and the task is safely resumable. Null means no known
+   * interruption. Status stays `preparing` so downstream MCP/pipeline
+   * semantics are unchanged; this is only a runtime/persistence marker.
+   */
+  interruptedAt?: string | null;
   error: string | null;
   createdAt: string;
   updatedAt: string;
@@ -145,6 +164,10 @@ export interface StartWebDistillInput {
   singleVideoUrl?: string | null;
   durationSeconds?: number | null;
   pageUrl?: string;
+  /** Explicit task to continue instead of creating a new one (same video only). */
+  resumeTaskId?: string;
+  /** Current playback rate at session start, used only for the initial timer cadence. */
+  playbackRate?: number;
 }
 
 export interface PromoteManualSessionInput {
@@ -208,6 +231,8 @@ export interface UpdateDistillTaskInput {
   cardIds?: string[];
   audioCardIds?: string[];
   frameLimitReached?: boolean;
+  poolSize?: number;
+  replacedFrames?: number;
   mediaKey?: string | null;
   aiDraftPath?: string | null;
   aiDraftModel?: string | null;
@@ -218,8 +243,14 @@ export interface UpdateDistillTaskInput {
   vaultVideoSha256?: string | null;
   vaultVideoBytes?: number | null;
   sourceOriginalPath?: string | null;
+  /** Sets the explicit removal marker when clearing a project outside the assignment IPC. */
+  projectRemovedAt?: string | null;
   /** Optional compare-and-swap guard: update only applies when current packId equals this value. */
   expectedPackId?: string | null;
+  /** Optional archive timestamp update (used by isolated recovery/rollback paths). */
+  archivedAt?: string | null;
+  /** Marks/clears a known resumable interruption (web-auto capture only). */
+  interruptedAt?: string | null;
   error?: string | null;
   contentProfile?: DistillContentPresetId;
 }

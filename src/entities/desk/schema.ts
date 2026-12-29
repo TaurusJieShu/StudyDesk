@@ -50,6 +50,7 @@ export const STUDY_DESK_TABLE_SQL = `
     source_url TEXT,
     local_path TEXT,
     vault_rel_path TEXT,
+    relative_dir TEXT,
     sha256 TEXT,
     bytes INTEGER CHECK (bytes IS NULL OR bytes > 0),
     task_id TEXT,
@@ -86,6 +87,10 @@ export const STUDY_DESK_TABLE_SQL = `
  */
 export function ensureStudyDeskTables(db: DatabaseSync): void {
   db.exec(STUDY_DESK_TABLE_SQL);
+  const columns = db.prepare('PRAGMA table_info(study_desk_items)').all() as Row[];
+  if (!columns.some((column) => column.name === 'relative_dir')) {
+    db.exec('ALTER TABLE study_desk_items ADD COLUMN relative_dir TEXT');
+  }
 }
 
 export function initStudyDeskSchema(
@@ -150,6 +155,7 @@ export interface DistillTaskSourceRow {
   contentProfile: string | null;
   kind: DistillTaskSourceKind;
   status: string;
+  error: string | null;
   title: string;
   lesson: string;
   sourceUrl: string;
@@ -174,6 +180,7 @@ export function distillTaskSourceFromRow(row: Row): DistillTaskSourceRow {
     contentProfile: nullableString(row.content_profile),
     kind: normalizeTaskKind(row.kind),
     status: stringValue(row.status) || 'queued',
+    error: nullableString(row.error),
     title: stringValue(row.title),
     lesson: stringValue(row.lesson),
     sourceUrl: stringValue(row.source_url),

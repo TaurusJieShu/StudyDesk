@@ -133,11 +133,14 @@ function writeExecutable(filePath: string, body: string): string {
 }
 
 function makeNodeScript(dir: string, name: string, body: string): string {
-  return writeExecutable(path.join(dir, name), `#!${process.execPath}\n${body}\n`);
+  const version =
+    name === 'yt-dlp' ? "if (process.argv[2] === '--version') process.exit(0);\n" : '';
+  return writeExecutable(path.join(dir, name), `#!${process.execPath}\n${version}${body}\n`);
 }
 
 function makeShScript(dir: string, name: string, body: string): string {
-  return writeExecutable(path.join(dir, name), `#!/bin/sh\n${body}\n`);
+  const version = name === 'yt-dlp' ? 'if [ "$1" = "--version" ]; then exit 0; fi\n' : '';
+  return writeExecutable(path.join(dir, name), `#!/bin/sh\n${version}${body}\n`);
 }
 
 beforeAll(() => {
@@ -276,6 +279,7 @@ function setupFixture(name: string, options: FixtureOptions = {}): Fixture {
   };
   const service = new VideoDistillServiceImpl({
     scenePollMs: options.scenePollMs ?? 20,
+    getPollIntervalMs: (base) => base,
     audioStopTimeoutMs: options.audioStopTimeoutMs,
     finalChunkGraceMs: options.finalChunkGraceMs,
     disposeDrainTimeoutMs: options.disposeDrainTimeoutMs,
@@ -972,7 +976,7 @@ describe('v0.7 A02/A03 audio companions never fake visual frames or eat the fram
     }
   });
 
-  it('stops calling captureFrame at the 300-frame budget, flags frameLimitReached and keeps recording audio', async () => {
+  it('keeps probing after reaching the 300-frame budget, reports the bounded pool and keeps recording audio', async () => {
     const fixture = setupFixture('a03-frame-limit', { scenePollMs: 1 });
     try {
       const url = 'http://127.0.0.1:9/a03.html';
@@ -1026,18 +1030,14 @@ describe('v0.7 A02/A03 audio companions never fake visual frames or eat the fram
       const taskId = started.task!.id;
       await waitForCondition(
         () => fixture.service.getAutoCaptureState().capturedFrames >= 300,
-        40_000,
+        20_000,
         '300 captured frames'
-      );
-      await waitForCondition(
-        () => fixture.service.getAutoCaptureState().frameLimitReached === true,
-        5000,
-        'frameLimitReached flag'
       );
       const callsAtLimit = calls;
       await new Promise((resolve) => setTimeout(resolve, 80));
-      expect(calls).toBe(callsAtLimit);
-      expect(callsAtLimit).toBe(300);
+      expect(calls).toBeGreaterThan(callsAtLimit);
+      expect(fixture.service.getAutoCaptureState().capturedFrames).toBeLessThanOrEqual(300);
+      expect(fixture.service.getAutoCaptureState().frameLimitReached).not.toBe(true);
 
       const audio = await fixture.service.ingestAudioChunk({
         taskId,
@@ -1049,9 +1049,9 @@ describe('v0.7 A02/A03 audio companions never fake visual frames or eat the fram
       expect(audio.ok).toBe(true);
       await fixture.service.stopWebDistill();
       const task = fixture.tasks.getTask(taskId);
-      expect(task?.frameCount).toBe(300);
-      expect(task?.frameLimitReached).toBe(true);
-      expect(task?.coverageNote).toContain('帧上限');
+      expect(task?.frameCount).toBeLessThanOrEqual(300);
+      expect(task?.frameLimitReached).toBe(false);
+      expect(task?.coverageNote).toContain('优先池');
       expect(task?.audioChunkCount).toBe(1);
     } finally {
       await closeFixture(fixture);
@@ -1138,6 +1138,7 @@ describe('v0.7 A05 retryable ASR failures and task columns', () => {
         'asr_provider',
         'audio_chunk_count',
         'frame_limit_reached',
+        'replaced_frames',
         'ai_draft_path',
         'ai_draft_model',
         'ai_draft_at'
@@ -1417,6 +1418,11 @@ describe('v0.7 A06 offline speed metadata and shared timeline remap', () => {
       });
       expect(ingested.ok).toBe(true);
       const audioCard = fixture.store.listDay(DAY).find((card) => Boolean(card.audio));
+      await waitForCondition(
+        () => Boolean(fixture.store.readCardWithMeta(audioCard!.id)?.transcript?.length),
+        5_000,
+        'realtime transcript to be persisted'
+      );
       const meta = fixture.store.readCardWithMeta(audioCard!.id);
       expect(meta?.transcript).toEqual([{ time: 3, text: '实时片段' }]);
       expect(
@@ -2832,8 +2838,11 @@ describe('v0.7 W07 graceful dispose persists interrupted sessions', () => {
     await fixture.service.dispose();
     expect(Date.now() - startedAt).toBeLessThan(2000);
     const task = fixture.tasks.getTask(taskId);
-    expect(task?.status).toBe('failed');
-    expect(task?.progressLabel).toContain('中断');
+    // Item 301: a quit must not turn web-auto work into a dead-end failure;
+    // the same `preparing` enum + interrupted marker keeps it resumable.
+    expect(task?.status).toBe('preparing');
+    expect(task?.interruptedAt).toBeTruthy();
+    expect(task?.progressLabel).toContain('已暂停');
     expect(task?.pendingAudioChunks).toBeGreaterThanOrEqual(1);
     expect(task?.coverageNote).toContain('应用退出中断');
     const after = await fixture.service.startWebDistill(

@@ -2787,9 +2787,10 @@ interface HttpTestServer {
 
 async function startV3HttpServer(
   service: PracticeV3Service,
-  log?: (type: string, data?: object) => void
+  log?: (type: string, data?: object) => void,
+  onChanged?: (path: string) => void
 ): Promise<HttpTestServer> {
-  const route = createPracticeV3Routes(service, log);
+  const route = createPracticeV3Routes(service, log, onChanged);
   const server = http.createServer((req, res) => {
     void (async () => {
       try {
@@ -2862,7 +2863,8 @@ async function apiRequest(
 describe('Local HTTP router (/api/practice/v3/*)', () => {
   it('serves the complete V3 endpoint surface with normalized errors and anti-leak behavior', async () => {
     const fixture = makeFixture();
-    const server = await startV3HttpServer(fixture.service);
+    const changes: string[] = [];
+    const server = await startV3HttpServer(fixture.service, undefined, (path) => changes.push(path));
     const base = '/api/practice/v3';
 
     const overview0 = await apiRequest(server.baseUrl, 'GET', `${base}/overview`);
@@ -2987,6 +2989,16 @@ describe('Local HTTP router (/api/practice/v3/*)', () => {
     expect(draft.status).toBe(200);
     expect(draft.json.data?.draftVersion).toBe(1);
     expect(JSON.stringify(draft.json)).not.toContain('"answer"');
+    // Reopening and refreshing the draft must retrieve the saved version and answers.
+    const reopened = await apiRequest(server.baseUrl, 'GET', `${base}/papers/${encodeURIComponent(paperId)}`);
+    expect(reopened.status).toBe(200);
+    expect(reopened.json.data?.paper).toMatchObject({ draftVersion: 1 });
+    expect(reopened.json.data?.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ questionId: qSingle, userAnswer: 'A' }),
+      expect.objectContaining({ questionId: qFill, userAnswer: 'my answer' })
+    ]));
+    const refreshed = await apiRequest(server.baseUrl, 'GET', `${base}/papers/${encodeURIComponent(paperId)}`);
+    expect(refreshed.json.data).toEqual(reopened.json.data);
     const staleDraft = await apiRequest(
       server.baseUrl,
       'PUT',
@@ -3062,7 +3074,7 @@ describe('Local HTTP router (/api/practice/v3/*)', () => {
     const issueId = createdIssue.json.data?.id as string;
     const issues = await apiRequest(server.baseUrl, 'GET', `${base}/issues?status=pending`);
     expect(issues.status).toBe(200);
-    expect(issues.json.data?.total).toBe(1);
+    expect(issues.json.data?.total).toBe(2);
     const updatedIssue = await apiRequest(
       server.baseUrl,
       'POST',
@@ -3071,6 +3083,7 @@ describe('Local HTTP router (/api/practice/v3/*)', () => {
     );
     expect(updatedIssue.status).toBe(200);
     expect(updatedIssue.json.data?.status).toBe('answered');
+    expect(changes).toContain(`/issues/${encodeURIComponent(issueId)}`);
 
     const board0 = await apiRequest(server.baseUrl, 'GET', `${base}/blackboard`);
     expect(board0.status).toBe(200);
@@ -3088,6 +3101,7 @@ describe('Local HTTP router (/api/practice/v3/*)', () => {
     });
     expect(pinned.status).toBe(200);
     expect(pinned.json.data?.affected).toBe(1);
+    expect(changes.filter((path) => path === '/blackboard/manage')).toHaveLength(2);
     const board = await apiRequest(
       server.baseUrl,
       'GET',
@@ -3442,5 +3456,182 @@ describe('practice-v3:* IPC handler factory', () => {
     const logged = JSON.stringify(logs[0]);
     expect(logged).not.toContain(['', 'Users', 'demo-user'].join('/'));
     expect(logged).toContain('[redacted-path]');
+  });
+});
+
+describe('issue flag persistence', () => {
+  it('retains a flag without a note and creates one issue for a correct answer', () => {
+    const fixture = makeFixture();
+    const question = createQuestion(fixture, { options: ['甲', '乙'], answer: 'A' });
+    const paper = createPaperFromIds(fixture, [question.id]);
+    fixture.service.saveDraft(paper.paper.id, {
+      expectedDraftVersion: 0,
+      items: [{ questionId: question.id, userAnswer: 'A', flaggedForIssue: true }]
+    });
+    expect(fixture.service.getPaper(paper.paper.id).items[0]?.flaggedForIssue).toBe(true);
+    fixture.service.submitPaper(paper.paper.id, { expectedDraftVersion: 1 });
+    expect(
+      fixture.service
+        .listIssues({ status: 'all' })
+        .items.filter((issue) => issue.questionId === question.id)
+    ).toHaveLength(1);
+  });
+});
+
+describe('atomic blackboard creation', () => {
+  it('rolls back a new batch when a supplied card is invalid', () => {
+    const fixture = makeFixture();
+    expect(() =>
+      fixture.service.manageBlackboard({
+        action: 'create_batch',
+        title: '批次',
+        items: [{ issueId: 'missing' }]
+      })
+    ).toThrow();
+    expect(fixture.scalar('SELECT COUNT(*) FROM practice_v3_blackboard_batches')).toBe(0);
+    const question = createQuestion(fixture);
+    const result = fixture.service.manageBlackboard({
+      action: 'create_batch',
+      title: '批次',
+      items: [{ questionId: question.id }]
+    });
+    expect(result.view.cards).toHaveLength(1);
+  });
+});
+
+describe('late grading order', () => {
+  it('keeps the newer paper schedule when an older paper is graded later', () => {
+    const fixture = makeFixture();
+    const question = createQuestion(fixture, { type: 'essay', options: [], answer: '参考答案' });
+    const oldPaper = createPaperFromIds(fixture, [question.id]);
+    fixture.service.saveDraft(oldPaper.paper.id, {
+      expectedDraftVersion: 0,
+      items: [{ questionId: question.id, userAnswer: '旧答案' }]
+    });
+    fixture.service.submitPaper(oldPaper.paper.id, { expectedDraftVersion: 1 });
+    fixture.advanceDays(1);
+    const newPaper = createPaperFromIds(fixture, [question.id]);
+    fixture.service.saveDraft(newPaper.paper.id, {
+      expectedDraftVersion: 0,
+      items: [{ questionId: question.id, userAnswer: '新答案' }]
+    });
+    fixture.service.submitPaper(newPaper.paper.id, { expectedDraftVersion: 1 });
+    fixture.service.recordResults(newPaper.paper.id, {
+      results: [{ questionId: question.id, result: 'correct' }]
+    });
+    fixture.service.recordResults(oldPaper.paper.id, {
+      results: [{ questionId: question.id, result: 'incorrect' }]
+    });
+    expect(
+      fixture.scalar(
+        'SELECT COUNT(*) FROM practice_v3_review_schedule WHERE question_id = ?',
+        question.id
+      )
+    ).toBe(0);
+    expect(fixture.service.listIssues({ paperId: oldPaper.paper.id }).items).toHaveLength(1);
+  });
+});
+
+describe('practice change notifications and historical images', () => {
+  it('notifies only successful writes and never on reads or failed writes', async () => {
+    const fixture = makeFixture();
+    const changes: string[] = [];
+    const server = await startV3HttpServer(fixture.service, undefined, (path) =>
+      changes.push(path)
+    );
+    await apiRequest(server.baseUrl, 'GET', `${PRACTICE_V3_HTTP_PREFIX}/overview`);
+    await apiRequest(server.baseUrl, 'POST', `${PRACTICE_V3_HTTP_PREFIX}/tags`, {});
+    expect(changes).toEqual([]);
+    await apiRequest(server.baseUrl, 'POST', `${PRACTICE_V3_HTTP_PREFIX}/tags`, {
+      key: 'custom-test',
+      label: '测试'
+    });
+    expect(changes).toEqual(['/tags']);
+  });
+  it('retains a missing existing image while saving and submitting, while allowing its removal', () => {
+    const fixture = makeFixture();
+    const question = createQuestion(fixture, { type: 'essay', options: [], answer: '参考' });
+    const asset = fixture.service.uploadImage({ bytes: new Uint8Array(makePng()) });
+    const paper = createPaperFromIds(fixture, [question.id]);
+    fixture.service.saveDraft(paper.paper.id, {
+      expectedDraftVersion: 0,
+      items: [{ questionId: question.id, answerImages: [asset.relPath] }]
+    });
+    fs.rmSync(path.join(fixture.userDataDir, 'store', ...asset.relPath.split('/')));
+    fixture.service.saveDraft(paper.paper.id, {
+      expectedDraftVersion: 1,
+      items: [{ questionId: question.id, answerImages: [asset.relPath], userAnswer: '解答' }]
+    });
+    expect(
+      fixture.service.submitPaper(paper.paper.id, { expectedDraftVersion: 2 }).items[0]
+        ?.answerImages
+    ).toEqual([asset.relPath]);
+  });
+  it('uses the issue paper snapshot and answer after a question revision and a later paper', () => {
+    const fixture = makeFixture();
+    const question = createQuestion(fixture, {
+      stem: '旧题面',
+      options: ['甲', '乙'],
+      answer: 'A'
+    });
+    const oldPaper = createPaperFromIds(fixture, [question.id]);
+    fixture.service.saveDraft(oldPaper.paper.id, {
+      expectedDraftVersion: 0,
+      items: [{ questionId: question.id, userAnswer: 'B' }]
+    });
+    fixture.service.submitPaper(oldPaper.paper.id, { expectedDraftVersion: 1 });
+    const issue = fixture.service.listIssues({ paperId: oldPaper.paper.id }).items[0]!;
+    fixture.service.saveQuestions({
+      questions: [
+        { id: question.id, contentRevision: 1, stem: '新题面', answer: 'B', reason: '修订' }
+      ]
+    });
+    fixture.advanceDays(1);
+    const next = createPaperFromIds(fixture, [question.id]);
+    fixture.service.saveDraft(next.paper.id, {
+      expectedDraftVersion: 0,
+      items: [{ questionId: question.id, userAnswer: 'A' }]
+    });
+    fixture.service.submitPaper(next.paper.id, { expectedDraftVersion: 1 });
+    const board = fixture.service.manageBlackboard({
+      action: 'create_batch',
+      title: '历史',
+      items: [{ issueId: issue.id }]
+    });
+    expect(board.view.cards[0]).toMatchObject({
+      question: { stem: '旧题面' },
+      attempt: { paperId: oldPaper.paper.id, userAnswer: 'B', snapshot: { stem: '旧题面' } }
+    });
+  });
+});
+
+describe('archived tag draft and history', () => {
+  it('drops archived tags from an open draft while retaining submitted history', () => {
+    const fixture = makeFixture();
+    const question = createQuestion(fixture);
+    const tag = fixture.service.saveTag({ key: 'custom-archive-test', label: '测试标签' });
+    const history = createPaperFromIds(fixture, [question.id]);
+    fixture.service.saveDraft(history.paper.id, {
+      expectedDraftVersion: 0,
+      items: [{ questionId: question.id, tagIds: [tag.id] }]
+    });
+    fixture.service.submitPaper(history.paper.id, { expectedDraftVersion: 1 });
+    const draft = createPaperFromIds(fixture, [question.id]);
+    fixture.service.saveDraft(draft.paper.id, {
+      expectedDraftVersion: 0,
+      items: [{ questionId: question.id, tagIds: [tag.id] }]
+    });
+    fixture.service.saveTag({ id: tag.id, archived: true });
+    fixture.service.saveDraft(draft.paper.id, {
+      expectedDraftVersion: 1,
+      items: [{ questionId: question.id, tagIds: [tag.id] }]
+    });
+    expect(fixture.service.getPaper(draft.paper.id).items[0]?.tags).toHaveLength(0);
+    expect(
+      fixture.service.getPaper(history.paper.id).items[0]?.tags.map((entry) => entry.id)
+    ).toContain(tag.id);
+    expect(() =>
+      fixture.service.submitPaper(draft.paper.id, { expectedDraftVersion: 2 })
+    ).not.toThrow();
   });
 });

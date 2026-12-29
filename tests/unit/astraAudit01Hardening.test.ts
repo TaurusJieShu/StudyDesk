@@ -906,22 +906,15 @@ describe('Astra Audit #01 — VPM audio placeholder cannot satisfy visual eviden
       expect(packs).toHaveLength(1);
       const pack = packs[0]!.pack;
 
-      const audioFrame = service.getFrameAt({
-        pack,
-        t: 10,
-        resolution: 160,
-        card_id: '20261225-110000-audio'
-      });
-      const audioArtifactId = (audioFrame.meta.artifact as { id: string }).id;
+      // P1 (#24): audioOnly covers are no longer retrievable as visual frames.
       expect(() =>
-        service.recordEvidence({
+        service.getFrameAt({
           pack,
-          claim: '把纯音频占位图当作画面证据',
-          start: 10,
-          assessment: 'visual_supported',
-          artifact_ids: [audioArtifactId]
+          t: 10,
+          resolution: 160,
+          card_id: '20261225-110000-audio'
         })
-      ).toThrow(/占位图|纯音频/);
+      ).toThrow(/no_frames|纯音频/);
 
       const legacyFrame = service.getFrameAt({
         pack,

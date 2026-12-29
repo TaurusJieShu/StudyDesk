@@ -49,6 +49,8 @@ export interface WebAutoCaptureState {
   audioChunks?: number;
   transcribedSegments?: number;
   skippedDuplicates?: number;
+  /** Empty/failed capture ticks (hidden/not-ready/probe error) in this session. */
+  nullFrames?: number;
   seekForwards?: number;
   seekBackwards?: number;
   revisitSkips?: number;
@@ -58,6 +60,10 @@ export interface WebAutoCaptureState {
   failedAudioChunks?: number;
   frameLimitReached?: boolean;
   effectiveMaxFrames?: number;
+  /** Item 284: visual pool size / capacity for the honest full-pool label. */
+  poolSize?: number;
+  /** Item 284: one-for-one automatic replacements committed so far. */
+  replacedFrames?: number;
   observedDurationSeconds?: number | null;
   contentProfile?: string;
   mediaKey?: string | null;
@@ -161,7 +167,8 @@ export const EMPTY_AUTO_CAPTURE: WebAutoCaptureState = {
   audioSeconds: 0,
   audioChunks: 0,
   transcribedSegments: 0,
-  skippedDuplicates: 0
+  skippedDuplicates: 0,
+  nullFrames: 0
 };
 
 export const EMPTY_CHROME_BRIDGE: ChromeBridgeStatus = {

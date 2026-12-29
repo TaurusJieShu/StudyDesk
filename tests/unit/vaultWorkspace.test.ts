@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import * as realCodec from '../../src/entities/notes/frontmatterCodec';
+import { frontmatterCodec } from '../../src/entities/notes/frontmatterCodec';
 import { createSilentTestGuard } from '../../src/main/silentTestGuard';
 import { VaultPublishLock } from '../../src/entities/notes/vaultPublishLock';
 import { VaultWorkspace } from '../../src/entities/notes/vaultWorkspace';
@@ -61,13 +61,14 @@ type SetupOptions = {
   realCodec?: boolean;
   openExternal?: (uri: string) => Promise<void>;
   incrementAssetVersion?: () => void;
-  status?: string;
-  pendingRun?: boolean;
+  status?: string | null;
   boundTaskId?: (relPath: string) => string | null;
-  hasActiveRun?: () => boolean;
+  hasActiveRun?: (taskId: string) => boolean;
   withTaskLock?: <T>(taskId: string, fn: () => T) => T;
   relPathMigration?: Partial<VaultRelPathMigrationPort>;
   assetMigrator?: Partial<typeof migrator>;
+  now?: () => number;
+  intentTtlMs?: number;
 };
 
 function setup(options: SetupOptions | string = {}) {
@@ -75,11 +76,13 @@ function setup(options: SetupOptions | string = {}) {
   fs.mkdirSync(path.join(root, 'notes'), { recursive: true });
   const protection = new VaultPublishLock({
     draftsDir: path.join(root, 'drafts'),
-    getTaskStatus: () => opts.status ?? 'draft',
-    hasPendingRun: () => opts.pendingRun ?? opts.hasActiveRun?.() ?? false,
-    ...(opts.hasActiveRun ? { hasActiveRun: () => opts.hasActiveRun!() } : {}),
+    getTaskStatus: () =>
+      Object.prototype.hasOwnProperty.call(opts, 'status') ? (opts.status ?? null) : 'draft',
+    ...(opts.hasActiveRun ? { hasActiveRun: (taskId) => opts.hasActiveRun!(taskId) } : {}),
     ...(opts.withTaskLock ? { withTaskLock: opts.withTaskLock } : {}),
-    ...(opts.boundTaskId ? { getBoundTaskId: opts.boundTaskId } : {})
+    ...(opts.boundTaskId ? { getBoundTaskId: opts.boundTaskId } : {}),
+    ...(opts.now ? { now: opts.now } : {}),
+    ...(opts.intentTtlMs !== undefined ? { intentTtlMs: opts.intentTtlMs } : {})
   });
   const actions: string[] = [];
   const relCalls: Array<Parameters<VaultRelPathMigrationPort['migrateRelPath']>[0]> = [];
@@ -93,7 +96,7 @@ function setup(options: SetupOptions | string = {}) {
   const ws = new VaultWorkspace({
     getVaultRoot: () => root,
     draftsDir: path.join(root, 'drafts'),
-    codec: opts.realCodec ? realCodec : codec,
+    codec: opts.realCodec ? frontmatterCodec : codec,
     openExternal: opts.openExternal,
     incrementAssetVersion: opts.incrementAssetVersion,
     protection,
@@ -115,11 +118,16 @@ function setup(options: SetupOptions | string = {}) {
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, content);
   };
-  const writeIntent = (name: string, taskId: string, relPath: string) => {
+  const writeIntent = (
+    name: string,
+    taskId: string,
+    relPath: string,
+    extra?: Record<string, unknown>
+  ) => {
     void name;
     write(
       `drafts/publish-intents/${taskId}.json`,
-      JSON.stringify({ version: 1, taskId, relPath, draftHash: sha256('draft') })
+      JSON.stringify({ version: 1, taskId, relPath, draftHash: sha256('draft'), ...(extra ?? {}) })
     );
   };
   return {
@@ -137,7 +145,7 @@ function setup(options: SetupOptions | string = {}) {
 
 describe('wave 2 workspace wiring', () => {
   it('patches losslessly with CAS and publish protection', async () => {
-    const { ws, write, writeIntent, abs } = setup({ realCodec: true });
+    const { ws, write, writeIntent, abs } = setup({ realCodec: true, hasActiveRun: () => true });
     const original = Buffer.from(
       '\ufeff---\r\nsubject: old\r\nother: value # keep\r\n---\r\n正文\r\n'
     );
@@ -166,7 +174,10 @@ describe('wave 2 workspace wiring', () => {
   });
   it('rejects locked and invalid pasted images and increments the asset version on success', async () => {
     const increment = vi.fn();
-    const { ws, write, writeIntent, abs } = setup({ incrementAssetVersion: increment });
+    const { ws, write, writeIntent, abs } = setup({
+      incrementAssetVersion: increment,
+      hasActiveRun: () => true
+    });
     write('notes/n.md', 'body');
     const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
     expect(
@@ -208,8 +219,8 @@ describe('wave 2 workspace wiring', () => {
 });
 
 describe('vault publish protection locks', () => {
-  it('locks active intents including ancestors and releases distilled tasks', () => {
-    const { protection } = setup();
+  it('locks only active writing intents including ancestors and releases terminal tasks', () => {
+    const { protection } = setup({ hasActiveRun: () => true });
     fs.mkdirSync(path.join(root, 'drafts/publish-intents'), { recursive: true });
     fs.writeFileSync(
       path.join(root, 'drafts/publish-intents/t.json'),
@@ -222,19 +233,28 @@ describe('vault publish protection locks', () => {
     );
     expect(protection.inspectPathProtection('notes/a', true)).toMatchObject({
       locked: true,
-      taskId: 't'
+      taskId: 't',
+      state: 'active_intent',
+      lockSource: 'active_run',
+      reason: '后台正在写入该笔记，请稍候片刻再操作'
     });
     const done = new VaultPublishLock({
       draftsDir: path.join(root, 'drafts'),
-      getTaskStatus: () => 'distilled',
-      hasPendingRun: () => false
+      getTaskStatus: () => 'distilled'
     });
     expect(done.inspectReservedTarget('notes/a/n.md').locked).toBe(false);
+    expect(fs.existsSync(path.join(root, 'drafts/publish-intents/t.json'))).toBe(false);
+    const missing = new VaultPublishLock({
+      draftsDir: path.join(root, 'drafts'),
+      getTaskStatus: () => null
+    });
+    expect(missing.inspectReservedTarget('notes/a/n.md').locked).toBe(false);
   });
 
-  it('protects locked notes and ancestor mutations while allowing unrelated creation', async () => {
+  it('protects active writing notes and ancestor mutations while allowing unrelated creation', async () => {
     const { ws, write, writeIntent } = setup({
       status: 'draft',
+      hasActiveRun: () => true,
       boundTaskId: (rel) => (rel === 'notes/subj/course' ? 'task-a' : null)
     });
     write('notes/subj/course/a.md', 'a');
@@ -264,28 +284,27 @@ describe('vault publish protection locks', () => {
       ws.createFolder({ parentRelPath: 'notes/subj/course', name: 'sub' })
     ).resolves.toMatchObject({ ok: true });
 
-    // Pending run stays locked even when task status is distilled.
+    // An active write keeps blocking even when task status is distilled.
     const pending = new VaultPublishLock({
       draftsDir: path.join(root, 'drafts'),
       getTaskStatus: () => 'distilled',
-      hasPendingRun: () => true
+      hasActiveRun: () => true
     });
     expect(pending.inspectPathProtection('notes/subj/course/a.md')).toMatchObject({
       locked: true,
-      state: 'pending_run'
+      state: 'active_intent'
     });
 
-    // Distilled with no pending run unlocks the note and ancestors.
+    // Distilled with no active writing unlocks the note and ancestors.
     const done = new VaultPublishLock({
       draftsDir: path.join(root, 'drafts'),
-      getTaskStatus: () => 'distilled',
-      hasPendingRun: () => false
+      getTaskStatus: () => 'distilled'
     });
     expect(done.inspectPathProtection('notes/subj/course/a.md').locked).toBe(false);
     expect(done.inspectPathProtection('notes/subj/course', true).locked).toBe(false);
   });
 
-  it('archives a verified stale intent without changing the note and refuses pending runs', async () => {
+  it('auto-archives a stale intent without changing the note and refuses active writes', async () => {
     const { ws, write, abs } = setup({ realCodec: true });
     const body = '---\nstudydesk: note\ndistill_task_id: t\ndistill_pack_id: p\n---\nbody\n';
     write('notes/a.md', body);
@@ -316,9 +335,11 @@ describe('vault publish protection locks', () => {
       ok: true
     });
     expect(fs.readFileSync(abs('notes/a.md'), 'utf8')).toBe(body);
-    expect(await ws.clearStaleLock('notes/a.md')).toMatchObject({ ok: true });
+    const doc = await ws.readDocument('notes/a.md');
+    expect(doc.ok && doc.document.protection.locked).toBe(false);
     expect(fs.readFileSync(abs('notes/a.md'), 'utf8')).toBe(body);
     expect(fs.readdirSync(abs('drafts/publish-intents-archive'))).toHaveLength(1);
+    expect(fs.existsSync(abs('drafts/publish-intents/t.json'))).toBe(false);
     write(
       'drafts/publish-intents/t.json',
       JSON.stringify({
@@ -334,45 +355,40 @@ describe('vault publish protection locks', () => {
         }
       })
     );
-    const pending = setup({ pendingRun: true });
+    const pending = setup({ hasActiveRun: () => true });
     expect(await pending.ws.clearStaleLock('notes/a.md')).toMatchObject({ ok: false });
     expect(fs.existsSync(abs('drafts/publish-intents/t.json'))).toBe(true);
   });
 
-  it('archives verified historical failures but refuses an active publishing run', () => {
+  it('archives historical failures but refuses an actively writing run', () => {
     const { write, abs } = setup();
     const body = 'verified note';
     write('notes/a.md', body);
     const draftHash = sha256('draft');
-    const intent = JSON.stringify({
-      version: 1,
-      taskId: 't',
-      relPath: 'notes/a.md',
-      draftHash,
-      receipt: { relPath: 'notes/a.md', fileHash: sha256(body), bodyHash: sha256(body), draftHash }
-    });
-    write('drafts/publish-intents/t.json', intent);
+    const intent = () =>
+      JSON.stringify({
+        version: 1,
+        taskId: 't',
+        relPath: 'notes/a.md',
+        draftHash,
+        updatedAt: new Date().toISOString(),
+        receipt: {
+          relPath: 'notes/a.md',
+          fileHash: sha256(body),
+          bodyHash: sha256(body),
+          draftHash
+        }
+      });
+    write('drafts/publish-intents/t.json', intent());
     let active = false;
     const withTaskLock = vi.fn(<T>(_taskId: string, fn: () => T): T => fn());
     const lock = new VaultPublishLock({
       draftsDir: abs('drafts'),
       getTaskStatus: () => 'failed',
-      hasPendingRun: () => active,
       hasActiveRun: () => active,
       withTaskLock
     });
-    expect(lock.inspectPathProtection('notes/a.md')).toMatchObject({ canClearStaleLock: true });
-    active = true;
-    expect(() =>
-      lock.clearStalePublishLock(
-        'notes/a.md',
-        Buffer.from(body),
-        fileIdentity(abs('notes/a.md')),
-        abs('notes/a.md')
-      )
-    ).toThrow();
-    expect(fs.existsSync(abs('drafts/publish-intents/t.json'))).toBe(true);
-    active = false;
+    expect(lock.inspectPathProtection('notes/a.md').locked).toBe(false);
     lock.clearStalePublishLock(
       'notes/a.md',
       Buffer.from(body),
@@ -382,6 +398,19 @@ describe('vault publish protection locks', () => {
     expect(withTaskLock).toHaveBeenCalledWith('t', expect.any(Function));
     expect(fs.existsSync(abs('drafts/publish-intents/t.json'))).toBe(false);
     expect(fs.readdirSync(abs('drafts/publish-intents-archive'))).toHaveLength(1);
+
+    write('drafts/publish-intents/t.json', intent());
+    active = true;
+    expect(lock.inspectPathProtection('notes/a.md')).toMatchObject({ locked: true });
+    expect(() =>
+      lock.clearStalePublishLock(
+        'notes/a.md',
+        Buffer.from(body),
+        fileIdentity(abs('notes/a.md')),
+        abs('notes/a.md')
+      )
+    ).toThrow();
+    expect(fs.existsSync(abs('drafts/publish-intents/t.json'))).toBe(true);
   });
 
   it('rejects alias spellings at every mutation and read entry point', async () => {
@@ -444,189 +473,72 @@ describe('vault publish protection locks', () => {
     expect(fs.readFileSync(path.join(root, 'notes/subj/course/_MOC.md'), 'utf8')).toBe('# moc');
   });
 
-  it('fails closed for corrupt intents and pending recovery', () => {
+  it('never locks corrupt intents and archives expired corrupt journals', () => {
     setup();
     const dir = path.join(root, 'drafts/publish-intents');
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, 't.json');
     fs.writeFileSync(file, '{');
+    const old = new Date(Date.now() - 10 * 60 * 1000);
+    fs.utimesSync(file, old, old);
     const lock = new VaultPublishLock({
       draftsDir: path.join(root, 'drafts'),
-      getTaskStatus: () => 'distilled',
-      hasPendingRun: () => true
+      getTaskStatus: () => 'distilled'
     });
-    expect(lock.inspectPathProtection('notes/other.md')).toMatchObject({
-      locked: true,
-      state: 'corrupt_intent'
-    });
-    fs.writeFileSync(
-      file,
-      JSON.stringify({
-        version: 1,
-        taskId: 't',
-        relPath: 'notes/other.md',
-        draftHash: sha256('draft')
-      })
-    );
-    expect(lock.inspectPathProtection('notes/other.md')).toMatchObject({
-      locked: true,
-      state: 'pending_run'
-    });
+    expect(lock.inspectPathProtection('notes/other.md')).toEqual({ locked: false, state: 'none' });
+    expect(fs.existsSync(file)).toBe(false);
+    expect(fs.readdirSync(path.join(root, 'drafts/publish-intents-archive'))).toHaveLength(1);
     expect(lock.inspectPathProtection('notes/unrelated.md').locked).toBe(false);
   });
 
-  it('refuses clear on corrupt JSON, unknown/null task states and active runs', () => {
+  it('never locks unknown or missing task states, while active writes still block', () => {
     const { write, abs } = setup();
-    const body = 'verified note';
-    write('notes/a.md', body);
-    const draftHash = sha256('draft');
-    const validIntent = JSON.stringify({
-      version: 1,
-      taskId: 't',
-      relPath: 'notes/a.md',
-      draftHash,
-      receipt: { relPath: 'notes/a.md', fileHash: sha256(body), bodyHash: sha256(body), draftHash }
-    });
-    const intentPath = abs('drafts/publish-intents/t.json');
-    write('drafts/publish-intents/t.json', '{');
-    const corrupt = new VaultPublishLock({
-      draftsDir: abs('drafts'),
-      getTaskStatus: () => 'failed',
-      hasPendingRun: () => false
-    });
-    expect(corrupt.inspectPathProtection('notes/a.md')).toMatchObject({
-      locked: true,
-      state: 'corrupt_intent'
-    });
-    expect(() =>
-      corrupt.clearStalePublishLock(
-        'notes/a.md',
-        Buffer.from(body),
-        fileIdentity(abs('notes/a.md')),
-        abs('notes/a.md')
-      )
-    ).toThrow();
-    expect(fs.existsSync(intentPath)).toBe(true);
-
-    write('drafts/publish-intents/t.json', validIntent);
-    for (const status of ['mystery', null, undefined]) {
-      const unknown = new VaultPublishLock({
-        draftsDir: abs('drafts'),
-        getTaskStatus: () => status,
-        hasPendingRun: () => false
-      });
-      expect(unknown.inspectPathProtection('notes/a.md')).toMatchObject({
-        locked: true,
-        canClearStaleLock: false
-      });
-      expect(() =>
-        unknown.clearStalePublishLock(
-          'notes/a.md',
-          Buffer.from(body),
-          fileIdentity(abs('notes/a.md')),
-          abs('notes/a.md')
-        )
-      ).toThrow();
-      expect(fs.existsSync(intentPath)).toBe(true);
-    }
-
-    for (const active of [false, true]) {
-      const busy = new VaultPublishLock({
-        draftsDir: abs('drafts'),
-        getTaskStatus: () => 'failed',
-        hasPendingRun: () => active,
-        hasActiveRun: () => active
-      });
-      const state = busy.inspectPathProtection('notes/a.md');
-      expect(state).toMatchObject({ locked: true, canClearStaleLock: !active });
-      if (active) {
-        expect(() =>
-          busy.clearStalePublishLock(
-            'notes/a.md',
-            Buffer.from(body),
-            fileIdentity(abs('notes/a.md')),
-            abs('notes/a.md')
-          )
-        ).toThrow();
-        expect(fs.existsSync(intentPath)).toBe(true);
-      }
-    }
-  });
-
-  it('verifies proof identity and receipt hashes, rejecting same-content inode swaps and conflicts', async () => {
-    const { ws, write, abs } = setup();
-    const body = 'verified note body';
-    const draftHash = sha256('draft');
-    const intentPath = abs('drafts/publish-intents/t.json');
-    const writeProofIntent = (options?: { receiptFileHash?: string; omitProof?: boolean }) => {
-      const stat = fs.lstatSync(abs('notes/a.md'), { bigint: true });
-      const proof = {
-        dev: stat.dev.toString(),
-        ino: stat.ino.toString(),
-        birthtimeNs: stat.birthtimeNs.toString(),
-        fileHash: sha256(body),
-        tempName: '.studydesk-tmp-1234-abcdef123456'
-      };
-      write(
-        'drafts/publish-intents/t.json',
-        JSON.stringify({
-          version: 1,
-          taskId: 't',
-          relPath: 'notes/a.md',
-          draftHash,
-          ...(options?.omitProof ? {} : { proof }),
-          receipt: {
-            relPath: 'notes/a.md',
-            fileHash: options?.receiptFileHash ?? sha256(body),
-            bodyHash: sha256('body'),
-            draftHash
-          }
-        })
-      );
-    };
-
-    write('notes/a.md', body);
-    writeProofIntent();
-    // Same bytes but a different inode: proof identity no longer matches.
-    const replacement = abs('notes/.replace-tmp');
-    fs.writeFileSync(replacement, body);
-    fs.renameSync(replacement, abs('notes/a.md'));
-    const swapped = await ws.clearStaleLock('notes/a.md');
-    expect(swapped.ok).toBe(false);
-    if (!swapped.ok) expect(swapped.error).toContain('身份');
-    expect(fs.existsSync(intentPath)).toBe(true);
-
-    // Proof and receipt disagree on the file hash.
-    writeProofIntent({ receiptFileHash: sha256('different-content') });
-    const conflicted = await ws.clearStaleLock('notes/a.md');
-    expect(conflicted.ok).toBe(false);
-    if (!conflicted.ok) expect(conflicted.error).toContain('不一致');
-    expect(fs.existsSync(intentPath)).toBe(true);
-
-    // Matching proof + receipt still clears cleanly.
-    writeProofIntent();
-    const cleared = await ws.clearStaleLock('notes/a.md');
-    expect(cleared).toEqual({ ok: true, relPath: 'notes/a.md' });
-    expect(fs.existsSync(intentPath)).toBe(false);
-
-    // Missing credentials fail closed.
-    write(
-      'drafts/publish-intents/t.json',
+    write('notes/a.md', 'verified note');
+    const fresh = new Date().toISOString();
+    const intent = () =>
       JSON.stringify({
         version: 1,
         taskId: 't',
         relPath: 'notes/a.md',
-        draftHash
-      })
-    );
-    expect((await ws.clearStaleLock('notes/a.md')).ok).toBe(false);
-    expect(fs.existsSync(intentPath)).toBe(true);
+        draftHash: sha256('draft'),
+        updatedAt: fresh
+      });
+    for (const status of ['mystery', null, undefined]) {
+      write('drafts/publish-intents/t.json', intent());
+      const unknown = new VaultPublishLock({
+        draftsDir: abs('drafts'),
+        getTaskStatus: () => status
+      });
+      expect(unknown.inspectPathProtection('notes/a.md').locked).toBe(false);
+    }
+
+    write('drafts/publish-intents/t.json', intent());
+    const busy = new VaultPublishLock({
+      draftsDir: abs('drafts'),
+      getTaskStatus: () => 'failed',
+      hasActiveRun: () => true
+    });
+    expect(busy.inspectPathProtection('notes/a.md')).toMatchObject({
+      locked: true,
+      state: 'active_intent',
+      reason: '后台正在写入该笔记，请稍候片刻再操作'
+    });
+    expect(() =>
+      busy.clearStalePublishLock(
+        'notes/a.md',
+        Buffer.from('verified note'),
+        fileIdentity(abs('notes/a.md')),
+        abs('notes/a.md')
+      )
+    ).toThrow(/后台正在写入/);
+    expect(fs.existsSync(abs('drafts/publish-intents/t.json'))).toBe(true);
   });
 
-  it('serializes clear under the task mutex and aborts when task state changes', () => {
-    const { write, abs } = setup();
-    const body = 'verified note';
-    write('notes/a.md', body);
+  it('allows editing and moving a user-modified note even with a stale proof/receipt intent', async () => {
+    const { ws, write, abs } = setup();
+    const original = 'original body';
+    write('notes/a.md', original);
+    const stat = fs.lstatSync(abs('notes/a.md'), { bigint: true });
     const draftHash = sha256('draft');
     write(
       'drafts/publish-intents/t.json',
@@ -635,38 +547,75 @@ describe('vault publish protection locks', () => {
         taskId: 't',
         relPath: 'notes/a.md',
         draftHash,
+        updatedAt: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+        proof: {
+          dev: stat.dev.toString(),
+          ino: stat.ino.toString(),
+          birthtimeNs: stat.birthtimeNs.toString(),
+          fileHash: sha256(original),
+          tempName: '.studydesk-tmp-1234-abcdef123456'
+        },
         receipt: {
           relPath: 'notes/a.md',
-          fileHash: sha256(body),
-          bodyHash: sha256(body),
+          fileHash: sha256(original),
+          bodyHash: sha256(original),
           draftHash
         }
       })
     );
+    const doc = await ws.readDocument('notes/a.md');
+    expect(doc.ok).toBe(true);
+    if (!doc.ok) return;
+    expect(doc.document.readOnly).toBe(false);
+    expect(doc.document.protection.locked).toBe(false);
+    const save = await ws.saveDocument({
+      relPath: 'notes/a.md',
+      body: 'user edited',
+      expectedSha256: doc.document.sha256
+    });
+    expect(save).toMatchObject({ ok: true });
+    fs.mkdirSync(abs('notes/健身'), { recursive: true });
+    const moved = await ws.move({
+      sourceRelPath: 'notes/a.md',
+      targetParentRelPath: 'notes/健身'
+    });
+    expect(moved).toMatchObject({ ok: true, targetRelPath: 'notes/健身/a.md' });
+    expect(fs.readFileSync(abs('notes/健身/a.md'), 'utf8')).toBe('user edited');
+    expect(fs.existsSync(abs('drafts/publish-intents/t.json'))).toBe(false);
+  });
+
+  it('serializes explicit journal cleanup and aborts if the task becomes actively writing', () => {
+    const { write, abs } = setup();
+    write('notes/a.md', 'body');
+    write(
+      'drafts/publish-intents/t.json',
+      JSON.stringify({
+        version: 1,
+        taskId: 't',
+        relPath: 'notes/a.md',
+        draftHash: sha256('draft'),
+        updatedAt: new Date().toISOString()
+      })
+    );
     let status: string | null = 'failed';
     const withTaskLock = vi.fn(<T>(_taskId: string, fn: () => T): T => {
-      status = 'queued';
+      status = 'preparing';
       return fn();
     });
     const lock = new VaultPublishLock({
       draftsDir: abs('drafts'),
       getTaskStatus: () => status,
-      hasPendingRun: () => false,
       withTaskLock
     });
-    expect(lock.inspectPathProtection('notes/a.md')).toMatchObject({
-      locked: true,
-      lockSource: 'stale_intent',
-      canClearStaleLock: true
-    });
+    expect(lock.inspectPathProtection('notes/a.md').locked).toBe(false);
     expect(() =>
       lock.clearStalePublishLock(
         'notes/a.md',
-        Buffer.from(body),
+        Buffer.from('body'),
         fileIdentity(abs('notes/a.md')),
         abs('notes/a.md')
       )
-    ).toThrow(/状态已变化|运行/);
+    ).toThrow(/后台正在写入/);
     expect(withTaskLock).toHaveBeenCalledWith('t', expect.any(Function));
     expect(fs.existsSync(abs('drafts/publish-intents/t.json'))).toBe(true);
   });
@@ -674,7 +623,9 @@ describe('vault publish protection locks', () => {
 
 describe('vault move subtree isolation and pending-path alias reservation', () => {
   it('blocks directory moves into an active publish subtree and allows unrelated siblings', async () => {
-    const { ws, write, writeIntent, abs } = setup();
+    const { ws, write, writeIntent, abs } = setup({
+      hasActiveRun: (taskId) => taskId === 'publish-task'
+    });
     fs.mkdirSync(abs('notes/c'), { recursive: true });
     writeIntent('subtree.json', 'publish-task', 'notes/c/new/a.md');
     write('notes/src/a.md', 'payload');
@@ -685,7 +636,7 @@ describe('vault move subtree isolation and pending-path alias reservation', () =
       newName: 'new'
     });
     expect(blockedPre).toMatchObject({ ok: true, allowed: false, isDirectory: true });
-    if (blockedPre.ok) expect(blockedPre.blockers.join(' ')).toMatch(/发布保护|别名/);
+    if (blockedPre.ok) expect(blockedPre.blockers.join(' ')).toMatch(/后台正在写入|冲突/);
     const blockedMove = await ws.move({
       sourceRelPath: 'notes/src',
       targetParentRelPath: 'notes/c',
@@ -721,7 +672,7 @@ describe('vault move subtree isolation and pending-path alias reservation', () =
   });
 
   it('keeps create/save-copy policy exact while pending paths reserve case and Unicode aliases', async () => {
-    const { ws, writeIntent, abs } = setup();
+    const { ws, writeIntent, abs } = setup({ hasActiveRun: () => true });
     fs.mkdirSync(abs('notes/c'), { recursive: true });
     writeIntent('new.json', 'publish-new', 'notes/c/new/a.md');
     // Creating the parent folder or a sibling copy is not blocked by an intent deeper inside.
@@ -902,7 +853,9 @@ describe('single file safe move', () => {
   });
 
   it('blocks unsafe file moves: cross-boundary, symlink, hidden, active intent, _MOC, self, bad asset plan', async () => {
-    const { ws, write, writeIntent, abs } = setup();
+    const { ws, write, writeIntent, abs } = setup({
+      hasActiveRun: (taskId) => taskId === 't-lock'
+    });
     write('notes/a/n.md', 'note-a');
     write('notes/a/_MOC.md', 'moc');
     write('notes/a/.hidden.md', 'hidden');
@@ -1732,6 +1685,151 @@ describe('system actions and safety regressions', () => {
     expect((await ws.readDocument('notes/escape/a.md')).ok).toBe(false);
     expect((await ws.reveal({ relPath: 'notes/n.md' })).ok).toBe(true);
     expect(actions).toEqual([`reveal:${path.join(fs.realpathSync(root), 'notes/n.md')}`]);
+  });
+});
+
+describe('Vault 成品笔记归用户所有：缺失/终态任务不再锁死编辑与拖拽移动', () => {
+  const folder = 'notes/未分类/抖音精选电脑版 - 抖音旗下优质视频平台';
+  const note = `${folder}/低滑轮斜上举（三角肌中后束）.md`;
+  const noteBody =
+    '---\nstudydesk: note\ndistill_task_id: task_31a35feca05f4e8a\ndistill_pack_id: pack-1\n---\n# 低滑轮斜上举\n';
+
+  it('allows editing and moving a single note when its task was deleted', async () => {
+    const { ws, write, writeIntent, abs } = setup({ status: null, realCodec: true });
+    write(note, noteBody);
+    writeIntent('task_31a35feca05f4e8a.json', 'task_31a35feca05f4e8a', note, {
+      updatedAt: new Date().toISOString(),
+      receipt: {
+        relPath: note,
+        fileHash: sha256(noteBody),
+        bodyHash: sha256('body'),
+        draftHash: sha256('draft')
+      }
+    });
+    fs.mkdirSync(abs('notes/健身'), { recursive: true });
+
+    const doc = await ws.readDocument(note);
+    expect(doc.ok).toBe(true);
+    if (!doc.ok) return;
+    expect(doc.document.readOnly).toBe(false);
+    expect(doc.document.protection.locked).toBe(false);
+
+    const saved = await ws.saveDocument({
+      relPath: note,
+      body: '用户编辑后的正文',
+      expectedSha256: doc.document.sha256
+    });
+    expect(saved, JSON.stringify(saved)).toMatchObject({ ok: true });
+
+    const moved = await ws.move({ sourceRelPath: note, targetParentRelPath: 'notes/健身' });
+    expect(moved).toMatchObject({
+      ok: true,
+      targetRelPath: 'notes/健身/低滑轮斜上举（三角肌中后束）.md'
+    });
+    expect(fs.readFileSync(abs('notes/健身/低滑轮斜上举（三角肌中后束）.md'), 'utf8')).toContain(
+      '用户编辑后的正文'
+    );
+    expect(fs.existsSync(abs('drafts/publish-intents/task_31a35feca05f4e8a.json'))).toBe(false);
+  });
+
+  it('allows dragging the whole published folder into a category when the task is missing or distilled', async () => {
+    for (const status of [null, 'distilled'] as const) {
+      const { ws, write, writeIntent, abs } = setup({ status, realCodec: true });
+      write(note, noteBody);
+      write(note.replace('.md', '2.md'), noteBody);
+      writeIntent('task_31a35feca05f4e8a.json', 'task_31a35feca05f4e8a', note, {
+        updatedAt: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+        receipt: {
+          relPath: note,
+          fileHash: sha256(noteBody),
+          bodyHash: sha256('body'),
+          draftHash: sha256('draft')
+        }
+      });
+      fs.mkdirSync(abs('notes/健身'), { recursive: true });
+
+      const pre = await ws.preflightMove({
+        sourceRelPath: folder,
+        targetParentRelPath: 'notes/健身'
+      });
+      expect(pre, JSON.stringify(pre)).toMatchObject({
+        ok: true,
+        allowed: true,
+        isDirectory: true
+      });
+
+      const moved = await ws.move({
+        sourceRelPath: folder,
+        targetParentRelPath: 'notes/健身',
+        opId: `drag-folder-${status ?? 'missing'}`
+      });
+      expect(moved, JSON.stringify(moved)).toMatchObject({
+        ok: true,
+        isDirectory: true,
+        targetRelPath: 'notes/健身/抖音精选电脑版 - 抖音旗下优质视频平台'
+      });
+      expect(
+        fs.readFileSync(
+          abs('notes/健身/抖音精选电脑版 - 抖音旗下优质视频平台/低滑轮斜上举（三角肌中后束）.md'),
+          'utf8'
+        )
+      ).toBe(noteBody);
+      expect(fs.existsSync(abs('drafts/publish-intents/task_31a35feca05f4e8a.json'))).toBe(false);
+      for (const name of fs.readdirSync(root)) {
+        if (name !== 'notes') fs.rmSync(path.join(root, name), { recursive: true, force: true });
+      }
+      fs.rmSync(path.join(root, 'notes'), { recursive: true, force: true });
+    }
+  });
+
+  it('still briefly blocks concurrent save and move while a task is truly writing', async () => {
+    const { ws, write, writeIntent, abs } = setup({
+      status: 'preparing',
+      hasActiveRun: () => true,
+      realCodec: true
+    });
+    write(note, noteBody);
+    writeIntent('task_31a35feca05f4e8a.json', 'task_31a35feca05f4e8a', note, {
+      updatedAt: new Date().toISOString()
+    });
+    fs.mkdirSync(abs('notes/健身'), { recursive: true });
+
+    const doc = await ws.readDocument(note);
+    expect(doc.ok && doc.document.protection).toMatchObject({
+      locked: true,
+      reason: '后台正在写入该笔记，请稍候片刻再操作'
+    });
+    const save = await ws.saveDocument({
+      relPath: note,
+      body: '并发写入',
+      expectedSha256: doc.ok ? doc.document.sha256 : sha256(noteBody)
+    });
+    expect(save).toMatchObject({
+      ok: false,
+      code: 'locked',
+      error: '后台正在写入该笔记，请稍候片刻再操作'
+    });
+    const pre = await ws.preflightMove({
+      sourceRelPath: folder,
+      targetParentRelPath: 'notes/健身'
+    });
+    expect(pre.ok && pre.allowed).toBe(false);
+    if (pre.ok && !pre.allowed) {
+      expect(pre.blockers.join(' ')).toContain('后台正在写入该笔记，请稍候片刻再操作');
+      expect(pre.blockers.join(' ')).not.toContain('受发布保护');
+    }
+    expect(fs.existsSync(abs('drafts/publish-intents/task_31a35feca05f4e8a.json'))).toBe(true);
+  });
+
+  it('auto-cleans an expired residual intent for a queued task and lets the user edit', async () => {
+    const { ws, write, writeIntent, abs } = setup({ status: 'queued', realCodec: true });
+    write(note, noteBody);
+    writeIntent('task_31a35feca05f4e8a.json', 'task_31a35feca05f4e8a', note, {
+      updatedAt: new Date(Date.now() - 10 * 60 * 1000).toISOString()
+    });
+    const doc = await ws.readDocument(note);
+    expect(doc.ok && doc.document.readOnly).toBe(false);
+    expect(fs.existsSync(abs('drafts/publish-intents/task_31a35feca05f4e8a.json'))).toBe(false);
   });
 });
 

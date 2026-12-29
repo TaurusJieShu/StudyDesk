@@ -99,15 +99,40 @@ describe('Audit #03 P1-01 — trusted IPC registrar', () => {
       IPC.NotesReveal,
       IPC.SelectionComplete,
       IPC.TasksUpdate,
+      IPC.TasksAssignProject,
+      IPC.TasksSetArchived,
+      IPC.TasksDeleteFrames,
       IPC.SettingsUpdate
     ];
     for (const channel of expected) expect(policyForChannel(channel)).toBeDefined();
     expect(() => policyForChannel('unknown:channel')).toThrow(/no trusted caller policy/);
+    expect(IPC.TasksAssignProject).toBe('tasks:assign-project');
+    expect(IPC.TasksSetArchived).toBe('tasks:set-archived');
     // Selector may only drive selection; it must not hold business access.
     expect(TRUSTED_IPC_POLICIES[IPC.SelectionComplete].selector).toBe(true);
     expect(TRUSTED_IPC_POLICIES[IPC.SettingsUpdate].selector).toBeUndefined();
     expect(TRUSTED_IPC_POLICIES[IPC.SettingsUpdate].workbench).toBe(true);
     expect(TRUSTED_IPC_POLICIES[IPC.SettingsUpdate].modules).toBeUndefined();
+    expect(TRUSTED_IPC_POLICIES[IPC.TasksDeleteFrames]).toEqual({
+      workbench: true,
+      modules: ['tasks']
+    });
+    expect(isRoleAllowedForChannel(IPC.TasksDeleteFrames, 'workbench')).toBe(true);
+    expect(isRoleAllowedForChannel(IPC.TasksDeleteFrames, 'module:tasks')).toBe(true);
+    expect(isRoleAllowedForChannel(IPC.TasksDeleteFrames, 'module:pdf')).toBe(false);
+    expect(isRoleAllowedForChannel(IPC.TasksDeleteFrames, 'selector')).toBe(false);
+    expect(TRUSTED_IPC_POLICIES[IPC.TasksAssignProject]).toEqual({
+      workbench: true,
+      modules: ['tasks']
+    });
+    expect(TRUSTED_IPC_POLICIES[IPC.TasksSetArchived]).toEqual({
+      workbench: true,
+      modules: ['tasks']
+    });
+    expect(isRoleAllowedForChannel(IPC.TasksAssignProject, 'module:tasks')).toBe(true);
+    expect(isRoleAllowedForChannel(IPC.TasksAssignProject, 'module:pdf')).toBe(false);
+    expect(isRoleAllowedForChannel(IPC.TasksSetArchived, 'module:tasks')).toBe(true);
+    expect(isRoleAllowedForChannel(IPC.TasksSetArchived, 'selector')).toBe(false);
   });
 
   it('resolves workbench, module and selector roles from exact local entries', () => {
@@ -260,6 +285,33 @@ describe('Audit #03 P1-01 — trusted IPC registrar', () => {
       ok: false
     });
     expect(service).not.toHaveBeenCalled();
+
+    const batchService = vi.fn(() => ({ ok: true }));
+    registrar.handle(IPC.TasksDeleteFrames, batchService);
+    const batchHandler = ipc.handlers.get(IPC.TasksDeleteFrames)!;
+    // Tasks detached module window IS allowed for batch frame deletion.
+    const tasksWindow = contents(entryUrl('?module=tasks'), 5);
+    const tasksDeps: TrustedIpcDeps = {
+      ...deps,
+      getModuleWebContents: (moduleId) =>
+        moduleId === 'tasks' ? tasksWindow : moduleId === 'pdf' ? pdfWindow : null
+    };
+    const tasksRegistrar = createTrustedIpcRegistrar(ipc, tasksDeps);
+    tasksRegistrar.handle(IPC.TasksDeleteFrames, batchService);
+    const authorizedBatchHandler = ipc.handlers.get(IPC.TasksDeleteFrames)!;
+    expect(await authorizedBatchHandler(event(main), { taskId: 't1', cardIds: ['c1'] })).toEqual({
+      ok: true
+    });
+    expect(
+      await authorizedBatchHandler(event(tasksWindow), { taskId: 't1', cardIds: ['c1'] })
+    ).toEqual({ ok: true });
+    expect(await batchHandler(event(pdfWindow), { taskId: 't1', cardIds: ['c1'] })).toMatchObject({
+      ok: false
+    });
+    expect(await batchHandler(event(selector), { taskId: 't1', cardIds: ['c1'] })).toMatchObject({
+      ok: false
+    });
+    expect(batchService).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -418,6 +470,11 @@ describe('safe reader + registrar static wiring', () => {
     expect(main).toContain('registerFlashcardsIpc(trustedIpc');
     expect(main).toContain('registerPracticeIpc(ipcMain, practicePlugin.service, trustedIpc)');
     expect(main).toMatch(/registerPracticeV2Ipc\(\s*trustedIpc/);
+    expect(main).toContain('IPC.TasksAssignProject');
+    expect(main).toContain('IPC.TasksSetArchived');
+    const preload = read('src/preload/app.ts');
+    expect(preload).toContain('IPC.TasksAssignProject');
+    expect(preload).toContain('IPC.TasksSetArchived');
     const handled = main.slice(main.indexOf('function wireIpc()'));
     expect(handled).not.toMatch(/\bipcMain\.(handle|on)\(IPC\./);
     for (const moduleId of DETACHABLE_IPC_MODULES) {
@@ -462,16 +519,35 @@ describe('safe reader + registrar static wiring', () => {
     expect(policy.selector).toBeUndefined();
   });
 
-  it('covers all 11 home-desk channels with WORKBENCH_ONLY and no module/selector access', () => {
-    expect(DESK_IPC_CHANNEL_LIST).toHaveLength(11);
-    expect(Object.keys(DESK_IPC_CHANNELS)).toHaveLength(11);
+  it('covers all 14 home-desk channels with explicit workbench/module roles', () => {
+    expect(DESK_IPC_CHANNEL_LIST).toHaveLength(14);
+    expect(Object.keys(DESK_IPC_CHANNELS)).toHaveLength(14);
     for (const channel of DESK_IPC_CHANNEL_LIST) {
       const policy = TRUSTED_IPC_POLICIES[channel];
-      expect(policy, channel).toEqual({ workbench: true });
+      if (channel === DESK_IPC_CHANNELS.listProjectSummaries) {
+        expect(policy, channel).toEqual({ workbench: true, modules: ['tasks'] });
+        expect(isRoleAllowedForChannel(channel, 'module:tasks'), channel).toBe(true);
+      } else {
+        expect(policy, channel).toEqual({ workbench: true });
+        expect(isRoleAllowedForChannel(channel, 'module:tasks'), channel).toBe(false);
+      }
       expect(isRoleAllowedForChannel(channel, 'workbench'), channel).toBe(true);
       expect(isRoleAllowedForChannel(channel, 'module:practice'), channel).toBe(false);
       expect(isRoleAllowedForChannel(channel, 'module:notes'), channel).toBe(false);
       expect(isRoleAllowedForChannel(channel, 'selector'), channel).toBe(false);
+    }
+  });
+
+  it('restricts the frame feedback, Vault directory and relaunch channels to the workbench', () => {
+    for (const channel of [
+      IPC.FrameFeedbackGetStats,
+      IPC.FrameFeedbackOpenDir,
+      IPC.FrameFeedbackExportDataset,
+      IPC.FrameFeedbackClear,
+      IPC.VaultPickDir,
+      IPC.AppRelaunch
+    ]) {
+      expect(policyForChannel(channel)).toEqual({ workbench: true });
     }
   });
 

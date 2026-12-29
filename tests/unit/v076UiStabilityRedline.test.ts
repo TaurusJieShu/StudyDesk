@@ -444,8 +444,39 @@ describe('v0.7.6 UI smoke renders (server) for every audited module', () => {
       })
     );
     expect(settingsHtml).toContain('data-testid="settings-module"');
-    expect(settingsHtml).toContain('settings-footer-bar settings-footer-bar--endpoint');
-    expect(settingsHtml).toContain('data-testid="save-asr-settings"');
+    expect(settingsHtml).toContain('data-testid="settings-back-button"');
+    expect(settingsHtml).toContain('data-testid="settings-nav-shortcuts"');
+    expect(settingsHtml).toContain('data-testid="optional-modules-section"');
+
+    const asrHtml = renderToStaticMarkup(
+      createElement(SettingsModule, {
+        initialSection: 'asr',
+        state: null,
+        uiZoomFactor: 1,
+        onGetSettings: async () => null,
+        onUpdateSettings: async () => ({ ok: false }),
+        onTestEndpoint: async () => ({ ok: false, kind: 'asr' }),
+        onGetAgentInfo: async () => ({
+          receiverUrl: '',
+          tokenConfigured: false,
+          configSnippet: '',
+          demoConfigSnippet: '',
+          docsAvailable: false,
+          docsPath: ''
+        }),
+        onCheckAgent: async () => ({ ok: false, output: '', error: '' }),
+        onGetKbStatus: async () => null,
+        onReindexKb: async () => null,
+        onSearchKb: async () => ({ ok: false, mode: 'keyword', hits: [] }),
+        onAdjustZoom: async () => ({ target: 'ui', factor: 1 }),
+        onCopyText: async () => false,
+        onRevealPath: noop,
+        onRevealChromeExtension: noop,
+        onToast: noop
+      })
+    );
+    expect(asrHtml).toContain('settings-footer-bar settings-footer-bar--endpoint');
+    expect(asrHtml).toContain('data-testid="save-asr-settings"');
   });
 
   it('renders FlashcardsReviewDrawer as a fixed overlay when open', () => {

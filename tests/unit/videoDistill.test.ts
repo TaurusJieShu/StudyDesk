@@ -876,7 +876,7 @@ describe('v0.3.2 P0–P3 regressions', () => {
     }
   });
 
-  it('demo server notes API, origin/token guards, save_path bundle, issue hint and 40 MCP tools', async () => {
+  it('demo server notes API, origin/token guards, save_path bundle, issue hint and 47 MCP tools', async () => {
     demoRoot = path.join(tmpRoot, 'demo-server');
     const storeRoot = path.join(demoRoot, 'store');
     const seeded = seedDemoPack({
@@ -1012,7 +1012,7 @@ describe('v0.3.2 P0–P3 regressions', () => {
       result: { tools: Array<{ name: string }> };
     };
     const names = listed.result.tools.map((tool) => tool.name);
-    expect(names).toHaveLength(40);
+    expect(names).toHaveLength(46);
     expect(names).toContain('list_distill_tasks');
     expect(names).toContain('mark_task_distilled');
     expect(names).toContain('search_knowledge_base');

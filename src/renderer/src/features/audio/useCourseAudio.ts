@@ -9,6 +9,10 @@ import { canonicalizeLessonUrl } from '../../../../shared/url';
 import type { WebAutoCaptureState } from '../../../../shared/webOps';
 import { AudioRingBuffer } from './ringBuffer';
 import { TARGET_SAMPLE_RATE, downsampleTo16k, encodeWav16Bit } from './wav';
+import {
+  getLatestPlaybackTick,
+  subscribePlaybackClock
+} from '../studyDesk/playbackClockStore';
 
 /**
  * Cap each auto-distill chunk by *course* seconds (not raw wall seconds) so 3.0x
@@ -341,10 +345,26 @@ export function useCourseAudio(options?: UseCourseAudioOptions): {
   const nextCaptureSessionId = autoCaptureSessionIdOf(options?.autoCapture);
   const nextAutoMediaKey = normalizeMediaKey(options?.autoCapture?.mediaKey);
 
-  // Detect seek forward / rewind / pause / playbackRate change in real time:
-  // immediately seal & flush the pre-jump continuous audio segment so audio before
-  // and after a jump is NEVER stitched into the same WAV chunk.
-  useEffect(() => {
+  const processPlaybackSample = useCallback((input: {
+    liveFound: boolean;
+    liveSeconds: number;
+    rawLivePaused: boolean;
+    liveEnded: boolean;
+    livePaused: boolean;
+    liveSeeking: boolean;
+    liveRate: number;
+    currentMediaKey: string | null;
+  }): void => {
+    const {
+      liveFound,
+      liveSeconds,
+      rawLivePaused,
+      liveEnded,
+      livePaused,
+      liveSeeking,
+      liveRate,
+      currentMediaKey
+    } = input;
     if (!enabled) return;
     const nowMs = Date.now();
     const prev = lastPlaybackSampleRef.current;
@@ -481,6 +501,52 @@ export function useCourseAudio(options?: UseCourseAudioOptions): {
       segmentMetaRef.current.playbackRate = liveRate;
       if (currentMediaKey) segmentMetaRef.current.mediaKey = currentMediaKey;
     }
+  }, [enabled]);
+  const processPlaybackSampleRef = useRef(processPlaybackSample);
+  processPlaybackSampleRef.current = processPlaybackSample;
+
+  // C01: root WorkbenchPage no longer re-renders on pure time ticks; feed audio
+  // seek/pause gating straight from the lightweight clock store (refs only).
+  useEffect(() => {
+    if (!enabled) return undefined;
+    return subscribePlaybackClock(() => {
+      const tick = getLatestPlaybackTick();
+      if (!tick) return;
+      const liveFound = playbackFoundRef.current;
+      const currentMediaKey =
+        normalizeMediaKey(tick.mediaKey ?? null) ?? lastMediaKeyRef.current;
+      playbackSecondsRef.current = Math.max(0, tick.currentTime);
+      playbackPausedRef.current = tick.paused;
+      playbackEndedRef.current = tick.ended;
+      playbackSeekingRef.current = tick.seeking;
+      playbackRateRef.current = clampRate(tick.playbackRate);
+      playbackMediaKeyRef.current = currentMediaKey;
+      processPlaybackSampleRef.current({
+        liveFound,
+        liveSeconds: Math.max(0, tick.currentTime),
+        rawLivePaused: tick.paused,
+        liveEnded: tick.ended,
+        livePaused: !liveFound || tick.paused || tick.ended,
+        liveSeeking: tick.seeking,
+        liveRate: clampRate(tick.playbackRate),
+        currentMediaKey
+      });
+    });
+  }, [enabled]);
+
+  // Detect seek forward / rewind / pause / playbackRate change on full state updates too.
+  useEffect(() => {
+    if (!enabled) return;
+    processPlaybackSampleRef.current({
+      liveFound,
+      liveSeconds,
+      rawLivePaused,
+      liveEnded,
+      livePaused,
+      liveSeeking,
+      liveRate,
+      currentMediaKey
+    });
   }, [
     enabled,
     liveFound,

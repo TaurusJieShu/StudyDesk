@@ -169,7 +169,9 @@ describe('notes MCP server (stdio tools)', () => {
       result: { tools: Array<{ name: string }> };
     };
     const toolNames = list.result.tools.map((tool) => tool.name);
-    expect(toolNames).toHaveLength(40);
+    expect(toolNames).toHaveLength(46);
+    expect(toolNames).not.toContain('mark_frame_feedback');
+    expect(toolNames).not.toContain('get_frame_feedback');
     expect(toolNames.slice(0, 5)).toEqual([
       'read_session_material',
       'write_note',

@@ -1,3 +1,4 @@
+import { PracticeV3Images } from './PracticeV3Images';
 import {
   useCallback,
   useEffect,
@@ -15,7 +16,6 @@ import {
   BUILTIN_TAG_PRESETS,
   QUESTION_TYPE_LABELS_V3,
   TAG_COLOR_OPTIONS,
-  answerImageSrc,
   formatElapsedSeconds,
   isOptionExcluded,
   joinAnswerCodes,
@@ -155,6 +155,7 @@ export function applyChoiceSelection(input: ChoiceSelectionInput): ChoiceSelecti
 
 export type ArenaShortcutIntent =
   | { kind: 'select'; code: string }
+  | { kind: 'tag'; tagId: string }
   | { kind: 'previous' }
   | { kind: 'next' }
   | { kind: 'close-overlay' }
@@ -171,6 +172,7 @@ export interface ArenaShortcutContext {
   overlayOpen: boolean;
   optionCount: number;
   type: PracticeV3QuestionType;
+  tags?: readonly { id: string; shortcut: string }[];
 }
 
 export function resolveArenaShortcut(context: ArenaShortcutContext): ArenaShortcutIntent {
@@ -186,6 +188,11 @@ export function resolveArenaShortcut(context: ArenaShortcutContext): ArenaShortc
       const index = upper.charCodeAt(0) - 65;
       if (index < context.optionCount) return { kind: 'select', code: upper };
     }
+  }
+  const key = context.key.toLowerCase();
+  if (/^[a-z0-9]$/.test(key) && !/^[a-f]$/.test(key)) {
+    const matches = context.tags?.filter((tag) => tag.shortcut.toLowerCase() === key) ?? [];
+    if (matches.length === 1) return { kind: 'tag', tagId: matches[0]!.id };
   }
   return null;
 }
@@ -270,13 +277,21 @@ export function addCustomTag(
 ): TagMutationResult {
   const label = draft.label.trim();
   if (!label) return { tags: [...tags], tag: null, error: '标签名称不能为空' };
+  const shortcut = draft.shortcut?.trim().toLowerCase() ?? '';
+  if (
+    shortcut &&
+    (!/^[a-z0-9]$/.test(shortcut) ||
+      /^[a-f]$/.test(shortcut) ||
+      tags.some((tag) => !tag.archived && tag.shortcut.toLowerCase() === shortcut))
+  )
+    return { tags: [...tags], tag: null, error: '快捷键已占用或与作答冲突' };
   const duplicate = tags.some(
     (tag) => !tag.archived && normalizedLabel(tag.label) === normalizedLabel(label)
   );
   if (duplicate) return { tags: [...tags], tag: null, error: '已有同名标签' };
   let nextNumber = tags.length + 1;
   let nextId = `custom_${nextNumber}`;
-  while (tags.some((tag) => tag.id === nextId)) {
+  while (tags.some((tag) => tag.id === nextId || tag.key === nextId)) {
     nextNumber += 1;
     nextId = `custom_${nextNumber}`;
   }
@@ -405,7 +420,7 @@ export interface TagManagerDrawerProps {
   open: boolean;
   tags: readonly TagV3[];
   onClose: () => void;
-  onSaveTag: (input: PracticeV3SaveTagInput) => void | Promise<void>;
+  onSaveTag: (input: PracticeV3SaveTagInput) => boolean | Promise<boolean>;
 }
 
 export function TagManagerDrawer({
@@ -444,12 +459,18 @@ export function TagManagerDrawer({
       return;
     }
     setError(null);
-    setNewLabel('');
-    setNewShortcut('');
-    void onSaveTag({
-      label: preview.tag.label,
-      color: preview.tag.color,
-      shortcut: preview.tag.shortcut
+    void Promise.resolve(
+      onSaveTag({
+        key: preview.tag.key,
+        label: preview.tag.label,
+        color: preview.tag.color,
+        shortcut: preview.tag.shortcut
+      })
+    ).then((saved) => {
+      if (saved) {
+        setNewLabel('');
+        setNewShortcut('');
+      }
     });
   };
 
@@ -799,6 +820,7 @@ export interface ArenaItemPatch {
   activeSeconds?: number;
   timingCoverage?: PracticeV3TimingCoverage;
   noteBody?: string;
+  summaryBody?: string;
   flaggedForIssues?: boolean;
 }
 
@@ -815,6 +837,9 @@ export interface PracticeV3ArenaViewProps {
   loading?: boolean;
   busy?: boolean;
   initialQuestionIndex?: number;
+  onQuestionIndexChange?: (index: number) => void;
+  resumeAvailable?: boolean;
+  onResume?: () => void;
   initialAnswerSheetOpen?: boolean;
   initialTagManagerOpen?: boolean;
   flaggedByQuestion?: Readonly<Record<string, boolean>>;
@@ -823,7 +848,7 @@ export interface PracticeV3ArenaViewProps {
   onSubmitPaper: (paper: PaperDetailV3) => void | Promise<void>;
   onUploadAnswerImage?: (dataUrl: string) => Promise<UploadedAnswerImage | null>;
   onSetPrefs: (patch: PracticeV3SavePreferencesInput) => void | Promise<void>;
-  onSaveTag: (input: PracticeV3SaveTagInput) => void | Promise<void>;
+  onSaveTag: (input: PracticeV3SaveTagInput) => boolean | Promise<boolean>;
   onExitPaper?: () => void;
   onToast?: PracticeV3ToastHandler;
 }
@@ -1102,6 +1127,7 @@ export function PracticeV3ArenaView(props: PracticeV3ArenaViewProps): ReactEleme
   const [secondsByQuestion, setSecondsByQuestion] = useState<Record<string, number>>({});
   const [answerPreviews, setAnswerPreviews] = useState<Record<string, string>>({});
   const [dragActive, setDragActive] = useState(false);
+  const [noteKind, setNoteKind] = useState<'note' | 'summary'>('note');
   const dragCounterRef = useRef(0);
   const previousPaperIdRef = useRef<string | null>(paper?.paper.id ?? null);
 
@@ -1129,6 +1155,11 @@ export function PracticeV3ArenaView(props: PracticeV3ArenaViewProps): ReactEleme
 
   const currentItem = useMemo(() => paper?.items[currentIndex] ?? null, [paper, currentIndex]);
   const currentQuestion = currentItem?.snapshot ?? null;
+  useEffect(() => {
+    if (paper) props.onQuestionIndexChange?.(currentIndex);
+    const scroll = document.querySelector<HTMLElement>('.pv3-arena-scroll');
+    if (scroll) scroll.scrollTop = 0;
+  }, [currentItem?.questionId, currentIndex]);
 
   const currentItemRef = useRef<PaperItemV3 | null>(currentItem);
   currentItemRef.current = currentItem;
@@ -1139,6 +1170,7 @@ export function PracticeV3ArenaView(props: PracticeV3ArenaViewProps): ReactEleme
   useEffect(() => {
     if (!timerRunning) return;
     const timer = setInterval(() => {
+      if (document.hidden || !document.hasFocus()) return;
       const questionId = currentItemRef.current?.questionId;
       if (questionId === undefined) return;
       setSecondsByQuestion((previous) => ({
@@ -1159,6 +1191,12 @@ export function PracticeV3ArenaView(props: PracticeV3ArenaViewProps): ReactEleme
     },
     [onPatchItem]
   );
+
+  useEffect(() => {
+    const flush = (): void => flushSeconds(currentItemRef.current);
+    window.addEventListener('practice-v3:flush-time', flush);
+    return () => window.removeEventListener('practice-v3:flush-time', flush);
+  }, [flushSeconds]);
 
   const goToIndex = useCallback(
     (index: number) => {
@@ -1185,8 +1223,8 @@ export function PracticeV3ArenaView(props: PracticeV3ArenaViewProps): ReactEleme
   );
   const activeTagList = useMemo(() => activeTags(tags), [tags]);
   const currentNote = useMemo(
-    () => currentItem?.notes.find((note) => note.kind === 'note' && !note.archived)?.body ?? '',
-    [currentItem]
+    () => currentItem?.notes.find((note) => note.kind === noteKind && !note.archived)?.body ?? '',
+    [currentItem, noteKind]
   );
 
   const handleSelectOption = useCallback(
@@ -1267,7 +1305,8 @@ export function PracticeV3ArenaView(props: PracticeV3ArenaViewProps): ReactEleme
         editableTarget: isEditableElement(event.target),
         overlayOpen,
         optionCount: currentQuestion?.options.length ?? 0,
-        type: currentQuestion?.type ?? 'single'
+        type: currentQuestion?.type ?? 'single',
+        tags: activeTagList
       });
       if (!intent) return;
       if (intent.kind === 'close-overlay') {
@@ -1278,6 +1317,14 @@ export function PracticeV3ArenaView(props: PracticeV3ArenaViewProps): ReactEleme
       if (intent.kind === 'select') {
         event.preventDefault();
         handleSelectOption(intent.code);
+        return;
+      }
+      if (intent.kind === 'tag' && currentItem) {
+        event.preventDefault();
+        const ids = currentTagIds.includes(intent.tagId)
+          ? currentTagIds.filter((id) => id !== intent.tagId)
+          : [...currentTagIds, intent.tagId];
+        onPatchItem(currentItem.questionId, { tagIds: ids });
         return;
       }
       if (intent.kind === 'previous') {
@@ -1292,7 +1339,18 @@ export function PracticeV3ArenaView(props: PracticeV3ArenaViewProps): ReactEleme
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [paper, overlayOpen, currentQuestion, currentIndex, handleSelectOption, goToIndex]);
+  }, [
+    paper,
+    overlayOpen,
+    currentQuestion,
+    currentIndex,
+    currentItem,
+    currentTagIds,
+    activeTagList,
+    onPatchItem,
+    handleSelectOption,
+    goToIndex
+  ]);
 
   const patchCurrent = (patch: ArenaItemPatch): void => {
     if (!currentItem) return;
@@ -1300,7 +1358,9 @@ export function PracticeV3ArenaView(props: PracticeV3ArenaViewProps): ReactEleme
   };
 
   const handleNoteChange = (event: ChangeEvent<HTMLTextAreaElement>): void => {
-    patchCurrent({ noteBody: event.target.value });
+    patchCurrent(
+      noteKind === 'note' ? { noteBody: event.target.value } : { summaryBody: event.target.value }
+    );
   };
 
   const handleToggleTag = (tagId: string): void => {
@@ -1392,6 +1452,11 @@ export function PracticeV3ArenaView(props: PracticeV3ArenaViewProps): ReactEleme
     return (
       <div className="pv3-arena pv3-arena--overview" data-testid="pv3-arena-overview">
         <div className="pv3-page">
+          {props.resumeAvailable ? (
+            <button type="button" className="pv3-btn pv3-btn--primary" onClick={props.onResume}>
+              继续上次草稿
+            </button>
+          ) : null}
           <PaperOverviewHero
             overview={overview}
             prefs={prefs}
@@ -1506,18 +1571,7 @@ export function PracticeV3ArenaView(props: PracticeV3ArenaViewProps): ReactEleme
 
             <h1 className="pv3-question-stem">{question.stem}</h1>
 
-            {question.images.length > 0 ? (
-              <div className="pv3-question-images">
-                {question.images.map((src, index) => (
-                  <img
-                    key={`${src}-${index}`}
-                    className="pv3-question-image"
-                    src={answerImageSrc(src)}
-                    alt={`题目配图 ${index + 1}`}
-                  />
-                ))}
-              </div>
-            ) : null}
+            <PracticeV3Images images={question.images} label="题目配图" />
 
             {isChoice ? (
               <>
@@ -1626,32 +1680,16 @@ export function PracticeV3ArenaView(props: PracticeV3ArenaViewProps): ReactEleme
                     {currentItem.answerImages.length}/{ANSWER_IMAGE_MAX_COUNT}
                   </span>
                 </div>
-                {currentItem.answerImages.length > 0 ? (
-                  <ul className="pv3-image-thumbs" aria-label="手写图">
-                    {currentItem.answerImages.map((src, index) => (
-                      <li key={`${src.slice(0, 32)}-${index}`} className="pv3-image-thumb">
-                        <img
-                          src={answerPreviews[src] ?? answerImageSrc(src)}
-                          alt={`手写图 ${index + 1}`}
-                        />
-                        <button
-                          type="button"
-                          className="pv3-image-thumb__remove"
-                          aria-label={`移除手写图 ${index + 1}`}
-                          onClick={() =>
-                            patchCurrent({
-                              answerImages: currentItem.answerImages.filter(
-                                (_, imageIndex) => imageIndex !== index
-                              )
-                            })
-                          }
-                        >
-                          <PracticeV3CloseIcon size={12} />
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
+                <PracticeV3Images
+                  images={currentItem.answerImages}
+                  label="手写图"
+                  previews={answerPreviews}
+                  onRemove={(index) =>
+                    patchCurrent({
+                      answerImages: currentItem.answerImages.filter((_, i) => i !== index)
+                    })
+                  }
+                />
               </div>
             ) : null}
 
@@ -1692,9 +1730,24 @@ export function PracticeV3ArenaView(props: PracticeV3ArenaViewProps): ReactEleme
 
             <section className="pv3-note-section" aria-label="轻量批注">
               <div className="pv3-note-section__head">
-                <label className="pv3-field__label" htmlFor="pv3-quick-note">
-                  <PracticeV3NoteIcon size={14} /> 轻量批注 / 总结
-                </label>
+                <div className="pv3-field__label" role="group" aria-label="批注类型">
+                  <PracticeV3NoteIcon size={14} />
+                  <button
+                    type="button"
+                    onClick={() => setNoteKind('note')}
+                    aria-pressed={noteKind === 'note'}
+                  >
+                    批注
+                  </button>{' '}
+                  /{' '}
+                  <button
+                    type="button"
+                    onClick={() => setNoteKind('summary')}
+                    aria-pressed={noteKind === 'summary'}
+                  >
+                    总结
+                  </button>
+                </div>
                 <button
                   type="button"
                   role="checkbox"
@@ -1710,6 +1763,7 @@ export function PracticeV3ArenaView(props: PracticeV3ArenaViewProps): ReactEleme
               </div>
               <textarea
                 id="pv3-quick-note"
+                aria-label={noteKind === 'note' ? '批注' : '总结'}
                 className="pv3-textarea pv3-textarea--note"
                 value={noteText}
                 placeholder="顺手记一句：卡在哪、为什么错、和哪道题易混…（可选）"

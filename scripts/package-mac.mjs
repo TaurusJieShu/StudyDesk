@@ -40,6 +40,7 @@ const RUNTIME_SCRIPTS = [
   'mcp-guide.mjs',
   'notes-mcp-server.mjs',
   'practice-mcp-tools.mjs',
+  'desk-mcp-tools.mjs',
   'vpm-pack-tools.mjs',
   'demo-pack.mjs'
 ];
@@ -136,6 +137,53 @@ function copyFile(source, target) {
   assertExists(source);
   fs.mkdirSync(path.dirname(target), { recursive: true });
   fs.copyFileSync(source, target);
+}
+
+const FORBIDDEN_PACKAGE_BASENAME = /^(?:StudyDesk-frames-.+|frame-feedback)$/i;
+const FORBIDDEN_PACKAGE_SUFFIXES = ['.sqlite', '.sqlite-wal', '.sqlite-shm', 'config.yaml'];
+
+function firstSensitivePackagePath(relPath) {
+  const parts = relPath.split('/').filter(Boolean);
+  if (parts[0] !== 'resources' && parts[0] !== 'extension') return null;
+  let dependencyTree = false;
+  for (let index = 1; index < parts.length; index += 1) {
+    const part = parts[index];
+    if (part === 'node_modules') {
+      dependencyTree = true;
+      continue;
+    }
+    const lower = part.toLowerCase();
+    if (FORBIDDEN_PACKAGE_BASENAME.test(part)) return parts.slice(0, index + 1).join('/');
+    if (!dependencyTree && FORBIDDEN_PACKAGE_SUFFIXES.some((suffix) => lower.endsWith(suffix)))
+      return parts.slice(0, index + 1).join('/');
+  }
+  return null;
+}
+
+export function assertNoPrivatePackageArtifacts(rootDir, label = 'package') {
+  const matches = [];
+  const walk = (dir, relative = '') => {
+    if (!fs.existsSync(dir)) return;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const rel = relative ? `${relative}/${entry.name}` : entry.name;
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        const hit = firstSensitivePackagePath(rel);
+        if (hit) {
+          if (!matches.includes(hit)) matches.push(hit);
+          continue;
+        }
+        walk(path.join(dir, entry.name), rel);
+      } else if (entry.isFile()) {
+        const hit = firstSensitivePackagePath(rel);
+        if (hit && !matches.includes(hit)) matches.push(hit);
+      }
+    }
+  };
+  walk(path.resolve(rootDir));
+  if (matches.length > 0) {
+    throw new Error(`${label} 拒绝打包本机样本或敏感配置：${matches.slice(0, 20).join(', ')}`);
+  }
 }
 
 function plistSet(plistPath, key, value) {
@@ -706,6 +754,7 @@ function main() {
       path.join(APP_PAYLOAD_DIR, 'node_modules', name)
     );
   }
+  assertNoPrivatePackageArtifacts(APP_PAYLOAD_DIR, 'macOS runtime payload');
   for (const helperName of ['transcribe-macos', 'ocr-macos']) {
     const helperPath = path.join(APP_PAYLOAD_DIR, 'resources', helperName);
     if (fs.existsSync(helperPath)) fs.chmodSync(helperPath, 0o755);
@@ -738,9 +787,15 @@ function main() {
   printSummary({ dmg, notarized });
 }
 
-try {
-  main();
-} catch (error) {
-  console.error(`[package:mac] 失败：${error instanceof Error ? error.message : String(error)}`);
-  process.exit(1);
+const isMain =
+  process.argv[1] &&
+  fs.existsSync(process.argv[1]) &&
+  fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+if (isMain) {
+  try {
+    main();
+  } catch (error) {
+    console.error(`[package:mac] 失败：${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+  }
 }

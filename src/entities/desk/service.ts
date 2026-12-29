@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { TitleProbe, type TitleFetcher } from './titleProbe';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -87,7 +88,9 @@ const ALLOWED_UPDATE_ITEM_KEYS: ReadonlySet<string> = new Set([
   'projectId',
   'dueDate',
   'sortOrder',
-  'todoDone'
+  'todoDone',
+  'todoDoneAt',
+  'hidden'
 ]);
 const ALLOWED_SAVE_PROJECT_KEYS: ReadonlySet<string> = new Set([
   'id',
@@ -103,6 +106,7 @@ const ALLOWED_BATCH_KEYS: ReadonlySet<string> = new Set([
   'text',
   'lines',
   'projectId',
+  'newProjectName',
   'dueDate',
   'vaultVideoId',
   'vaultVideoIds',
@@ -144,6 +148,7 @@ interface DeskItemRow {
   source_url: string | null;
   local_path: string | null;
   vault_rel_path: string | null;
+  relative_dir: string | null;
   sha256: string | null;
   bytes: number | null;
   task_id: string | null;
@@ -162,6 +167,8 @@ interface DeskItemRow {
 interface LocalPickEntry {
   senderId: string;
   paths: string[];
+  rootDirName?: string;
+  relativeDirs?: Record<string, string | null>;
   createdAtMs: number;
   expiresAtMs: number;
 }
@@ -189,10 +196,85 @@ interface PreparedBatchEntry {
   title: string | null;
   dueDate: string | null | undefined;
   web?: WebSourceParseSuccess;
+  explicitTitle?: boolean;
   localPath?: string;
   expectedVaultRelPath?: string | null;
+  relativeDir?: string | null;
+  rootDirName?: string;
   identity?: LocalVideoIdentitySuccess;
   invalid?: { outcome: 'invalid' | 'needsVerification'; reason: string; message: string };
+}
+
+export type DeskMcpItem = Pick<
+  StudyDeskItem,
+  | 'id'
+  | 'kind'
+  | 'title'
+  | 'projectId'
+  | 'sourceUrl'
+  | 'sortOrder'
+  | 'dueDate'
+  | 'todoDoneAt'
+  | 'hidden'
+  | 'status'
+  | 'completed'
+>;
+
+function toMcpItem(value: StudyDeskItem): DeskMcpItem {
+  let sourceUrl: string | null = null;
+  if (value.sourceUrl) {
+    try {
+      const url = new URL(value.sourceUrl);
+      if (url.protocol === 'http:' || url.protocol === 'https:') {
+        url.username = '';
+        url.password = '';
+        for (const key of [...url.searchParams.keys()])
+          if (/token|secret|password|credential|auth|cookie/i.test(key))
+            url.searchParams.delete(key);
+        sourceUrl = url.toString();
+      }
+    } catch {
+      /* omit invalid URLs */
+    }
+  }
+  let title = value.title;
+  if (value.kind === 'local_video' && (path.isAbsolute(title) || /^[a-z]:[\\/]/i.test(title)))
+    title = path.posix.basename(title.replace(/\\/g, '/'));
+  title = title.replace(
+    /[?&](?:token|secret|password|credential|auth|cookie)[^=&#\s]*=[^&#\s]*/gi,
+    ''
+  );
+  return {
+    id: value.id,
+    kind: value.kind,
+    title,
+    projectId: value.projectId,
+    sourceUrl,
+    sortOrder: value.sortOrder,
+    dueDate: value.dueDate,
+    todoDoneAt: value.todoDoneAt,
+    hidden: value.hidden,
+    status: value.status,
+    completed: value.completed
+  };
+}
+
+export interface DeskMcpItemInput {
+  id?: string;
+  kind: 'web_video' | 'todo';
+  title?: string;
+  sourceUrl?: string;
+  projectId?: string | null;
+  sortOrder?: number;
+  dueDate?: string | null;
+}
+
+export interface DeskMcpItemResult {
+  index: number;
+  id?: string;
+  outcome: DeskBatchOutcome | 'updated';
+  code?: string;
+  error?: string;
 }
 
 export interface StudyDeskHomeServiceOptions {
@@ -203,10 +285,19 @@ export interface StudyDeskHomeServiceOptions {
   pickTokenTtlMs?: number;
   localHashConcurrency?: number;
   backfillOnInit?: boolean;
+  fetcher?: TitleFetcher;
+  onDeskChanged?: () => void;
 }
 
 export type DeskLocalPickConsumeResult =
-  { ok: true; paths: string[]; expiresAt: string } | DeskErrorResult;
+  | {
+      ok: true;
+      paths: string[];
+      expiresAt: string;
+      rootDirName?: string;
+      relativeDirs?: Record<string, string | null>;
+    }
+  | DeskErrorResult;
 
 export interface DeskLocalPickTokenInfo {
   fileCount: number;
@@ -417,6 +508,7 @@ function toDeskItemRow(raw: Row): DeskItemRow {
     source_url: nullableString(raw.source_url),
     local_path: nullableString(raw.local_path),
     vault_rel_path: nullableString(raw.vault_rel_path),
+    relative_dir: nullableString(raw.relative_dir),
     sha256: nullableString(raw.sha256),
     bytes: nullableNumber(raw.bytes),
     task_id: nullableString(raw.task_id),
@@ -786,6 +878,12 @@ export class StudyDeskHomeService {
   private readonly pickTokenTtlMs: number;
   private readonly localHashConcurrency: number;
   private readonly backfillOnInit: boolean;
+  private readonly titleProbe: TitleProbe;
+  private readonly onDeskChanged?: () => void;
+  private readonly legacyTitleAttempts = new Set<string>();
+  private legacyTitlesPending = 0;
+  private readonly legacyProbeBacklog: Array<{ id: string; url: string; title: string }> = [];
+  private titleNoticeTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly pickTokens = new Map<string, LocalPickEntry>();
   private readonly legacyLocalTaskHashes = new Map<string, { sha256: string; bytes: number }>();
   private legacyReconcileInFlight: Promise<void> | null = null;
@@ -794,6 +892,8 @@ export class StudyDeskHomeService {
   constructor(options: StudyDeskHomeServiceOptions | string) {
     const config: StudyDeskHomeServiceOptions =
       typeof options === 'string' ? { dbPath: options } : options;
+    this.titleProbe = new TitleProbe(config.fetcher);
+    this.onDeskChanged = config.onDeskChanged;
     this.externalDb = config.db ?? null;
     this.ownsDb = this.externalDb === null;
     if (this.externalDb) {
@@ -842,6 +942,11 @@ export class StudyDeskHomeService {
   }
 
   close(): void {
+    if (this.titleNoticeTimer) {
+      clearTimeout(this.titleNoticeTimer);
+      this.titleNoticeTimer = null;
+    }
+    this.legacyProbeBacklog.length = 0;
     if (this.ownsDb) {
       try {
         this.db?.close();
@@ -942,6 +1047,7 @@ export class StudyDeskHomeService {
         sourceUrl: null,
         localPath: null,
         vaultRelPath: null,
+        relativeDir: null,
         sha256: null,
         bytes: null,
         taskId: null,
@@ -957,6 +1063,7 @@ export class StudyDeskHomeService {
         updatedAt: row.updated_at,
         status: row.todo_done_at ? 'todo_done' : 'todo_open',
         linkedTaskStatus: null,
+        linkedTaskError: null,
         completed: row.todo_done_at !== null,
         noteMissing: false,
         noteConflict: false
@@ -1007,6 +1114,7 @@ export class StudyDeskHomeService {
       sourceUrl: row.source_url,
       localPath: row.local_path,
       vaultRelPath: row.vault_rel_path,
+      relativeDir: row.relative_dir,
       sha256: row.sha256,
       bytes: row.bytes,
       taskId: row.task_id,
@@ -1022,6 +1130,7 @@ export class StudyDeskHomeService {
       updatedAt: row.updated_at,
       status,
       linkedTaskStatus,
+      linkedTaskError: linkedTaskStatus === 'failed' ? (linkedTask?.error ?? null) : null,
       completed,
       noteMissing,
       noteConflict
@@ -1045,6 +1154,7 @@ export class StudyDeskHomeService {
         )
         .all() as Row[]
     ).map(toDeskItemRow);
+    this.queueLegacyBilibiliTitles(itemRows);
     const taskRows = this.loadTaskRows(db);
     const taskById = new Map<string, DistillTaskSourceRow>();
     for (const task of taskRows) {
@@ -1108,6 +1218,338 @@ export class StudyDeskHomeService {
           : [])
       ]
     };
+  }
+
+  listProjects(
+    input: { includeArchived?: boolean } = {}
+  ): { ok: true; projects: StudyProject[] } | DeskErrorResult {
+    if (input.includeArchived !== undefined && typeof input.includeArchived !== 'boolean')
+      return errorResult('INVALID_INPUT', '项目筛选无效');
+    const rows = this.database()
+      .prepare(
+        'SELECT * FROM study_projects ORDER BY (archived_at IS NOT NULL), sort_order, created_at, id'
+      )
+      .all() as Row[];
+    return {
+      ok: true,
+      projects: rows
+        .map(toProjectRow)
+        .filter((row) => input.includeArchived || !row.archived_at)
+        .map(projectToModel)
+    };
+  }
+
+  upsertProject(input: unknown): DeskSaveProjectResult {
+    return this.saveProject(input);
+  }
+
+  listItems(
+    input: {
+      projectId?: string | null;
+      kind?: DeskItemKind;
+      hidden?: boolean | null;
+      completed?: boolean;
+    } = {}
+  ): { ok: true; items: DeskMcpItem[] } | DeskErrorResult {
+    if (
+      (input.projectId != null && !validateId(input.projectId, '项目 ID').ok) ||
+      (input.kind !== undefined && !['web_video', 'local_video', 'todo'].includes(input.kind)) ||
+      (input.hidden !== undefined && input.hidden !== null && typeof input.hidden !== 'boolean') ||
+      (input.completed !== undefined && typeof input.completed !== 'boolean')
+    )
+      return errorResult('INVALID_INPUT', '条目筛选无效');
+    const db = this.database();
+    const projects = new Map(
+      (db.prepare('SELECT * FROM study_projects').all() as Row[])
+        .map(toProjectRow)
+        .map((row) => [row.id, row] as const)
+    );
+    const tasks = new Map(this.loadTaskRows(db).map((task) => [task.id, task] as const));
+    const notes = scanVaultDistillNotes(this.getVaultRoot());
+    const rows = (
+      db
+        .prepare('SELECT * FROM study_desk_items ORDER BY sort_order, created_at DESC, id')
+        .all() as Row[]
+    ).map(toDeskItemRow);
+    const hidden = input.hidden === undefined ? false : input.hidden;
+    const items = rows
+      .filter(
+        (row) =>
+          (hidden === null || (row.hidden === 1) === hidden) &&
+          (input.projectId === undefined || row.project_id === input.projectId) &&
+          (input.kind === undefined || row.kind === input.kind)
+      )
+      .map((row) => this.hydrateItem(row, projects, tasks, notes))
+      .filter((item) => input.completed === undefined || item.completed === input.completed)
+      .map(toMcpItem);
+    return { ok: true, items };
+  }
+
+  private orderedVisibleIds(db: DatabaseSync): string[] {
+    return (
+      db
+        .prepare(
+          'SELECT id FROM study_desk_items WHERE hidden = 0 ORDER BY sort_order, created_at DESC, id'
+        )
+        .all() as Row[]
+    ).map((row) => String(row.id));
+  }
+
+  private numberVisibleIds(db: DatabaseSync, ids: string[]): void {
+    const update = db.prepare('UPDATE study_desk_items SET sort_order = ? WHERE id = ?');
+    ids.forEach((id, index) => update.run(index, id));
+  }
+
+  reorderItems(input: { itemIds: string[] }): { ok: true; itemIds: string[] } | DeskErrorResult {
+    if (
+      !input ||
+      !Array.isArray(input.itemIds) ||
+      input.itemIds.length === 0 ||
+      input.itemIds.some((id) => !validateId(id, '条目 ID').ok) ||
+      new Set(input.itemIds).size !== input.itemIds.length
+    )
+      return errorResult('INVALID_INPUT', '排序条目无效');
+    return runImmediate(this.database(), (db) => {
+      const ordered = this.orderedVisibleIds(db);
+      const selected = new Set(input.itemIds);
+      if (input.itemIds.some((id) => !ordered.includes(id)))
+        return errorResult('ITEM_NOT_FOUND', '排序条目不存在或已隐藏');
+      let next = 0;
+      const reordered = ordered.map((id) => (selected.has(id) ? input.itemIds[next++]! : id));
+      this.numberVisibleIds(db, reordered);
+      return { ok: true as const, itemIds: [...input.itemIds] };
+    });
+  }
+
+  async upsertItems(input: {
+    items: DeskMcpItemInput[];
+  }): Promise<
+    { ok: true; results: DeskMcpItemResult[]; createdProjectId?: string | null } | DeskErrorResult
+  > {
+    if (
+      !input ||
+      !Array.isArray(input.items) ||
+      input.items.length === 0 ||
+      input.items.length > DESK_LIMITS.MAX_BATCH_ENTRIES
+    )
+      return errorResult('INVALID_INPUT', '批量条目数量无效');
+    try {
+      const db = this.database();
+      const noteIndex = scanVaultDistillNotes(this.getVaultRoot());
+      const queuedTitles: Array<{ id: string; url: string; title: string }> = [];
+      const result = runImmediate(db, (tx) => {
+        const results: DeskMcpItemResult[] = [];
+        const seenSources = new Set<string>();
+        const autoGroupIds: string[] = [];
+        const positions: Array<{ id: string; order: number }> = [];
+        for (let index = 0; index < input.items.length; index++) {
+          const entry = input.items[index];
+          const reject = (message: string, code = 'INVALID_INPUT') =>
+            results.push({ index, outcome: 'invalid', code, error: message });
+          if (
+            !isPlainObject(entry) ||
+            Object.keys(entry).some(
+              (key) =>
+                !['id', 'kind', 'title', 'sourceUrl', 'projectId', 'sortOrder', 'dueDate'].includes(
+                  key
+                )
+            ) ||
+            (entry.kind !== 'web_video' && entry.kind !== 'todo')
+          ) {
+            reject('条目格式无效');
+            continue;
+          }
+          if (entry.id !== undefined && !validateId(entry.id, '条目 ID').ok) {
+            reject('条目 ID 无效');
+            continue;
+          }
+          if (entry.title !== undefined && !validateTitle(entry.title).ok) {
+            reject('标题无效');
+            continue;
+          }
+          if (
+            entry.kind === 'todo' &&
+            entry.id === undefined &&
+            (typeof entry.title !== 'string' || !entry.title.trim())
+          ) {
+            reject('Todo 必须提供标题');
+            continue;
+          }
+          if (entry.dueDate !== undefined && !normalizeOptionalDate(entry.dueDate, '期限').ok) {
+            reject('期限无效');
+            continue;
+          }
+          if (
+            entry.sortOrder !== undefined &&
+            (!normalizeSortOrder(entry.sortOrder).ok || entry.sortOrder < 0)
+          ) {
+            reject('排序无效');
+            continue;
+          }
+          if (entry.projectId !== undefined && entry.projectId !== null) {
+            if (!validateId(entry.projectId, '项目 ID').ok) {
+              reject('项目 ID 无效');
+              continue;
+            }
+            const project = tx
+              .prepare('SELECT archived_at FROM study_projects WHERE id = ?')
+              .get(entry.projectId) as Row | undefined;
+            if (!project || project.archived_at) {
+              reject('项目不存在或已归档', project ? 'PROJECT_ARCHIVED' : 'PROJECT_NOT_FOUND');
+              continue;
+            }
+          }
+          let existing = entry.id
+            ? (tx.prepare('SELECT * FROM study_desk_items WHERE id = ?').get(entry.id) as
+                Row | undefined)
+            : undefined;
+          if (entry.id && !existing) {
+            reject('条目不存在', 'ITEM_NOT_FOUND');
+            continue;
+          }
+          let web: WebSourceParseSuccess | undefined;
+          if (entry.kind === 'web_video') {
+            if (typeof entry.sourceUrl !== 'string') {
+              reject('网页视频必须提供来源');
+              continue;
+            }
+            const parsed = parseWebSource(entry.sourceUrl);
+            if (!parsed.ok) {
+              reject(parsed.message, 'INVALID_URL');
+              continue;
+            }
+            web = parsed;
+            if (seenSources.has(parsed.sourceKey)) {
+              results.push({ index, outcome: 'skippedDuplicate' });
+              continue;
+            }
+            if (
+              existing &&
+              (existing.kind !== 'web_video' || existing.source_key !== parsed.sourceKey)
+            ) {
+              reject('条目与来源身份不匹配');
+              continue;
+            }
+            seenSources.add(parsed.sourceKey);
+            if (!existing)
+              existing = tx
+                .prepare('SELECT * FROM study_desk_items WHERE source_key = ?')
+                .get(parsed.sourceKey) as Row | undefined;
+          } else if (existing && existing.kind !== 'todo') {
+            reject('条目类型不匹配');
+            continue;
+          }
+          if (existing && entry.kind === 'todo') {
+            const update = this.updateItem({
+              id: existing.id,
+              ...(entry.title !== undefined ? { title: entry.title } : {}),
+              ...(entry.projectId !== undefined ? { projectId: entry.projectId } : {}),
+              ...(entry.dueDate !== undefined ? { dueDate: entry.dueDate } : {})
+            });
+            if (!update.ok) {
+              reject(update.error, update.code);
+              continue;
+            }
+            results.push({ index, id: update.item.id, outcome: 'updated' });
+            if (entry.sortOrder !== undefined && !update.item.hidden)
+              positions.push({ id: update.item.id, order: entry.sortOrder });
+            continue;
+          }
+          const prepared: PreparedBatchEntry = {
+            index,
+            kind: entry.kind,
+            title: entry.title?.trim() ?? web?.label ?? null,
+            label: web ? redactUrlForLog(web.sourceUrl) : null,
+            dueDate: entry.dueDate,
+            web,
+            explicitTitle: entry.title !== undefined
+          };
+          const projectId =
+            entry.projectId !== undefined
+              ? entry.projectId
+              : existing
+                ? nullableString(existing.project_id)
+                : null;
+          const detail = this.writePreparedBatch(
+            tx,
+            [prepared],
+            projectId,
+            undefined,
+            noteIndex
+          )[0]!;
+          if (
+            detail.outcome === 'invalid' ||
+            detail.outcome === 'needsVerification' ||
+            detail.outcome === 'skippedDistilled'
+          ) {
+            results.push({
+              index,
+              ...(detail.itemId && detail.outcome !== 'skippedDistilled'
+                ? { id: detail.itemId }
+                : {}),
+              outcome: detail.outcome,
+              error: detail.message
+            });
+            continue;
+          }
+          const id = detail.itemId!;
+          if (existing) {
+            const update = this.updateItem({
+              id,
+              ...(entry.title !== undefined ? { title: entry.title } : {}),
+              ...(entry.projectId !== undefined ? { projectId: entry.projectId } : {}),
+              ...(entry.dueDate !== undefined ? { dueDate: entry.dueDate } : {})
+            });
+            if (!update.ok) {
+              reject(update.error, update.code);
+              continue;
+            }
+          }
+          const newlyVisible = !existing || detail.reason === 'restored_hidden_item';
+          if (entry.kind === 'web_video' && newlyVisible && entry.projectId === undefined)
+            autoGroupIds.push(id);
+          if (entry.sortOrder !== undefined) positions.push({ id, order: entry.sortOrder });
+          if (web && newlyVisible && entry.title === undefined)
+            queuedTitles.push({ id, url: web.sourceUrl, title: web.label });
+          results.push({
+            index,
+            id,
+            outcome: existing && !newlyVisible ? 'updated' : detail.outcome
+          });
+        }
+        let createdProjectId: string | null = null;
+        if (autoGroupIds.length > 3) {
+          const project = this.saveProject({ name: '未命名项目' });
+          if (!project.ok) throw new DeskOperationError(project.code, project.error);
+          createdProjectId = project.project.id;
+          for (const id of autoGroupIds)
+            tx.prepare('UPDATE study_desk_items SET project_id = ? WHERE id = ?').run(
+              createdProjectId,
+              id
+            );
+        }
+        if (positions.length) {
+          const ids = this.orderedVisibleIds(tx);
+          const offsets = new Map<number, number>();
+          for (const position of positions) {
+            const old = ids.indexOf(position.id);
+            if (old < 0) continue;
+            ids.splice(old, 1);
+            const offset = offsets.get(position.order) ?? 0;
+            ids.splice(Math.min(position.order + offset, ids.length), 0, position.id);
+            offsets.set(position.order, offset + 1);
+          }
+          this.numberVisibleIds(tx, ids);
+        }
+        return { ok: true as const, results, createdProjectId };
+      });
+      for (const title of queuedTitles) this.queueTitle(title.id, title.url, title.title);
+      return result;
+    } catch (error) {
+      return error instanceof DeskOperationError
+        ? errorResult(error.code, error.message)
+        : errorResult('INTERNAL_ERROR', safeErrorMessage(error));
+    }
   }
 
   saveProject(input: unknown): DeskSaveProjectResult {
@@ -1329,6 +1771,30 @@ export class StudyDeskHomeService {
       if (input.todoDone !== undefined && typeof input.todoDone !== 'boolean') {
         return errorResult('INVALID_INPUT', 'todoDone 必须是布尔值');
       }
+      if (input.hidden !== undefined && typeof input.hidden !== 'boolean')
+        return errorResult('INVALID_INPUT', 'hidden 必须是布尔值');
+      if (input.todoDoneAt !== undefined && input.todoDoneAt !== null) {
+        const value = input.todoDoneAt;
+        const match =
+          typeof value === 'string'
+            ? /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,3})?(Z|[+-]\d{2}:\d{2})$/.exec(
+                value
+              )
+            : null;
+        if (
+          !match ||
+          !normalizeOptionalDate(match[1], '完成日期').ok ||
+          Number(match[2]) > 23 ||
+          Number(match[3]) > 59 ||
+          Number(match[4]) > 59 ||
+          (match[5] !== 'Z' &&
+            (Number(match[5]!.slice(1, 3)) > 23 || Number(match[5]!.slice(4, 6)) > 59)) ||
+          !Number.isFinite(Date.parse(value as string))
+        )
+          return errorResult('VALIDATION_FAILED', '完成时间必须是有效 ISO 时间');
+      }
+      if (input.todoDoneAt !== undefined && input.todoDone !== undefined)
+        return errorResult('INVALID_INPUT', '完成时间参数冲突');
 
       const updated = runImmediate(this.database(), (db) => {
         const existingRaw = db.prepare('SELECT * FROM study_desk_items WHERE id = ?').get(id) as
@@ -1347,12 +1813,30 @@ export class StudyDeskHomeService {
             return { ok: false as const, code: 'PROJECT_ARCHIVED' as const, error: '项目已归档' };
           }
         }
-        if (input.todoDone !== undefined && existing.kind !== 'todo') {
+        if (
+          (input.todoDone !== undefined || input.todoDoneAt !== undefined) &&
+          existing.kind !== 'todo'
+        ) {
           return {
             ok: false as const,
             code: 'VALIDATION_FAILED' as const,
             error: '仅 Todo 条目支持勾选完成'
           };
+        }
+        if (existing.hidden === 1 && input.hidden === false && existing.kind !== 'todo') {
+          const tasks = new Map(this.loadTaskRows(db).map((task) => [task.id, task] as const));
+          const item = this.hydrateItem(
+            existing,
+            new Map(),
+            tasks,
+            scanVaultDistillNotes(this.getVaultRoot())
+          );
+          if (
+            item.status.startsWith('video_distilled') ||
+            existing.claim_id === 'credential' ||
+            existing.claim_id === 'needs_source_link'
+          )
+            return errorResult('ALREADY_DISTILLED', '不能恢复已蒸馏凭证');
         }
         const stamp = this.nowIso();
         const updates: Array<[string, string | number | null]> = [];
@@ -1360,6 +1844,9 @@ export class StudyDeskHomeService {
         if (projectId !== undefined) updates.push(['project_id', projectId]);
         if (dueDate !== undefined) updates.push(['due_date', dueDate]);
         if (sortOrder !== undefined) updates.push(['sort_order', sortOrder]);
+        if (input.hidden !== undefined) updates.push(['hidden', input.hidden ? 1 : 0]);
+        if (input.todoDoneAt !== undefined)
+          updates.push(['todo_done_at', input.todoDoneAt as string | null]);
         if (input.todoDone !== undefined) {
           const doneAt = input.todoDone ? (existing.todo_done_at ?? stamp) : null;
           updates.push(['todo_done_at', doneAt]);
@@ -1395,6 +1882,30 @@ export class StudyDeskHomeService {
     }
   }
 
+  updateMcpItem(input: unknown): { ok: true; item: DeskMcpItem } | DeskErrorResult {
+    if (!isPlainObject(input)) return errorResult('INVALID_INPUT', '条目参数无效');
+    if (
+      input.sortOrder !== undefined &&
+      (!normalizeSortOrder(input.sortOrder).ok || (input.sortOrder as number) < 0)
+    )
+      return errorResult('INVALID_INPUT', '排序无效');
+    return runImmediate(this.database(), (db) => {
+      const updated = this.updateItem(input);
+      if (!updated.ok) return updated;
+      if (input.sortOrder === undefined || updated.item.hidden)
+        return { ok: true as const, item: toMcpItem(updated.item) };
+      const ids = this.orderedVisibleIds(db).filter((id) => id !== updated.item.id);
+      ids.splice(Math.min(input.sortOrder as number, ids.length), 0, updated.item.id);
+      this.numberVisibleIds(db, ids);
+      const refreshed = this.listItems({ hidden: null });
+      if (!refreshed.ok) return refreshed;
+      return {
+        ok: true as const,
+        item: refreshed.items.find((item) => item.id === updated.item.id)!
+      };
+    });
+  }
+
   hideItem(itemId: unknown): DeskHideItemResult {
     try {
       const checked = validateId(itemId, '条目 ID');
@@ -1416,13 +1927,21 @@ export class StudyDeskHomeService {
     }
   }
 
-  issueLocalPickToken(senderId: string, verifiedPaths: readonly string[]): string | null {
+  issueLocalPickToken(
+    senderId: string,
+    verifiedPaths: readonly string[],
+    directory?: { rootDirName: string; relativeDirs: Record<string, string | null> }
+  ): string | null {
     try {
       if (typeof senderId !== 'string' || !senderId.trim()) return null;
       const sender = senderId.trim();
       if (sender.length > DESK_LIMITS.MAX_ID_CHARS || hasControlCharacters(sender)) return null;
       if (!Array.isArray(verifiedPaths) || verifiedPaths.length === 0) return null;
-      if (verifiedPaths.length > DESK_LIMITS.MAX_PICK_PATHS) return null;
+      if (
+        verifiedPaths.length >
+        (directory ? DESK_LIMITS.MAX_BATCH_ENTRIES : DESK_LIMITS.MAX_PICK_PATHS)
+      )
+        return null;
       this.pruneExpiredPickTokens();
       const authorized: string[] = [];
       const seen = new Set<string>();
@@ -1439,6 +1958,7 @@ export class StudyDeskHomeService {
       this.pickTokens.set(token, {
         senderId: sender,
         paths: authorized,
+        ...directory,
         createdAtMs: nowMs,
         expiresAtMs: nowMs + this.pickTokenTtlMs
       });
@@ -1481,6 +2001,8 @@ export class StudyDeskHomeService {
     return {
       ok: true,
       paths: [...entry.paths],
+      rootDirName: entry.rootDirName,
+      relativeDirs: entry.relativeDirs,
       expiresAt: new Date(entry.expiresAtMs).toISOString()
     };
   }
@@ -1654,7 +2176,9 @@ export class StudyDeskHomeService {
         label: safeBasenameForLabel(verifiedPath),
         title: derivedTitle,
         dueDate,
-        localPath: verifiedPath
+        localPath: verifiedPath,
+        relativeDir: consumed.relativeDirs?.[verifiedPath] ?? null,
+        rootDirName: consumed.rootDirName
       });
     }
   }
@@ -1785,6 +2309,7 @@ export class StudyDeskHomeService {
           label: redactUrlForLog(classified.source.sourceUrl),
           title: explicitTitle ?? classified.source.label,
           dueDate,
+          explicitTitle: explicitTitle != null,
           web: classified.source
         });
         return;
@@ -1909,6 +2434,7 @@ export class StudyDeskHomeService {
               label: redactUrlForLog(parsed.sourceUrl),
               title: explicitTitle ?? parsed.label,
               dueDate: dueResult.value,
+              explicitTitle: explicitTitle != null,
               web: parsed
             });
           } else {
@@ -2188,10 +2714,75 @@ export class StudyDeskHomeService {
         await this.reconcileLegacyLocalVideoTasks();
       }
       const noteIndex = scanVaultDistillNotes(this.getVaultRoot());
-      const details = runImmediate(db, (tx) =>
-        this.writePreparedBatch(tx, prepared, projectId, defaultDueDate, noteIndex)
-      );
-      return finalizeBatchResult(details);
+      if (
+        input.newProjectName != null &&
+        (typeof input.newProjectName !== 'string' ||
+          !input.newProjectName.trim() ||
+          input.newProjectName.trim().length > DESK_LIMITS.MAX_PROJECT_NAME_CHARS ||
+          hasControlCharacters(input.newProjectName))
+      )
+        return batchFailure('INVALID_INPUT', '项目名称无效');
+      if (projectId && input.newProjectName)
+        return batchFailure('INVALID_INPUT', '不能同时选择项目和新建项目');
+      const result = runImmediate(db, (tx) => {
+        const details = this.writePreparedBatch(tx, prepared, projectId, defaultDueDate, noteIndex);
+        const visible = details.filter(
+          (d) =>
+            d.itemId &&
+            (d.outcome === 'added' ||
+              d.outcome === 'linkedExisting' ||
+              d.reason === 'restored_hidden_item')
+        );
+        const videos = visible.filter((d) => d.kind !== 'todo');
+        let createdProjectId: string | null = null;
+        if (
+          !projectId &&
+          ((input.newProjectName && visible.length) || (!input.newProjectName && videos.length > 3))
+        ) {
+          const saved = this.saveProject({
+            name:
+              input.newProjectName?.trim() ||
+              prepared.find((e) => e.rootDirName)?.rootDirName ||
+              '未命名项目'
+          });
+          if (!saved.ok) throw new DeskOperationError(saved.code, saved.error);
+          createdProjectId = saved.project.id;
+          const selected = input.newProjectName ? visible : videos;
+          for (const detail of selected)
+            tx.prepare('UPDATE study_desk_items SET project_id = ? WHERE id = ?').run(
+              createdProjectId,
+              detail.itemId!
+            );
+        }
+        for (const detail of details) {
+          const entry = prepared[detail.index];
+          if (
+            detail.itemId &&
+            entry?.relativeDir !== undefined &&
+            (detail.outcome === 'added' ||
+              detail.outcome === 'linkedExisting' ||
+              detail.reason === 'restored_hidden_item')
+          ) {
+            tx.prepare('UPDATE study_desk_items SET relative_dir = ? WHERE id = ?').run(
+              entry.relativeDir ?? null,
+              detail.itemId
+            );
+          }
+        }
+        return { ...finalizeBatchResult(details), createdProjectId };
+      });
+      for (const detail of result.details) {
+        const entry = prepared[detail.index];
+        if (
+          detail.itemId &&
+          entry?.web &&
+          !entry.explicitTitle &&
+          entry.title === entry.web.label &&
+          (detail.outcome === 'added' || detail.outcome === 'linkedExisting')
+        )
+          this.queueTitle(detail.itemId, entry.web.sourceUrl, entry.title);
+      }
+      return result;
     } catch (error) {
       if (error instanceof DeskOperationError) {
         return batchFailure(error.code, error.message);
@@ -2220,6 +2811,13 @@ export class StudyDeskHomeService {
     const now = this.nowIso();
     const vaultRoot = this.getVaultRoot();
     const details: DeskBatchAddDetail[] = [];
+    let nextSortOrder = Number(
+      (
+        db
+          .prepare('SELECT COALESCE(MAX(sort_order), -1) + 1 AS next FROM study_desk_items')
+          .get() as Row
+      ).next
+    );
 
     const insertItem = (item: {
       kind: DeskItemKind;
@@ -2245,7 +2843,7 @@ export class StudyDeskHomeService {
            id, kind, title, project_id, source_key, source_url, local_path, vault_rel_path,
            sha256, bytes, task_id, pack_id, note_rel_path, distilled_at, todo_done_at, due_date,
            sort_order, hidden, claim_id, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, ?, ?, ?, ?)`
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)`
       ).run(
         id,
         item.kind,
@@ -2262,6 +2860,7 @@ export class StudyDeskHomeService {
         item.noteRelPath,
         item.distilledAt,
         item.dueDate,
+        item.hidden ? 0 : nextSortOrder++,
         item.hidden,
         item.claimId,
         now,
@@ -2645,11 +3244,11 @@ export class StudyDeskHomeService {
         db.prepare(
           `UPDATE study_desk_items SET
              title = ?, project_id = ?, source_url = ?, local_path = ?, vault_rel_path = ?,
-             sha256 = ?, bytes = ?, task_id = ?, pack_id = ?, due_date = ?, hidden = 0,
+             sha256 = ?, bytes = ?, task_id = ?, pack_id = ?, due_date = ?, hidden = 0, sort_order = ?,
              updated_at = ?
            WHERE id = ?`
         ).run(
-          title || existing.title,
+          entry.explicitTitle ? entry.title || existing.title : existing.title,
           projectId,
           sourceUrl,
           localPath,
@@ -2659,6 +3258,7 @@ export class StudyDeskHomeService {
           restoreTaskId,
           restorePackId,
           restoreDueDate,
+          nextSortOrder++,
           now,
           existing.id
         );
@@ -2978,6 +3578,7 @@ export class StudyDeskHomeService {
           sourceUrl,
           localPath,
           vaultRelPath,
+          relativeDir: row.relative_dir,
           sha256,
           bytes,
           existingTaskId,
@@ -2990,10 +3591,136 @@ export class StudyDeskHomeService {
     }
   }
 
+  private queueLegacyBilibiliTitles(rows: readonly DeskItemRow[]): void {
+    const candidates: Array<{ id: string; url: string; title: string }> = [];
+    for (const row of rows) {
+      if (
+        row.kind !== 'web_video' ||
+        !row.source_url ||
+        !/^BV[0-9A-Za-z]{10}$/.test(row.title.trim()) ||
+        this.legacyTitleAttempts.has(row.id)
+      )
+        continue;
+      const source = parseWebSource(row.source_url);
+      if (!source.ok || source.bvid !== row.title.trim()) continue;
+      this.legacyTitleAttempts.add(row.id);
+      candidates.push({ id: row.id, url: row.source_url, title: row.title });
+    }
+    if (candidates.length === 0) return;
+    this.legacyProbeBacklog.push(...candidates);
+    this.pumpLegacyProbeBacklog();
+  }
+
+  private pumpLegacyProbeBacklog(): void {
+    const legacyWindowBudget = 12;
+    while (this.legacyTitlesPending < legacyWindowBudget && this.legacyProbeBacklog.length > 0) {
+      const next = this.legacyProbeBacklog.shift();
+      if (!next || !this.initialized) {
+        this.legacyProbeBacklog.length = 0;
+        return;
+      }
+      this.legacyTitlesPending++;
+      void this.queueTitle(next.id, next.url, next.title, true).finally(() => {
+        this.legacyTitlesPending--;
+        // Continuation lives in finally: even when an entire window fails without any
+        // onDeskChanged notification, the next queued BV items still get scheduled.
+        if (this.legacyProbeBacklog.length > 0) {
+          this.pumpLegacyProbeBacklog();
+        }
+      });
+    }
+  }
+
+  private async queueTitle(
+    id: string,
+    url: string,
+    oldTitle: string,
+    isLegacyBackfill = false
+  ): Promise<void> {
+    try {
+      const title = await this.titleProbe.probe(url);
+      if (!title || title === oldTitle || !this.initialized || !this.db) return;
+      const changed = this.db
+        .prepare(
+          'UPDATE study_desk_items SET title = ?, updated_at = ? WHERE id = ? AND source_url = ? AND title = ? AND hidden = 0'
+        )
+        .run(title.slice(0, DESK_LIMITS.MAX_TITLE_CHARS), this.nowIso(), id, url, oldTitle);
+      if (changed.changes && this.onDeskChanged) {
+        this.scheduleTitleNotice(isLegacyBackfill ? 24 : 0);
+      }
+    } catch {
+      /* A probe is best-effort and the database may have closed. */
+    }
+  }
+
+  private scheduleTitleNotice(delayMs: number): void {
+    if (this.titleNoticeTimer) return;
+    this.titleNoticeTimer = setTimeout(() => {
+      this.titleNoticeTimer = null;
+      try {
+        this.onDeskChanged?.();
+      } catch {
+        /* Notification failure must never stall title probing. */
+      }
+    }, delayMs);
+  }
+
+  refreshItemTitle(itemId: string): { ok: true; queued: boolean } | DeskErrorResult {
+    if (!validateId(itemId, '条目 ID').ok) return errorResult('INVALID_INPUT', '条目 ID 无效');
+    const row = this.database()
+      .prepare('SELECT * FROM study_desk_items WHERE id = ? AND hidden = 0')
+      .get(itemId) as Row | undefined;
+    if (!row) return errorResult('ITEM_NOT_FOUND', '条目不存在');
+    const item = toDeskItemRow(row);
+    if (item.kind !== 'web_video' || !item.source_url) return { ok: true, queued: false };
+    void this.queueTitle(item.id, item.source_url, item.title);
+    return { ok: true, queued: true };
+  }
+
+  moveItems(input: {
+    itemIds: string[];
+    projectId: string | null;
+  }): { ok: true; moved: number } | DeskErrorResult {
+    try {
+      if (
+        !input ||
+        !Array.isArray(input.itemIds) ||
+        input.itemIds.length > DESK_LIMITS.MAX_BATCH_ENTRIES ||
+        !input.itemIds.length ||
+        new Set(input.itemIds).size !== input.itemIds.length ||
+        input.itemIds.some((id) => !validateId(id, '条目 ID').ok) ||
+        (input.projectId !== null && !validateId(input.projectId, '项目 ID').ok)
+      )
+        return errorResult('INVALID_INPUT', '条目或项目无效');
+      return runImmediate(this.database(), (db) => {
+        if (input.projectId) {
+          const project = db
+            .prepare('SELECT archived_at FROM study_projects WHERE id = ?')
+            .get(input.projectId) as Row | undefined;
+          if (!project) return errorResult('PROJECT_NOT_FOUND', '项目不存在');
+          if (project.archived_at) return errorResult('PROJECT_ARCHIVED', '项目已归档');
+        }
+        for (const id of input.itemIds)
+          if (!db.prepare('SELECT id FROM study_desk_items WHERE id = ? AND hidden = 0').get(id))
+            return errorResult('ITEM_NOT_FOUND', '条目不存在');
+        for (const id of input.itemIds)
+          db.prepare('UPDATE study_desk_items SET project_id = ?, updated_at = ? WHERE id = ?').run(
+            input.projectId,
+            this.nowIso(),
+            id
+          );
+        return { ok: true as const, moved: input.itemIds.length };
+      });
+    } catch (error) {
+      return errorResult('INTERNAL_ERROR', safeErrorMessage(error));
+    }
+  }
+
   attachTaskToItem(
     itemId: unknown,
     taskId: unknown,
-    packId?: string | null
+    packId?: string | null,
+    vaultRelPath?: string | null
   ): DeskStartDistillResult {
     try {
       const itemCheck = validateId(itemId, '条目 ID');
@@ -3082,9 +3809,17 @@ export class StudyDeskHomeService {
               ? packId.trim() || null
               : null;
         const nextPack = checkedPack ?? task.packId ?? item.pack_id;
+        const verifiedVaultPath =
+          item.kind === 'local_video' &&
+          vaultRelPath &&
+          isSafeVaultVideoRelPath(vaultRelPath) &&
+          task.vaultVideoSha256 &&
+          validLocalSha(task.vaultVideoSha256) === validLocalSha(item.sha256)
+            ? vaultRelPath
+            : null;
         db.prepare(
-          'UPDATE study_desk_items SET task_id = ?, pack_id = ?, updated_at = ? WHERE id = ?'
-        ).run(tid, nextPack, this.nowIso(), id);
+          'UPDATE study_desk_items SET task_id = ?, pack_id = ?, vault_rel_path = COALESCE(?, vault_rel_path), updated_at = ? WHERE id = ?'
+        ).run(tid, nextPack, verifiedVaultPath, this.nowIso(), id);
         return { ok: true as const, taskId: tid, packId: nextPack };
       });
       if (!result.ok) return errorResult(result.code, result.error);

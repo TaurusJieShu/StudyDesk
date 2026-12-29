@@ -30,6 +30,7 @@ import type {
   CardSeekInput,
   CardsPayload,
   CourseOpenRequest,
+  BatchDeleteTaskFramesResult,
   DeleteTaskFrameResult,
   DistillAudioChunkPayload,
   DistillAudioChunkResult,
@@ -81,17 +82,22 @@ import type {
   SubmitLocalVideoInput,
   SyncVaultResult,
   TaskCoverageReport,
+  TaskAssignProjectInput,
+  TaskAssignProjectResult,
   TaskDeleteFrameOptions,
   TaskFrameThumb,
   TaskMaterialSnapshot,
   TaskOpenWebSourceInput,
   TaskOpenWebSourceResult,
   TaskRelinkLocalVideoInput,
+  TaskSetArchivedInput,
+  TaskSetArchivedResult,
   TaskVideoActionInput,
   TaskVideoActionResult,
   TestEndpointResult,
   ToastPayload,
   UiShellCommand,
+  ShortcutTriggerPayload,
   UpdateDistillTaskInput,
   UpdateSettingsInput,
   VaultNoteReadResult,
@@ -115,6 +121,7 @@ import {
   type DeskBridgeApi,
   type DeskChangedEvent,
   type DeskHideItemResult,
+  type DeskProjectSummary,
   type DeskPickLocalResult,
   type DeskSaveProjectInput,
   type DeskSaveProjectResult,
@@ -193,7 +200,12 @@ const vaultWorkspace: VaultWorkspaceApi = {
 
 const desk: DeskBridgeApi = {
   getSnapshot: () => ipcRenderer.invoke(DESK_IPC_CHANNELS.snapshot) as Promise<StudyDeskSnapshot>,
-  pickLocal: () => ipcRenderer.invoke(DESK_IPC_CHANNELS.pickLocal) as Promise<DeskPickLocalResult>,
+  listProjectSummaries: () =>
+    ipcRenderer.invoke(DESK_IPC_CHANNELS.listProjectSummaries) as Promise<DeskProjectSummary[]>,
+  pickLocal: (options) =>
+    (options
+      ? ipcRenderer.invoke(DESK_IPC_CHANNELS.pickLocal, options)
+      : ipcRenderer.invoke(DESK_IPC_CHANNELS.pickLocal)) as Promise<DeskPickLocalResult>,
   listVaultVideos: () =>
     ipcRenderer.invoke(DESK_IPC_CHANNELS.listVaultVideos) as Promise<DeskVaultVideoListResult>,
   addBatch: (input: DeskBatchAddInput) =>
@@ -202,6 +214,8 @@ const desk: DeskBridgeApi = {
     ipcRenderer.invoke(DESK_IPC_CHANNELS.updateItem, input) as Promise<DeskUpdateItemResult>,
   hideItem: (itemId: string) =>
     ipcRenderer.invoke(DESK_IPC_CHANNELS.hideItem, itemId) as Promise<DeskHideItemResult>,
+  moveItems: (input) => ipcRenderer.invoke(DESK_IPC_CHANNELS.moveItems, input),
+  refreshTitle: (input) => ipcRenderer.invoke(DESK_IPC_CHANNELS.refreshTitle, input),
   saveProject: (input: DeskSaveProjectInput) =>
     ipcRenderer.invoke(DESK_IPC_CHANNELS.saveProject, input) as Promise<DeskSaveProjectResult>,
   archiveProject: (projectId: string) =>
@@ -260,6 +274,7 @@ const practiceV2 = {
 };
 
 const practiceV3: PracticeV3Bridge = {
+  onChanged: (listener) => subscribe(IPC.PracticeV3Changed, listener),
   getOverview: () => ipcRenderer.invoke(PRACTICE_V3_IPC.overview),
   listQuestions: (filter) => ipcRenderer.invoke(PRACTICE_V3_IPC.listQuestions, filter),
   saveQuestions: (input) => ipcRenderer.invoke(PRACTICE_V3_IPC.saveQuestions, input),
@@ -294,12 +309,17 @@ const api: StudyDeskApi = {
   desk,
   getSnapshot: () => ipcRenderer.invoke(IPC.Snapshot) as Promise<SnapshotPayload>,
   onState: (listener) => subscribe(IPC.State, listener),
+  onPlaybackTick: (listener) => subscribe(IPC.PlaybackTick, listener),
   onCards: (listener) => subscribe<CardsPayload>(IPC.Cards, listener),
   onFocusNote: (listener) => subscribe<{ cardId: string }>(IPC.FocusNote, listener),
   onToast: (listener) => subscribe<ToastPayload>(IPC.Toast, listener),
   onAudioGrabRequest: (listener) => subscribe<AudioGrabRequest>(IPC.AudioGrabRequest, listener),
   onOpenUrlEditor: (listener) => subscribe(IPC.OpenUrlEditor, () => listener()),
   onUiCommand: (listener) => subscribe<UiShellCommand>(IPC.UiCommand, listener),
+  onShortcutTriggered: (listener) =>
+    subscribe<ShortcutTriggerPayload>(IPC.ShortcutTriggered, listener),
+  setShortcutCaptureActive: (active) =>
+    ipcRenderer.invoke(IPC.ShortcutCaptureActive, Boolean(active)) as Promise<void>,
   adjustZoom: (request: ZoomAdjustRequest) =>
     ipcRenderer.invoke(IPC.UiZoomAdjust, request) as Promise<ZoomAdjustResult>,
   readVaultNote: (relPath: string) =>
@@ -360,6 +380,10 @@ const api: StudyDeskApi = {
     ipcRenderer.invoke(IPC.TasksUpdate, input) as Promise<DistillTaskActionResult>,
   deleteTask: (taskId: string) =>
     ipcRenderer.invoke(IPC.TasksDelete, taskId) as Promise<{ ok: boolean; error?: string }>,
+  assignTasksProject: (input: TaskAssignProjectInput) =>
+    ipcRenderer.invoke(IPC.TasksAssignProject, input) as Promise<TaskAssignProjectResult>,
+  setTasksArchived: (input: TaskSetArchivedInput) =>
+    ipcRenderer.invoke(IPC.TasksSetArchived, input) as Promise<TaskSetArchivedResult>,
   listPipelines: () => ipcRenderer.invoke(IPC.PipelineList) as Promise<PipelineCatalog>,
   savePipeline: (input: PipelineSaveInput) =>
     ipcRenderer.invoke(IPC.PipelineSave, input) as Promise<PipelineMutationResult>,
@@ -381,6 +405,14 @@ const api: StudyDeskApi = {
   openModuleWindow: (moduleId: ModuleId) =>
     ipcRenderer.invoke(IPC.WindowOpenModule, moduleId) as Promise<OpenModuleWindowResult>,
   revealChromeExtension: () => ipcRenderer.send(IPC.ChromeExtensionReveal),
+  pickVaultDir: () => ipcRenderer.invoke(IPC.VaultPickDir),
+  relaunchApp: () => ipcRenderer.invoke(IPC.AppRelaunch),
+  frameFeedback: {
+    getStats: () => ipcRenderer.invoke(IPC.FrameFeedbackGetStats),
+    openDir: () => ipcRenderer.invoke(IPC.FrameFeedbackOpenDir),
+    exportDataset: () => ipcRenderer.invoke(IPC.FrameFeedbackExportDataset),
+    clear: () => ipcRenderer.invoke(IPC.FrameFeedbackClear)
+  },
   getSettings: () => ipcRenderer.invoke(IPC.SettingsGet) as Promise<PublicStudyDeskSettings>,
   updateSettings: (input: UpdateSettingsInput) =>
     ipcRenderer.invoke(IPC.SettingsUpdate, input) as Promise<SettingsUpdateResult>,
@@ -405,6 +437,8 @@ const api: StudyDeskApi = {
     ipcRenderer.invoke(IPC.KbSearch, { query, limit }) as Promise<KbSearchResult>,
   runOfflineAsr: (taskId: string) =>
     ipcRenderer.invoke(IPC.TasksRunOfflineAsr, taskId) as Promise<DistillTaskActionResult>,
+  finishPreparation: (taskId: string) =>
+    ipcRenderer.invoke(IPC.TasksFinishPreparation, taskId) as Promise<DistillTaskActionResult>,
   generateAiDraft: (taskId: string) =>
     ipcRenderer.invoke(IPC.TasksAiDraft, taskId) as Promise<AiDraftResult>,
   readAiDraft: (taskId: string) =>
@@ -437,6 +471,32 @@ const api: StudyDeskApi = {
               ? { activeNoteRefs: options.activeNoteRefs }
               : {})
           }) as Promise<DeleteTaskFrameResult>),
+    setFrameValues: (input) => ipcRenderer.invoke(IPC.TasksSetFrameValues, input),
+    deleteFrames: (taskId: string, cardIds: string[], options?: TaskDeleteFrameOptions) =>
+      options?.recoveryRefsOk === false
+        ? Promise.resolve({
+            ok: false,
+            taskId,
+            okCount: 0,
+            failCount: cardIds.length,
+            deletedCardIds: [],
+            failedCardIds: [...cardIds],
+            remainingFrames: 0,
+            results: cardIds.map((cardId) => ({
+              cardId,
+              ok: false,
+              error: '无法读取本地恢复稿引用，已拒绝删除该截图，请重试'
+            })),
+            error: '无法读取本地恢复稿引用，已拒绝删除该截图，请重试'
+          })
+        : (ipcRenderer.invoke(IPC.TasksDeleteFrames, {
+            taskId,
+            cardIds,
+            recoveryRefsOk: options?.recoveryRefsOk === true,
+            ...(options?.activeNoteRefs && options.activeNoteRefs.length > 0
+              ? { activeNoteRefs: options.activeNoteRefs }
+              : {})
+          }) as Promise<BatchDeleteTaskFramesResult>),
     addFrame: (input: AddTaskFrameInput) =>
       ipcRenderer.invoke(IPC.TasksAddFrame, input) as Promise<AddTaskFrameResult>,
     getCoverage: (taskId: string) =>

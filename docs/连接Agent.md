@@ -23,13 +23,13 @@ npm run mcp:check
 
 等价于 `node scripts/mcp.mjs --check`。自检会通过真实 MCP stdio 子进程执行：
 
-1. `initialize` + `tools/list`（应看到 **26 个工具**：14 个 VPM 兼容 + 7 个 StudyDesk 写回/任务工具 `read_session_material` / `write_note` / `write_note_asset` / `list_notes` / `export_material_pack` / `list_distill_tasks` / `mark_task_distilled` + 4 个 v0.7.5 学习工具 `get_task_coverage` / `get_flashcards_summary` / `list_due_flashcards` / `export_anki_tsv` + 1 个本地知识库检索 `search_knowledge_base`；不含 `prepare_video` 等）；
+1. `initialize` + `tools/list`（默认应看到 **46 个核心工具**：14 个 VPM 兼容 + 7 个 StudyDesk 写回/任务工具 + 4 个学习工具 + 1 个本地知识库检索 `search_knowledge_base` + 14 个错题练习工具 + 6 个工作台工具；开启「设置 → 本机有用帧样本库 → 收集有用帧样本」后动态增加 `mark_frame_feedback` / `get_frame_feedback` 共 **48 个**；不含 `prepare_video` 等）；
 2. `list_packs`（目录摘要，含 `has_foreground_note`，不含随堂稿正文）+ `get_manifest`（单个 pack 完整清单，含该课 `foreground_note`）；
 3. `get_transcript` 以 `limit=5` 分页到 `next_offset=null`（返回 `transcript_version` / `cursor` / `segment_id`）；
 4. `get_frame_at` 拿到**原生图片内容**并校验 sha256 与 artifact 一致；
 5. `list_notes` 验证 vault 写回链路可用，`list_distill_tasks` 验证 `/api/tasks` 待蒸馏任务队列可用。
 
-`--check` 会校验 26 个预期工具全部出现。新工具对应的 `/api/tasks/:id/coverage` 与 `/api/flashcards/*` 路由若未挂载（精简 `--demo` server 或早于 v0.7.5 的后端），调用时返回结构化错误 `{ ok:false, status:404, code:"FEATURE_ROUTE_UNAVAILABLE", error }`，MCP stdio 进程不会崩溃。
+`--check` 会校验预期的 46 个核心工具（开启本机样本库后 48 个）全部出现。新工具对应的 `/api/tasks/:id/coverage` 与 `/api/flashcards/*` 路由若未挂载（精简 `--demo` server 或早于 v0.7.5 的后端），调用时返回结构化错误 `{ ok:false, status:404, code:"FEATURE_ROUTE_UNAVAILABLE", error }`，MCP stdio 进程不会崩溃。
 
 输出示例（token 不显示）：
 
@@ -38,7 +38,7 @@ StudyDesk MCP 自检
 模式：本机 StudyDesk 应用（配置自动读取，不显示 token）
 接收端：http://127.0.0.1:47821 ✓
 本地令牌：已配置（不显示）
-MCP 工具：26 个（read_session_material, ..., get_task_coverage, ..., export_anki_tsv, ..., search_knowledge_base）✓
+MCP 工具：46 个（read_session_material, ..., get_task_coverage, ..., export_anki_tsv, ..., search_knowledge_base）✓
 Packs：1 个
 list_notes：0 篇成品笔记（vault 写回链路可用）✓
 list_distill_tasks：1 条待蒸馏任务（首个 packId 6466dc8f9dc9…）✓

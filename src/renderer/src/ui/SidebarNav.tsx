@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useState, type ReactElement } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactElement
+} from 'react';
 import {
   CORE_MODULES,
   isModuleVisible,
@@ -23,6 +31,7 @@ import {
   SidebarToggleIcon,
   SplitPaneIcon
 } from './Icons';
+import type { ResizablePaneHandleProps } from './useResizablePane';
 
 interface SidebarNavProps {
   activeModule: ModuleId;
@@ -35,6 +44,7 @@ interface SidebarNavProps {
   onToggleCollapse: () => void;
   onOpenSearch?: () => void;
   onHideModule?: (id: OptionalModuleId) => void;
+  resizeHandleProps?: ResizablePaneHandleProps | null;
 }
 
 interface ContextMenuState {
@@ -93,13 +103,22 @@ export function SidebarNav({
   onSelectModule,
   onToggleCollapse,
   onOpenSearch,
-  onHideModule
+  onHideModule,
+  resizeHandleProps
 }: SidebarNavProps): ReactElement {
   const degradedCount = plugins.filter(
     (plugin) => plugin.state === 'degraded' || plugin.state === 'failed'
   ).length;
   const shortcuts = useMemo(() => desktopShortcutLabels(), []);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const contextMenuRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const menu = contextMenuRef.current;
+    if (!menu || !contextMenu) return;
+    const rect = menu.getBoundingClientRect();
+    menu.style.left = `${Math.max(0, Math.min(contextMenu.x, window.innerWidth - rect.width))}px`;
+    menu.style.top = `${Math.max(0, Math.min(contextMenu.y, window.innerHeight - rect.height))}px`;
+  }, [contextMenu]);
   const primaryModules = CORE_MODULES.filter(
     (item) =>
       item.available &&
@@ -139,7 +158,7 @@ export function SidebarNav({
     [onHideModule]
   );
 
-  return (
+  const sidebar = (
     <aside
       className={`snav${collapsed ? ' is-collapsed' : ''}`}
       aria-label="StudyDesk 模块导航"
@@ -251,6 +270,7 @@ export function SidebarNav({
 
       {contextMenu ? (
         <div
+          ref={contextMenuRef}
           className="snav-context-menu"
           role="menu"
           data-testid="snav-context-menu"
@@ -269,5 +289,18 @@ export function SidebarNav({
         </div>
       ) : null}
     </aside>
+  );
+
+  return (
+    <>
+      {sidebar}
+      {!collapsed && resizeHandleProps ? (
+        <div
+          className="pane-resize-handle snav-resize-handle"
+          data-testid="snav-resize-handle"
+          {...resizeHandleProps}
+        />
+      ) : null}
+    </>
   );
 }

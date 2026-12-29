@@ -3,6 +3,7 @@ import type { AppState } from '../../../shared/ipc';
 import type { ModuleId, OptionalModuleId } from '../../../shared/modules';
 import type { PluginHealth } from '../../../shared/plugin';
 import { StudyDeskHomeView } from './desk-home/StudyDeskHomeView';
+import type { HomeSessionState } from '../features/studyDesk/moduleSessionCache';
 import '../styles/home-module.css';
 
 interface HomeModuleProps {
@@ -15,6 +16,7 @@ interface HomeModuleProps {
   onSearch: () => void;
   onOpenWeb: () => void;
   onOpenLocal: () => void;
+  sessionCache?: { home?: HomeSessionState };
 }
 
 /** Honest due-card hint: review lives in the Vault, Home never opens the drawer directly. */
@@ -37,7 +39,8 @@ export function HomeModule({
   onOpenNote,
   onSearch,
   onOpenWeb,
-  onOpenLocal
+  onOpenLocal,
+  sessionCache
 }: HomeModuleProps): ReactElement {
   return (
     <div className="home-module-host">
@@ -51,6 +54,7 @@ export function HomeModule({
         onOpenNote={onOpenNote}
         onOpenWeb={onOpenWeb}
         onOpenLocal={onOpenLocal}
+        sessionCache={sessionCache}
       />
     </div>
   );

@@ -296,6 +296,9 @@ describe('open-source whitelist and clean export', () => {
 
     // Fixture-backed tests pass inside the clean exported tree (zero docs/evidence/).
     fs.symlinkSync(path.join(REPO_ROOT, 'node_modules'), path.join(outDir, 'node_modules'));
+    // Reuse the compiler module cache when available; the helper is still compiled
+    // from the exported source into its own temporary output by the fixture test.
+    const swiftCache = process.env.STUDYDESK_SWIFT_MODULE_CACHE || path.join(REPO_ROOT, '.build', 'swift-module-cache');
     const vitestBin = path.join(outDir, 'node_modules', '.bin', 'vitest');
     const testRun = spawnSync(
       vitestBin,
@@ -309,7 +312,7 @@ describe('open-source whitelist and clean export', () => {
         cwd: outDir,
         encoding: 'utf8',
         timeout: 45_000,
-        env: { ...process.env, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' }
+        env: { ...process.env, STUDYDESK_SWIFT_MODULE_CACHE: swiftCache, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' }
       }
     );
     expect(testRun.status, `stderr:\n${testRun.stderr}\nstdout:\n${testRun.stdout}`).toBe(0);

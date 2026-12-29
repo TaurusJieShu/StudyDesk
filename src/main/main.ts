@@ -1,3 +1,26 @@
+import { desktopShortcutLabels, desktopSystemLabels } from '../shared/shortcutLabels';
+import {
+  SHORTCUT_CAPTURE_MAX_MS,
+  resolveEffectiveShortcuts,
+  toElectronAccelerator,
+  type ShortcutCommandId
+} from '../shared/shortcutRegistry';
+import {
+  checkShortcutCommandGate,
+  resolveCourseViewShortcut,
+  resolveShellWindowShortcut,
+  ShortcutCaptureSessionController,
+  type MainShortcutSource,
+  type ShortcutTriggerSource,
+  type ShortcutDispatchResolution
+} from '../shared/mainShortcutDispatch';
+import { FrameFeedbackStore } from '../entities/feedback/frameFeedbackStore';
+import type { FrameFeedbackExportResult } from '../shared/frameFeedback';
+import {
+  buildPollStructuralSnapshot,
+  decidePollBroadcast,
+  type PollStructuralSnapshot
+} from './pollStateGuard';
 import { getVaultBoundTaskId as readVaultBoundTaskId } from '../entities/notes/vaultBoundTask';
 import {
   app,
@@ -8,6 +31,7 @@ import {
   ipcMain,
   nativeTheme,
   session,
+  screen,
   protocol,
   clipboard,
   shell,
@@ -37,7 +61,7 @@ import {
 import {
   parseCourseArg,
   parseVaultArg,
-  resolveVaultPath
+  resolveEffectiveVaultDir
 } from '../entities/vault/resolveVaultPath';
 import {
   LESSON_NOTE_CONFLICT_ERROR,
@@ -51,8 +75,17 @@ import {
   inspectTaskMaterials,
   listTaskFrameThumbs,
   resolveTaskCards,
+  settleTaskFrameFeedback,
+  setTaskFrameValues,
   type TaskInspectorDeps
 } from '../entities/store/taskInspector';
+import type {
+  BatchDeleteTaskFramesResult
+} from '../shared/taskInspector';
+import {
+  normalizeBatchTaskDeleteFrameRequest,
+  runCoalescedFrameBatchDeletion
+} from './frameBatchDelete';
 import { migrateLegacyVault, type LegacyVaultReport } from '../entities/store/legacyVault';
 import { NotesVault, noteBody, type NoteSummary } from '../entities/notes/notesVault';
 import {
@@ -62,6 +95,7 @@ import {
 } from '../entities/notes/vaultVideoStorage';
 import { registerStudyDeskHomeIpc } from '../entities/desk/ipcHandlers';
 import { StudyDeskHomeService } from '../entities/desk/service';
+import { createReceiverDeskAdapter } from '../entities/desk/receiverDeskAdapter';
 import type {
   DeskActionEvent,
   DeskChangedEvent,
@@ -71,8 +105,7 @@ import type {
 } from '../shared/studyDeskHomeContract';
 import { VaultWorkspace } from '../entities/notes/vaultWorkspace';
 import { VaultPublishLock } from '../entities/notes/vaultPublishLock';
-import { assessVaultPublishRuns, mergeVaultPublishRunSources } from './vaultPublishRunStatus';
-import type { VaultPublishIntent } from '../plugins/video-distill/vaultPublishJournal';
+import { isVaultWritePhaseRun, mergeVaultPublishRunSources } from './vaultPublishRunStatus';
 import {
   DISPLAY_MEDIA_INTENT_MAX_AGE_MS,
   evaluateCourseNavigation,
@@ -240,7 +273,9 @@ import {
   type SnapshotPayload,
   type StartWebDistillInput,
   type SubmitLocalVideoInput,
+  type TaskAssignProjectResult,
   type TaskOpenWebSourceResult,
+  type TaskSetArchivedResult,
   type TaskVideoActionResult,
   type TestEndpointResult,
   type UiShellCommand,
@@ -424,6 +459,7 @@ if (process.env.STUDYDESK_USER_DATA) {
   app.setPath('userData', path.resolve(process.env.STUDYDESK_USER_DATA));
 }
 app.setName('StudyDesk');
+if (process.platform === 'win32') app.setAppUserModelId('com.studydesk.app');
 
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 protocol.registerSchemesAsPrivileged([
@@ -542,6 +578,7 @@ interface SelectionMeta {
   courseUrl: string;
   courseTitle: string;
   durationSeconds: number | null;
+  mediaKey?: string | null;
   /** Incremented on every navigation / reload so a frozen snapshot can self-cancel (W03). */
   viewGeneration: number;
   /** W08: course-view geometry version frozen with the snapshot. */
@@ -661,6 +698,7 @@ interface VideoFrameProbeResult {
  * content rect for the Tier 2 wc.capturePage(rect) fallback.
  */
 export const VIDEO_FRAME_PROBE = `(() => {
+  try {
   ${VIDEO_PICKER_FN}
   ${MEDIA_IDENTITY_FN}
   const v = __sdPickVideo();
@@ -780,6 +818,26 @@ export const VIDEO_FRAME_PROBE = `(() => {
     const tainted = name === 'SecurityError' || /taint|security|cross-origin|insecure/i.test(name + ' ' + message);
     return Object.assign({}, base, { reason: tainted ? 'tainted' : 'error', error: message.slice(0, 200) });
   }
+  } catch (err) {
+    const message = err && err.message ? String(err.message) : String(err);
+    return {
+      found: false,
+      ok: false,
+      reason: 'probe-error',
+      error: message.slice(0, 200),
+      currentTime: 0,
+      duration: null,
+      paused: true,
+      ended: false,
+      videoWidth: 0,
+      videoHeight: 0,
+      contentRect: null,
+      playbackRate: 1,
+      seeking: false,
+      readyState: 0,
+      visibleFraction: 0
+    };
+  }
 })()`;
 
 let runtime: Runtime | null = null;
@@ -796,9 +854,40 @@ let settings: StudyDeskSettings = {
   llm: { ...DEFAULT_STUDYDESK_SETTINGS.llm },
   embedding: { ...DEFAULT_STUDYDESK_SETTINGS.embedding },
   appearance: { ...DEFAULT_STUDYDESK_SETTINGS.appearance },
-  plugins: { hiddenModules: [...DEFAULT_STUDYDESK_SETTINGS.plugins.hiddenModules] }
+  plugins: { hiddenModules: [...DEFAULT_STUDYDESK_SETTINGS.plugins.hiddenModules] },
+  shortcuts: { ...DEFAULT_STUDYDESK_SETTINGS.shortcuts }
 };
 let settingsSummary: SettingsSummary | undefined;
+const shortcutCaptureController = new ShortcutCaptureSessionController({
+  maxMs: SHORTCUT_CAPTURE_MAX_MS,
+  notifyChannel: IPC.UiCommand,
+  cancelPayload: 'cancel-shortcut-capture'
+});
+
+function isShortcutCaptureActive(wc: WebContents | null | undefined): boolean {
+  return shortcutCaptureController.isActive(wc);
+}
+
+function setShortcutCaptureSession(wc: WebContents, active: boolean): void {
+  if (active) shortcutCaptureController.start(wc);
+  else shortcutCaptureController.end(wc.id, 'user');
+}
+
+/** Main shell modal-open flag reported by WorkbenchPage (keeps main/menu/WCV gates in sync). */
+let shellModalOpen = false;
+let shellActiveModuleHint: string | null = null;
+
+export function setShortcutModalOpenForMain(open: boolean): void {
+  shellModalOpen = Boolean(open);
+}
+
+export function isShortcutModalOpenForMain(): boolean {
+  return shellModalOpen || isAnyShortcutCaptureActiveForMain();
+}
+
+function isAnyShortcutCaptureActiveForMain(): boolean {
+  return shortcutCaptureController.hasAnyActive();
+}
 
 function isModuleEnabledForWindow(moduleId: ModuleId): boolean {
   return isModuleVisible(moduleId, settings.plugins.hiddenModules);
@@ -807,6 +896,7 @@ let events: EventBus;
 let kernel: PluginKernel;
 let routeRegistry: PluginRouteRegistry;
 let taskStore: TaskStore;
+let frameFeedback: FrameFeedbackStore;
 let studyDeskHomeService: StudyDeskHomeService | null = null;
 let annotationStore: AnnotationStore;
 let kbStore: KbStore | null = null;
@@ -863,6 +953,9 @@ let pendingMediaSwitchObservation: {
   count: number;
 } | null = null;
 let mediaSwitchInFlight = false;
+let lastPollStructuralSnapshot: PollStructuralSnapshot | null = null;
+let lastPlaybackTickCurrentTime: number | null = null;
+let lastBroadcastAppStateJson: string | null = null;
 let courseViewGeneration = 0;
 /** W08: bumped whenever the course view's on-screen geometry changes. */
 let courseGeometryVersion = 0;
@@ -2579,6 +2672,135 @@ export function normalizeTaskDeleteFrameRequest(
   };
 }
 
+/**
+ * Shared per-frame guard + delete used by BOTH single and batch delete IPC.
+ * `deleteTaskFrame` inside handles frameFeedback.prepareDeletion sampling and
+ * task ownership/citation guards; callers control `cards:changed` emission so
+ * batch deletion emits once at the end instead of N+1 broadcasts.
+ */
+export async function deleteSingleTaskFrameGuarded(
+  input: {
+    taskId: string;
+    cardId: string;
+    recoveryRefsOk: boolean;
+    activeNoteRefs?: Array<{ cardId: string; lessonLabel: string }>;
+  },
+  deps: {
+    store: StudyStore;
+    tasks: TaskInspectorDeps['tasks'];
+    frameFeedback?: FrameFeedbackStore;
+    vaultRoot: string;
+    resolveAssetUrl?: TaskInspectorDeps['resolveAssetUrl'];
+    guardTaskMaterialMutationWhileLeased: (taskId: string) => string | null;
+    activeNoteRefsRegistry: ActiveNoteRefRegistry;
+    getSelectedDay: () => string;
+    emitCardsChanged: (day: string) => void;
+    yieldBeforeFeedback?: () => Promise<void>;
+  }
+): Promise<DeleteTaskFrameResult> {
+  const taskId = input.taskId.trim();
+  const cardId = input.cardId.trim();
+  if (!taskId || !cardId) {
+    return { ok: false, taskId, cardId, remainingFrames: 0, error: '缺少任务 ID 或画面 ID' };
+  }
+  if (!input.recoveryRefsOk) {
+    return {
+      ok: false,
+      taskId,
+      cardId,
+      remainingFrames: 0,
+      error: '无法确认本地恢复稿引用状态，已拒绝删除该截图，请重试'
+    };
+  }
+  if (deps.frameFeedback?.enabled) {
+    await (deps.yieldBeforeFeedback
+      ? deps.yieldBeforeFeedback()
+      : new Promise<void>((resolve) => setImmediate(resolve)));
+  }
+  let taskDay = deps.getSelectedDay();
+  try {
+    taskDay = deps.tasks.getTask(taskId)?.day ?? taskDay;
+  } catch {
+    // Keep selectedDay fallback.
+  }
+  try {
+    const materialLeaseBlock = deps.guardTaskMaterialMutationWhileLeased(taskId);
+    if (materialLeaseBlock) {
+      return {
+        ok: false,
+        taskId,
+        cardId,
+        remainingFrames: deps.tasks.getTask(taskId)?.frameCount ?? 0,
+        error: materialLeaseBlock
+      };
+    }
+    let persistedReferences: string[] = [];
+    let persistenceReadable = false;
+    try {
+      const direct = deps.store.findCardReferences?.(cardId);
+      if (Array.isArray(direct)) {
+        persistedReferences = direct;
+        persistenceReadable = true;
+      }
+    } catch {
+      persistenceReadable = false;
+    }
+    if (!persistenceReadable) {
+      try {
+        persistedReferences = collectPersistedCardNoteReferences(
+          deps.store.listLessonNotes(),
+          cardId
+        );
+        persistenceReadable = true;
+      } catch {
+        persistenceReadable = false;
+      }
+    }
+    if (!persistenceReadable) {
+      return {
+        ok: false,
+        taskId,
+        cardId,
+        remainingFrames: deps.tasks.getTask(taskId)?.frameCount ?? 0,
+        error: '无法确认笔记引用状态，已拒绝删除该截图'
+      };
+    }
+    const payloadActiveNoteRefs = input.activeNoteRefs ?? [];
+    const activeNoteRefs = normalizeActiveNoteRefs([
+      ...payloadActiveNoteRefs,
+      ...activeNoteRefsForCard(deps.activeNoteRefsRegistry, cardId)
+    ]);
+    const guard = taskFrameCitationGuard({
+      taskId,
+      cardId,
+      remainingFrames: deps.tasks.getTask(taskId)?.frameCount ?? 0,
+      persistedReferences,
+      activeNoteRefs
+    });
+    if (guard) return guard;
+    const inspectorDeps: TaskInspectorDeps = {
+      store: deps.store,
+      tasks: deps.tasks,
+      ...(deps.frameFeedback ? { frameFeedback: deps.frameFeedback } : {}),
+      vaultRoot: deps.vaultRoot,
+      resolveAssetUrl: deps.resolveAssetUrl ?? ((rel: string) => rel)
+    };
+    const result = deleteTaskFrame(inspectorDeps, taskId, cardId, {
+      activeNoteRefs: activeNoteRefs
+    });
+    if (result.ok) deps.emitCardsChanged(taskDay);
+    return result;
+  } catch (error) {
+    return {
+      ok: false,
+      taskId,
+      cardId,
+      remainingFrames: 0,
+      error: error instanceof Error ? error.message : String(error)
+    };
+  }
+}
+
 export type CardDeletePlan =
   | { action: 'delete' }
   | { action: 'archive' }
@@ -2883,6 +3105,133 @@ function adjustZoom(
   };
 }
 
+function sendShortcutTriggerTo(wc: WebContents, commandId: ShortcutCommandId, source: MainShortcutSource): void {
+  if (wc.isDestroyed()) return;
+  try {
+    wc.send(IPC.ShortcutTriggered, { commandId, source });
+  } catch {
+    // Renderer may be mid-navigation.
+  }
+}
+
+function sendUiShortcutCommand(command: UiShellCommand): void {
+  sendToUi(IPC.UiCommand, command);
+}
+
+export function executeShortcutDispatchForMain(
+  resolution: ShortcutDispatchResolution,
+  targetWc?: WebContents | null,
+  deps?: {
+    setOutputMuted?: (muted: boolean) => boolean;
+    isOutputMuted?: () => boolean;
+    adjustZoom?: (target: 'auto' | 'ui' | 'course', action: 'in' | 'out' | 'reset') => void;
+    beginSelection?: () => unknown;
+    requestAudioGrab?: () => unknown;
+    sendToMainUi?: (channel: string, payload?: unknown) => void;
+    modalOpen?: boolean;
+    activeModule?: string | null;
+    courseFocused?: boolean;
+    source?: ShortcutTriggerSource;
+  }
+): void {
+  const { commandId, action } = resolution;
+  const setMuted = deps?.setOutputMuted ?? setOutputMuted;
+  const getMuted = deps?.isOutputMuted ?? (() => outputMuted);
+  const zoom = deps?.adjustZoom ?? adjustZoom;
+  const startSelect = deps?.beginSelection ?? (() => void beginSelection());
+  const audioGrab = deps?.requestAudioGrab ?? (() => requestAudioGrab());
+  const sendMain = deps?.sendToMainUi ?? ((channel: string, payload?: unknown) => sendToUi(channel, payload));
+  const targetModuleId =
+    targetWc && targetWc !== runtime?.win.webContents
+      ? moduleRoleByWebContentsId.get(targetWc.id) ?? null
+      : null;
+  const modalOpen = deps?.modalOpen ?? isShortcutModalOpenForMain();
+  const captureActive = targetWc
+    ? isShortcutCaptureActive(targetWc)
+    : isAnyShortcutCaptureActiveForMain();
+  const triggerSource: ShortcutTriggerSource =
+    deps?.source ??
+    (targetWc && targetWc === runtime?.courseView.webContents
+      ? 'web-contents-view'
+      : targetWc && targetWc !== runtime?.win.webContents
+        ? 'module-window'
+        : 'main-window');
+  const gate = checkShortcutCommandGate(commandId, {
+    modalOpen,
+    captureActive,
+    activeModule: deps?.activeModule !== undefined ? deps.activeModule : (targetModuleId ?? shellActiveModuleHint),
+    standaloneModule: targetModuleId,
+    courseFocused: deps?.courseFocused ?? (Boolean(targetWc && targetWc === runtime?.courseView.webContents) || isCourseViewFocused()),
+    source: triggerSource
+  });
+  if (!gate.allowed) return;
+
+  if (action.kind === 'toggle-mute') {
+    setMuted(!getMuted());
+    return;
+  }
+  if (action.kind === 'zoom') {
+    if (action.target === 'auto') {
+      if (targetWc && targetWc !== runtime?.win.webContents) {
+        sendMain(IPC.UiCommand, zoomCommandName(action.action));
+      } else if (isCourseViewFocused()) {
+        zoom('course', action.action);
+      } else {
+        sendMain(IPC.UiCommand, zoomCommandName(action.action));
+      }
+    } else {
+      zoom(action.target, action.action);
+    }
+    return;
+  }
+  if (action.kind === 'capture-selection') {
+    startSelect();
+    return;
+  }
+  if (action.kind === 'audio-grab') {
+    audioGrab();
+    return;
+  }
+
+  // ui-command payloads
+  if (commandId === 'global.zoomIn' || commandId === 'global.zoomOut' || commandId === 'global.zoomReset') {
+    if (targetWc && targetWc !== runtime?.win.webContents) {
+      const cmd: UiShellCommand =
+        commandId === 'global.zoomIn' ? 'zoom-in' : commandId === 'global.zoomOut' ? 'zoom-out' : 'zoom-reset';
+      try {
+        targetWc.send(IPC.UiCommand, cmd);
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    const cmd: UiShellCommand =
+      commandId === 'global.zoomIn' ? 'zoom-in' : commandId === 'global.zoomOut' ? 'zoom-out' : 'zoom-reset';
+    sendUiShortcutCommand(cmd);
+    return;
+  }
+
+  // Global/workbench/navigation commands always route to the main shell renderer (owns distill, module switch, palette).
+  // Notes/practice local commands route to the window where the key was pressed when it's a detached module window.
+  if (
+    targetWc &&
+    targetWc !== runtime?.win.webContents &&
+    (commandId.startsWith('notes.') || commandId.startsWith('practice.'))
+  ) {
+    sendShortcutTriggerTo(targetWc, commandId, 'module-window');
+    return;
+  }
+  const source: MainShortcutSource =
+    deps?.source === 'menu'
+      ? 'menu'
+      : targetWc && targetWc === runtime?.courseView.webContents
+      ? 'web-contents-view'
+      : targetWc && targetWc !== runtime?.win.webContents
+        ? 'module-window'
+        : 'main-window';
+  sendMain(IPC.ShortcutTriggered, { commandId, source });
+}
+
 function handleZoomMenuAction(action: ZoomKeyAction): void {
   if (isCourseViewFocused()) {
     adjustZoom('course', action);
@@ -3117,6 +3466,7 @@ function taskInspectorDeps(): TaskInspectorDeps {
   return {
     store,
     tasks: taskStore,
+    frameFeedback,
     vaultRoot: notesVault.root,
     resolveAssetUrl: (rel) => assetUrlFor(rel)
   };
@@ -3466,42 +3816,24 @@ function readVaultPipelineRunsReadOnly(): unknown[] {
   return mergeVaultPublishRunSources(catalogRuns, pendingRuns).runs;
 }
 
-function evaluateVaultPublishRunState(
-  taskId: string,
-  intent?: VaultPublishIntent
-): {
-  active: boolean;
-  pending: boolean;
-} {
-  const operation = getActiveTaskOperation('video-distill-task', taskId);
-  const leaseActive = Boolean(operation && operation.kind !== STALE_LOCK_MAINTENANCE_KIND);
+/**
+ * Only a live publish operation / live write_vault pipeline step means the
+ * Vault path is genuinely being written right now. Missing tasks, terminal
+ * tasks, historical failed runs and unreadable catalogs never lock user notes.
+ */
+function isVaultPublishActivelyWriting(taskId: string): boolean {
   const task = taskStore?.getTask(taskId) ?? null;
-  let assessment: { active: boolean; pending: boolean; malformed: boolean };
+  if (!task) return false;
+  const operation = getActiveTaskOperation('video-distill-task', taskId);
+  let writePhaseRun = false;
   try {
-    assessment = assessVaultPublishRuns(readVaultPipelineRunsReadOnly(), {
-      taskId,
-      taskStatus: task?.status ?? null,
-      intent: intent
-        ? {
-            taskId: intent.taskId,
-            runId: intent.runId,
-            pipelineId: intent.pipelineId,
-            packId: intent.packId,
-            generationSeq: intent.generationSeq,
-            draftHash: intent.draftHash,
-            relPath: intent.relPath,
-            receipt: intent.receipt
-          }
-        : undefined
-    });
+    writePhaseRun = readVaultPipelineRunsReadOnly().some((run) =>
+      isVaultWritePhaseRun(run, taskId)
+    );
   } catch {
-    // Unreadable/corrupt/contradictory catalogs must fail closed.
-    assessment = { active: true, pending: true, malformed: true };
+    writePhaseRun = false;
   }
-  return {
-    active: leaseActive || assessment.active || assessment.malformed,
-    pending: leaseActive || assessment.pending || assessment.malformed || !task
-  };
+  return operation?.kind === 'publish' || writePhaseRun;
 }
 
 function getVaultBoundTaskId(relPath: string): string | null {
@@ -3544,8 +3876,7 @@ function initVaultWorkspaceService(): void {
   vaultPublishLock = new VaultPublishLock({
     draftsDir,
     getTaskStatus: (taskId) => taskStore?.getTask(taskId)?.status ?? null,
-    hasPendingRun: (taskId, intent) => evaluateVaultPublishRunState(taskId, intent).pending,
-    hasActiveRun: (taskId, intent) => evaluateVaultPublishRunState(taskId, intent).active,
+    hasActiveRun: (taskId) => isVaultPublishActivelyWriting(taskId),
     getBoundTaskId: (relPath) => getVaultBoundTaskId(relPath),
     withTaskLock: (taskId, fn) => {
       const lease = acquireTaskOperationLease(
@@ -3768,8 +4099,17 @@ function broadcastFallback(channel: string, payload?: unknown): void {
   }
 }
 
-function broadcastState(): void {
-  broadcastToUi(IPC.State, buildState());
+function broadcastState(options?: { force?: boolean }): void {
+  const next = buildState();
+  let serialized = '';
+  try {
+    serialized = JSON.stringify(next);
+  } catch {
+    serialized = '';
+  }
+  if (!options?.force && serialized && serialized === lastBroadcastAppStateJson) return;
+  lastBroadcastAppStateJson = serialized || null;
+  broadcastToUi(IPC.State, next);
 }
 
 function broadcastCards(): void {
@@ -3809,7 +4149,7 @@ function reloadCards(): void {
   }
 }
 
-function refreshDayIfNeeded(): void {
+function refreshDayIfNeeded(options?: { deferBroadcast?: boolean }): void {
   const today = dayKey(nowDate());
   if (today === captureDay) return;
   captureDay = today;
@@ -3819,7 +4159,7 @@ function refreshDayIfNeeded(): void {
     reloadCards();
     broadcastCards();
   }
-  broadcastState();
+  if (!options?.deferBroadcast) broadcastState();
 }
 
 /** Currently recording distill task (if any) for the foreground session. */
@@ -4149,15 +4489,45 @@ async function pollOnce(): Promise<void> {
   const wc = runtime.courseView.webContents;
   if (wc.isDestroyed()) return;
   pollInFlight = true;
+  let nextPlayback: PlaybackState = playbackState;
   try {
-    playbackState = await readPlaybackNow(900);
+    nextPlayback = await readPlaybackNow(900);
+    playbackState = nextPlayback;
     await observeMediaProbe(playbackState.media, playbackState, 'poll');
   } finally {
     pollInFlight = false;
   }
-  refreshDayIfNeeded();
+  refreshDayIfNeeded({ deferBroadcast: true });
   syncExternalZoomState();
-  broadcastState();
+  const browserNav = webCapture ? webCapture.getBrowserNavState() : null;
+  const nextSnapshot = buildPollStructuralSnapshot({
+    courseUrl: courseState.url || wc.getURL(),
+    courseTitle: courseState.title,
+    playback: nextPlayback,
+    browserNav,
+    muted: audioState.listening ? false : outputMuted,
+    outputMuted,
+    day: captureDay,
+    captureDay,
+    selectedDay,
+    uiZoomFactor: readLiveUiZoomFactor(),
+    courseZoomFactor: readLiveCourseZoomFactor()
+  });
+  const decision = decidePollBroadcast({
+    previousSnapshot: lastPollStructuralSnapshot,
+    nextSnapshot,
+    playback: nextPlayback,
+    courseUrl: courseState.url,
+    lastTickCurrentTime: lastPlaybackTickCurrentTime,
+    mediaSwitchInFlight
+  });
+  lastPollStructuralSnapshot = nextSnapshot;
+  lastPlaybackTickCurrentTime = decision.nextLastTickCurrentTime;
+  if (decision.broadcastFullState) {
+    broadcastState();
+  } else if (decision.tick) {
+    broadcastToUi(IPC.PlaybackTick, decision.tick);
+  }
 }
 
 async function seekTo(seconds: number): Promise<boolean> {
@@ -5285,6 +5655,7 @@ async function beginSelection(): Promise<boolean> {
     courseUrl: isStart ? '' : wcUrl,
     courseTitle: isStart ? '未打开媒体页' : cleanTitle(rawTitle),
     durationSeconds: playback.duration,
+    mediaKey: playback.mediaKey,
     viewGeneration: generation,
     geometryVersion: courseGeometryVersion,
     courseBounds: windowManager?.getCourseBounds() ?? null
@@ -5422,11 +5793,16 @@ async function completeSelection(raw: Rect): Promise<void> {
       courseUrl: resolvedMeta.courseUrl,
       anchorSeconds: resolvedMeta.anchorSeconds,
       source: 'webview',
+      captureSource: 'manual-crop',
       durationSeconds: resolvedMeta.durationSeconds,
       width: rect.width,
       height: rect.height,
       png
     });
+    frameFeedback?.recordManualCapture(saved, id, () => ({
+      durationSeconds: resolvedMeta.durationSeconds,
+      mediaKey: resolvedMeta.mediaKey
+    }));
     const totalMs = Math.round((performance.now() - started) * 10) / 10;
     lastPersist = {
       cardId: id,
@@ -6583,6 +6959,7 @@ function isFiniteNonNegative(value: unknown): value is number {
 }
 
 export interface TaskFrameAddDeps {
+  frameFeedback?: FrameFeedbackStore;
   store: StudyStore;
   tasks: Pick<TaskStore, 'getTask' | 'updateTask'>;
   emit?: (
@@ -6666,6 +7043,7 @@ export function handleTasksAddFrame(deps: TaskFrameAddDeps, raw: unknown): AddTa
       ...(Array.isArray(task.cardIds) ? { cardIds: nextMemberIds } : {})
     });
     const totalFrames = updated?.frameCount ?? visualCount;
+    deps.frameFeedback?.recordManualCapture(saved, id, () => ({ task: updated ?? task }));
     try {
       deps.emit?.('cards:changed', { day });
       deps.emit?.('tasks:changed', { taskId: task.id });
@@ -7031,6 +7409,11 @@ async function handleExtensionCapture(capture: DecodedCapture): Promise<CaptureO
     height,
     png: capture.image.buffer
   });
+  frameFeedback?.recordManualCapture(saved, id, () => ({
+    durationSeconds: videoDurationSeconds,
+    mediaKey: typeof payload.mediaKey === 'string' ? payload.mediaKey : undefined,
+    task: extensionTaskId ? taskStore.getTask(extensionTaskId) : null
+  }));
   // Astra R1 P1-2 / P0-1: persist extension audio sidecar metadata (wall-clock
   // duration, video [start, end], playbackRate, rateSegments, sessionId) so
   // promote, coverage and offline retry keep wall-clock and video span cleanly
@@ -7191,6 +7574,8 @@ function runExportPack(payload: NotesExportPayload): NotesExportResponse {
 function buildNotesApi(): ReceiverNotesApi {
   return createNotesApi({
     store,
+    frameFeedback,
+    resolveArtifactCardId: (id) => vpmStore?.getArtifact(id)?.cardId,
     vaultRoot,
     defaultDay: () => captureDay,
     exportRoot: path.join(userDataDir, 'exports'),
@@ -7366,6 +7751,11 @@ async function startReceiver(): Promise<void> {
       }
     },
     notes: buildNotesApi(),
+    desk: studyDeskHomeService
+      ? createReceiverDeskAdapter(studyDeskHomeService, () =>
+          sendToUi(IPC.StudyDeskChanged, { reason: 'desk' })
+        )
+      : undefined,
     notesVault,
     vpm: vpmService ?? undefined,
     routes: routeRegistry,
@@ -7770,8 +8160,39 @@ function wireCourseEvents(view: WebContentsView): void {
       return;
     }
     if (input.type !== 'keyDown') return;
+    if (input.key === 'Escape' && selection.active) {
+      event.preventDefault();
+      cancelSelection();
+      return;
+    }
+    const focusBlocked = shouldPassKeyToWebPage(input, courseInputState);
+    const shortcutResolution = resolveCourseViewShortcut(
+      input,
+      settings.shortcuts,
+      process.platform,
+      { editableOrComposing: focusBlocked },
+      {
+        captureActive: isShortcutCaptureActive(wc),
+        modalOpen: isShortcutModalOpenForMain()
+      }
+    );
+    if (shortcutResolution) {
+      event.preventDefault();
+      executeShortcutDispatchForMain(shortcutResolution, wc);
+      return;
+    }
+    if (isShortcutCaptureActive(wc) || isShortcutModalOpenForMain()) {
+      if (isShortcutCaptureActive(wc)) event.preventDefault();
+      return;
+    }
     if (input.meta || input.control) {
-      if (input.alt) return;
+      // Preserve legacy hardcoded Mod+=/Mod+-/Mod+0 zoom fallback ONLY when user hasn't explicitly remapped those commands.
+      const effectiveZoom = resolveEffectiveShortcuts(settings.shortcuts);
+      const defaultZoomUnchanged =
+        effectiveZoom['global.zoomIn'] === 'Mod+=' &&
+        effectiveZoom['global.zoomOut'] === 'Mod+-' &&
+        effectiveZoom['global.zoomReset'] === 'Mod+0';
+      if (input.alt || !defaultZoomUnchanged) return;
       const action = zoomKeyActionFromInput(input);
       if (!action) return;
       event.preventDefault();
@@ -7783,13 +8204,8 @@ function wireCourseEvents(view: WebContentsView): void {
       return;
     }
     if (input.isAutoRepeat || input.alt) return;
-    if (input.key === 'Escape' && selection.active) {
-      event.preventDefault();
-      cancelSelection();
-      return;
-    }
     // B05: IME composition or unknown focus always belongs to the webpage.
-    if (shouldPassKeyToWebPage(input, courseInputState)) {
+    if (focusBlocked) {
       if (isHeldVideoShortcutKey(input.key)) clearHeldShortcut();
       return;
     }
@@ -7799,19 +8215,14 @@ function wireCourseEvents(view: WebContentsView): void {
     } else if (isHeldVideoShortcutKey(input.key)) {
       clearHeldShortcut();
     }
-    const key = input.key.toLowerCase();
-    if (key === 's') {
-      event.preventDefault();
-      void beginSelection();
-    } else if (key === 'a') {
-      event.preventDefault();
-      requestAudioGrab();
-    }
   });
 }
 
 function buildMenu(): void {
   const isMac = process.platform === 'darwin';
+  const effective = resolveEffectiveShortcuts(settings.shortcuts);
+  const accel = (id: ShortcutCommandId): string | undefined =>
+    toElectronAccelerator(effective[id]);
   const template: Electron.MenuItemConstructorOptions[] = [
     ...(isMac
       ? [
@@ -7846,13 +8257,48 @@ function buildMenu(): void {
       submenu: [
         {
           label: '打开媒体页地址…',
-          accelerator: 'CommandOrControl+L',
-          click: () => sendToUi(IPC.OpenUrlEditor)
+          accelerator: accel('global.focusAddressBar'),
+          click: (_item, _win, event) => {
+            if (event?.triggeredByAccelerator) return;
+            executeShortcutDispatchForMain(
+              {
+                commandId: 'global.focusAddressBar',
+                action: { kind: 'ui-command', commandId: 'global.focusAddressBar' }
+              },
+              runtime?.win.webContents,
+              { source: 'menu' }
+            );
+          }
         },
         {
           label: '重新加载媒体页',
           accelerator: 'CommandOrControl+R',
-          click: () => runtime?.courseView.webContents.reload()
+          click: (_item, _win, event) => {
+            if (isShortcutCaptureActive(runtime?.win.webContents)) return;
+            if (event?.triggeredByAccelerator && isShortcutModalOpenForMain()) return;
+            runtime?.courseView.webContents.reload();
+          }
+        },
+        { type: 'separator' },
+        {
+          label: '开始 / 停止后台蒸馏',
+          accelerator: accel('workbench.toggleBackgroundDistill'),
+          click: (_item, _win, event) => {
+            // Accelerator keystrokes are handled in `before-input-event` (or suppressed
+            // during recording via `setIgnoreMenuShortcuts`); route mouse menu clicks here.
+            if (event?.triggeredByAccelerator) return;
+            executeShortcutDispatchForMain(
+              {
+                commandId: 'workbench.toggleBackgroundDistill',
+                action: {
+                  kind: 'ui-command',
+                  commandId: 'workbench.toggleBackgroundDistill'
+                }
+              },
+              runtime?.win.webContents,
+              { source: 'menu' }
+            );
+          }
         },
         { type: 'separator' },
         { role: 'togglefullscreen' }
@@ -7863,45 +8309,83 @@ function buildMenu(): void {
       submenu: [
         {
           label: '放大',
-          accelerator: 'CommandOrControl+=',
-          click: () => handleZoomMenuAction('in')
+          accelerator: accel('global.zoomIn'),
+          click: (_item, _win, event) => {
+            if (event?.triggeredByAccelerator || isShortcutModalOpenForMain()) return;
+            handleZoomMenuAction('in');
+          }
         },
         {
           label: '缩小',
-          accelerator: 'CommandOrControl+-',
-          click: () => handleZoomMenuAction('out')
+          accelerator: accel('global.zoomOut'),
+          click: (_item, _win, event) => {
+            if (event?.triggeredByAccelerator || isShortcutModalOpenForMain()) return;
+            handleZoomMenuAction('out');
+          }
         },
         {
           label: '实际大小',
-          accelerator: 'CommandOrControl+0',
-          click: () => handleZoomMenuAction('reset')
+          accelerator: accel('global.zoomReset'),
+          click: (_item, _win, event) => {
+            if (event?.triggeredByAccelerator || isShortcutModalOpenForMain()) return;
+            handleZoomMenuAction('reset');
+          }
         },
         { type: 'separator' },
         {
           label: '放大媒体页',
-          accelerator: 'Alt+CommandOrControl+=',
-          click: () => adjustZoom('course', 'in')
+          accelerator: accel('workbench.courseZoomIn'),
+          click: (_item, _win, event) => {
+            if (event?.triggeredByAccelerator || isShortcutModalOpenForMain()) return;
+            adjustZoom('course', 'in');
+          }
         },
         {
           label: '缩小媒体页',
-          accelerator: 'Alt+CommandOrControl+-',
-          click: () => adjustZoom('course', 'out')
+          accelerator: accel('workbench.courseZoomOut'),
+          click: (_item, _win, event) => {
+            if (event?.triggeredByAccelerator || isShortcutModalOpenForMain()) return;
+            adjustZoom('course', 'out');
+          }
         },
         {
           label: '重置媒体页缩放',
-          accelerator: 'Alt+CommandOrControl+0',
-          click: () => adjustZoom('course', 'reset')
+          accelerator: accel('workbench.courseZoomReset'),
+          click: (_item, _win, event) => {
+            if (event?.triggeredByAccelerator || isShortcutModalOpenForMain()) return;
+            adjustZoom('course', 'reset');
+          }
         },
         { type: 'separator' },
         {
           label: '切换左右 / 上下宽屏布局',
-          accelerator: 'CommandOrControl+Shift+L',
-          click: () => sendToUi(IPC.UiCommand, 'toggle-split-orientation')
+          accelerator: accel('workbench.toggleSplitOrientation'),
+          click: (_item, _win, event) => {
+            if (event?.triggeredByAccelerator) return;
+            executeShortcutDispatchForMain(
+              {
+                commandId: 'workbench.toggleSplitOrientation',
+                action: { kind: 'ui-command', commandId: 'workbench.toggleSplitOrientation' }
+              },
+              runtime?.win.webContents,
+              { source: 'menu' }
+            );
+          }
         },
         {
           label: '展开 / 收起侧边栏',
-          accelerator: 'CommandOrControl+B',
-          click: () => sendToUi(IPC.UiCommand, 'toggle-sidebar')
+          accelerator: accel('global.toggleSidebar'),
+          click: (_item, _win, event) => {
+            if (event?.triggeredByAccelerator) return;
+            executeShortcutDispatchForMain(
+              {
+                commandId: 'global.toggleSidebar',
+                action: { kind: 'ui-command', commandId: 'global.toggleSidebar' }
+              },
+              runtime?.win.webContents,
+              { source: 'menu' }
+            );
+          }
         },
         { type: 'separator' },
         { role: 'togglefullscreen' },
@@ -8587,11 +9071,13 @@ function createModuleBrowserWindow(moduleId: ModuleId): BrowserWindow {
   }
   // The practice module intentionally omits a custom partition so it shares
   // the main window's session/localStorage for the UI-version preference.
+  const workArea = process.platform === 'win32' ? screen.getPrimaryDisplay().workArea : null;
   const moduleWindow = new BrowserWindow({
-    width: 1180,
-    height: 820,
-    minWidth: 820,
-    minHeight: 560,
+    width: workArea ? Math.min(1180, workArea.width) : 1180,
+    height: workArea ? Math.min(820, workArea.height) : 820,
+    minWidth: workArea ? Math.min(820, workArea.width) : 820,
+    minHeight: workArea ? Math.min(560, workArea.height) : 560,
+    autoHideMenuBar: process.platform === 'win32',
     show: false,
     paintWhenInitiallyHidden: true,
     backgroundColor: '#faf6ef',
@@ -8616,6 +9102,7 @@ function createModuleBrowserWindow(moduleId: ModuleId): BrowserWindow {
       backgroundThrottling: false
     }
   });
+  if (process.platform === 'win32') moduleWindow.setMenuBarVisibility(false);
   if (moduleId === 'vault') guardVaultWindowClose(moduleWindow);
   wireWorkbenchLinkOpening(moduleWindow.webContents);
   // Audit #06 P1-02: a detached window may only stay on its creation-time
@@ -8674,19 +9161,28 @@ function createModuleBrowserWindow(moduleId: ModuleId): BrowserWindow {
   }
   moduleWindow.webContents.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown') return;
-    if (!(input.meta || input.control) || input.alt) return;
-    const action = zoomKeyActionFromInput(input);
-    if (!action) return;
+    const resolution = resolveShellWindowShortcut(
+      input,
+      settings.shortcuts,
+      process.platform,
+      {
+        captureActive: isShortcutCaptureActive(moduleWindow.webContents),
+        modalOpen: isShortcutModalOpenForMain()
+      },
+      moduleId === 'pdf'
+    );
+    if (!resolution) return;
     event.preventDefault();
-    if (moduleId === 'pdf') {
-      try {
-        moduleWindow.webContents.send(IPC.UiCommand, zoomCommandName(action));
-      } catch {
-        // ignore
-      }
-      return;
-    }
-    adjustZoom('ui', action);
+    executeShortcutDispatchForMain(resolution, moduleWindow.webContents);
+  });
+  moduleWindow.webContents.on('did-start-navigation', () => {
+    shortcutCaptureController.end(moduleWebContentsId, 'navigation');
+  });
+  moduleWindow.on('blur', () => {
+    shortcutCaptureController.end(moduleWebContentsId, 'blur');
+  });
+  moduleWindow.webContents.once('destroyed', () => {
+    shortcutCaptureController.end(moduleWebContentsId, 'destroyed');
   });
   void moduleWindow.loadFile(path.join(RENDERER_DIR, 'index.html'), {
     query: { module: String(moduleId) }
@@ -8696,11 +9192,14 @@ function createModuleBrowserWindow(moduleId: ModuleId): BrowserWindow {
 
 function createWindow(): void {
   beginWorkspaceDocument('main-window-created');
+  const workArea =
+    process.platform === 'win32' && !E2E ? screen.getPrimaryDisplay().workArea : null;
   const win = new BrowserWindow({
-    width: 1440,
-    height: 900,
-    minWidth: 820,
-    minHeight: 560,
+    width: workArea ? Math.min(1440, workArea.width) : 1440,
+    height: workArea ? Math.min(900, workArea.height) : 900,
+    minWidth: workArea ? Math.min(820, workArea.width) : 820,
+    minHeight: workArea ? Math.min(560, workArea.height) : 560,
+    autoHideMenuBar: process.platform === 'win32',
     // Silent evidence capture uses a deterministic 1440x900 logical viewport
     // even on smaller workstation displays; production keeps normal clamping.
     enableLargerThanScreen: E2E,
@@ -8717,7 +9216,7 @@ function createWindow(): void {
           : 'default',
     titleBarOverlay:
       process.platform === 'win32'
-        ? { color: '#faf6ef', symbolColor: '#2b2722', height: 44 }
+        ? { color: '#fffdf9', symbolColor: '#2b2722', height: 44 }
         : undefined,
     trafficLightPosition: process.platform === 'darwin' ? { x: 14, y: 15 } : undefined,
     webPreferences: {
@@ -8729,6 +9228,8 @@ function createWindow(): void {
     }
   });
 
+  const winWebContentsId = win.webContents.id;
+  if (process.platform === 'win32') win.setMenuBarVisibility(false);
   const courseSession = session.fromPartition(PARTITION);
   const courseView = new WebContentsView({
     webPreferences: {
@@ -8797,11 +9298,28 @@ function createWindow(): void {
   windowManager.setUiZoomFactor(initialUiZoom);
   win.webContents.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown') return;
-    if (!(input.meta || input.control) || input.alt) return;
-    const action = zoomKeyActionFromInput(input);
-    if (!action) return;
+    const resolution = resolveShellWindowShortcut(
+      input,
+      settings.shortcuts,
+      process.platform,
+      {
+        captureActive: isShortcutCaptureActive(win.webContents),
+        modalOpen: isShortcutModalOpenForMain()
+      },
+      false
+    );
+    if (!resolution) return;
     event.preventDefault();
-    sendToUi(IPC.UiCommand, zoomCommandName(action));
+    executeShortcutDispatchForMain(resolution, win.webContents);
+  });
+  win.webContents.on('did-start-navigation', () => {
+    shortcutCaptureController.end(winWebContentsId, 'navigation');
+  });
+  win.on('blur', () => {
+    shortcutCaptureController.end(winWebContentsId, 'blur');
+  });
+  win.webContents.once('destroyed', () => {
+    shortcutCaptureController.end(winWebContentsId, 'destroyed');
   });
   win.webContents.on('zoom-changed', (_event, direction) => {
     adjustZoom('ui', direction === 'out' ? 'out' : 'in');
@@ -8888,6 +9406,13 @@ function createWindow(): void {
     // W04: closing the main window mid-selection clears the orphaned state.
     resetSelectionState('main-window-closed', { focusMain: false });
     cancelPendingAudioGrab('main-window-closed');
+    try {
+      videoDistill?.service.pauseActiveSessionForWindowClose?.();
+    } catch (error) {
+      appendLog('distill-window-close-pause-error', {
+        message: error instanceof Error ? error.message : String(error)
+      });
+    }
     // P1-03: a rebuilt shell must re-report its intent before media is served.
     clearLiveCaptureIntent('main-window-closed');
     windowManager = null;
@@ -9329,6 +9854,20 @@ function isTrustedWorkbenchFrameSender(event: IpcMainInvokeEvent): boolean {
   return event.senderFrame != null && event.senderFrame === sender.mainFrame;
 }
 
+function normalizeTaskIdList(raw: unknown): string[] | null {
+  if (!Array.isArray(raw)) return null;
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const value of raw) {
+    if (typeof value !== 'string') return null;
+    const trimmed = value.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    ids.push(trimmed);
+  }
+  return ids;
+}
+
 type VideoDistillSourceService = VideoDistillServiceApi & {
   /**
    * Astra #02-07: resolve the ASR provider locked by the card's owning task so
@@ -9464,6 +10003,12 @@ function wireIpc(): void {
   trustedIpc.handle(IPC.Snapshot, (): SnapshotPayload => {
     refreshDayIfNeeded();
     return { state: buildState(), cards: cards.map(toDto) };
+  });
+  trustedIpc.handle(IPC.ShortcutCaptureActive, (event, active: unknown) => {
+    const sender = event.sender;
+    if (sender && !sender.isDestroyed()) {
+      setShortcutCaptureSession(sender, active === true);
+    }
   });
   trustedIpc.handle(IPC.UiZoomAdjust, (_event, raw: unknown): ZoomAdjustResult => {
     const record = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
@@ -9626,7 +10171,7 @@ function wireIpc(): void {
         event.sender === runtime?.win.webContents ||
         Array.from(moduleWindows).some((win) => win.webContents === event.sender);
       if (!isWorkbenchSender || event.senderFrame !== event.sender.mainFrame) {
-        return { ok: false, error: '当前窗口无法在 Finder 打开笔记。' };
+        return { ok: false, error: `当前窗口无法${desktopShortcutLabels(process.platform).revealOpen}笔记。` };
       }
       if (typeof rawRelPath !== 'string' || rawRelPath.includes('\0')) {
         return { ok: false, error: '笔记路径不合法。' };
@@ -9672,7 +10217,7 @@ function wireIpc(): void {
         }
         return { ok: true };
       } catch {
-        return { ok: false, error: 'Finder 未能定位笔记，请重试。' };
+        return { ok: false, error: desktopShortcutLabels(process.platform).revealLocateFailed };
       }
     }
   );
@@ -9862,12 +10407,15 @@ function wireIpc(): void {
       audioStalledNotified = false;
     }
     const next = reportResult.state;
+    // `ringSeconds` is not read by any UI component; do not trigger full-tree
+    // AppState broadcasts from the 1 Hz audio capture heartbeat (C01).
+    const audioStateBefore = audioState;
+    audioState = { ...next, ringSeconds: next.ringSeconds };
     if (
-      next.listening !== audioState.listening ||
-      Math.round(next.ringSeconds) !== Math.round(audioState.ringSeconds) ||
-      next.lastError !== audioState.lastError
+      next.listening !== audioStateBefore.listening ||
+      next.grabbing !== audioStateBefore.grabbing ||
+      next.lastError !== audioStateBefore.lastError
     ) {
-      audioState = next;
       if (runtime && !runtime.courseView.webContents.isDestroyed()) {
         try {
           runtime.courseView.webContents.setAudioMuted(audioState.listening ? false : outputMuted);
@@ -9960,6 +10508,17 @@ function wireIpc(): void {
     // W30: detached module windows must never move the main window's course view.
     if (!isCourseBoundsSender(event.sender, runtime?.win.webContents)) {
       appendLog('course-bounds-ignored', { reason: 'sender-not-main-window' });
+      return;
+    }
+    if (bounds && typeof bounds === 'object' && 'modalOpen' in bounds) {
+      shellModalOpen = Boolean((bounds as { modalOpen?: unknown }).modalOpen);
+    }
+    if (bounds && typeof bounds === 'object' && 'activeModule' in bounds) {
+      const rawModule = (bounds as { activeModule?: unknown }).activeModule;
+      shellActiveModuleHint = typeof rawModule === 'string' ? rawModule : null;
+    }
+    // Metadata-only heartbeat: sync shortcut modal/module gates without touching layout bounds.
+    if (bounds && typeof bounds === 'object' && (bounds as { modalOnly?: unknown }).modalOnly === true) {
       return;
     }
     const parsed = parseViewportBounds(bounds);
@@ -10345,92 +10904,108 @@ function wireIpc(): void {
   );
   trustedIpc.handle(
     IPC.TasksDeleteFrame,
-    (_event, rawPayload: unknown, rawCardId?: unknown): DeleteTaskFrameResult => {
+    async (_event, rawPayload: unknown, rawCardId?: unknown): Promise<DeleteTaskFrameResult> => {
       const request = normalizeTaskDeleteFrameRequest(rawPayload, rawCardId);
-      const { taskId, cardId, activeNoteRefs: payloadActiveNoteRefs } = request;
-      if (!taskId || !cardId) {
-        return { ok: false, taskId, cardId, remainingFrames: 0, error: '缺少任务 ID 或画面 ID' };
+      return deleteSingleTaskFrameGuarded(request, {
+        store,
+        tasks: taskStore,
+        ...(frameFeedback ? { frameFeedback } : {}),
+        vaultRoot: notesVault.root,
+        resolveAssetUrl: (rel) => assetUrlFor(rel),
+        guardTaskMaterialMutationWhileLeased,
+        activeNoteRefsRegistry: activeNoteRefsByWebContents,
+        getSelectedDay: () => selectedDay,
+        emitCardsChanged: (day) => {
+          events.emit('cards:changed', { day });
+        }
+      });
+    }
+  );
+  trustedIpc.handle(IPC.TasksSetFrameValues, (_event, payload: unknown) =>
+    setTaskFrameValues({ ...taskInspectorDeps(), store }, payload)
+  );
+  trustedIpc.handle(
+    IPC.TasksDeleteFrames,
+    async (_event, rawPayload: unknown): Promise<BatchDeleteTaskFramesResult> => {
+      const request = normalizeBatchTaskDeleteFrameRequest(rawPayload);
+      if (!request.taskId || request.cardIds.length === 0) {
+        return {
+          ok: false,
+          taskId: request.taskId,
+          okCount: 0,
+          failCount: request.cardIds.length,
+          deletedCardIds: [],
+          failedCardIds: [...request.cardIds],
+          remainingFrames: 0,
+          results: request.cardIds.map((cardId) => ({
+            cardId,
+            ok: false,
+            error: request.taskId ? '缺少画面 ID' : '缺少任务 ID'
+          })),
+          error: request.taskId ? '缺少画面 ID' : '缺少任务 ID'
+        };
       }
       if (!request.recoveryRefsOk) {
+        const error = '无法确认本地恢复稿引用状态，已拒绝删除该截图，请重试';
         return {
           ok: false,
-          taskId,
-          cardId,
-          remainingFrames: 0,
-          error: '无法确认本地恢复稿引用状态，已拒绝删除该截图，请重试'
+          taskId: request.taskId,
+          okCount: 0,
+          failCount: request.cardIds.length,
+          deletedCardIds: [],
+          failedCardIds: [...request.cardIds],
+          remainingFrames: taskStore.getTask(request.taskId)?.frameCount ?? 0,
+          results: request.cardIds.map((cardId) => ({
+            cardId,
+            ok: false,
+            error
+          })),
+          lastError: error,
+          error
         };
       }
-      try {
-        const materialLeaseBlock = guardTaskMaterialMutationWhileLeased(taskId);
-        if (materialLeaseBlock) {
-          return {
-            ok: false,
-            taskId,
-            cardId,
-            remainingFrames: taskStore.getTask(taskId)?.frameCount ?? 0,
-            error: materialLeaseBlock
-          };
-        }
-        // P0-2: a frame cited by any open (unsaved) or persisted lesson note
-        // must be rejected before `deleteTaskFrame` mutates anything.
-        let persistedReferences: string[] = [];
-        let persistenceReadable = false;
-        try {
-          const direct = storeCapabilities().findCardReferences?.(cardId);
-          if (Array.isArray(direct)) {
-            persistedReferences = direct;
-            persistenceReadable = true;
-          }
-        } catch {
-          persistenceReadable = false;
-        }
-        if (!persistenceReadable) {
+      const initialRemainingFrames =
+        (() => {
           try {
-            persistedReferences = collectPersistedCardNoteReferences(
-              store.listLessonNotes(),
-              cardId
-            );
-            persistenceReadable = true;
+            return taskStore.getTask(request.taskId)?.frameCount ?? 0;
           } catch {
-            persistenceReadable = false;
+            return 0;
           }
-        }
-        if (!persistenceReadable) {
-          return {
-            ok: false,
-            taskId,
-            cardId,
-            remainingFrames: taskStore.getTask(taskId)?.frameCount ?? 0,
-            error: '无法确认笔记引用状态，已拒绝删除该截图'
-          };
-        }
-        const guard = taskFrameCitationGuard({
-          taskId,
-          cardId,
-          remainingFrames: taskStore.getTask(taskId)?.frameCount ?? 0,
-          persistedReferences,
-          activeNoteRefs: normalizeActiveNoteRefs([
-            ...payloadActiveNoteRefs,
-            ...activeNoteRefsForCard(activeNoteRefsByWebContents, cardId)
-          ])
-        });
-        if (guard) return guard;
-        const result = deleteTaskFrame(taskInspectorDeps(), taskId, cardId);
-        if (result.ok) {
-          const day = taskStore.getTask(taskId)?.day ?? selectedDay;
-          events.emit('cards:changed', { day });
-          broadcastState();
-        }
-        return result;
-      } catch (error) {
-        return {
-          ok: false,
-          taskId,
-          cardId,
-          remainingFrames: 0,
-          error: error instanceof Error ? error.message : String(error)
-        };
-      }
+        })();
+      return runCoalescedFrameBatchDeletion({
+        taskId: request.taskId,
+        cardIds: request.cardIds,
+        initialRemainingFrames,
+        refreshOnce: () => {
+          // One coalesced refresh and ONE AppState broadcast for the whole batch.
+          reloadCards();
+          broadcastCards();
+          sendToUi(IPC.StudyDeskChanged, { reason: 'tasks' } satisfies DeskChangedEvent);
+          broadcastState({ force: true });
+        },
+        deleteOne: (cardId) =>
+          deleteSingleTaskFrameGuarded(
+            {
+              taskId: request.taskId,
+              cardId,
+              recoveryRefsOk: true,
+              activeNoteRefs: request.activeNoteRefs
+            },
+            {
+              store,
+              tasks: taskStore,
+              ...(frameFeedback ? { frameFeedback } : {}),
+              vaultRoot: notesVault.root,
+              resolveAssetUrl: (rel) => assetUrlFor(rel),
+              guardTaskMaterialMutationWhileLeased,
+              activeNoteRefsRegistry: activeNoteRefsByWebContents,
+              getSelectedDay: () => selectedDay,
+              emitCardsChanged: () => {
+                // Coalesced below: NO per-frame events during the loop.
+              }
+            }
+          )
+      });
     }
   );
   trustedIpc.handle(
@@ -10460,6 +11035,7 @@ function wireIpc(): void {
       {
         store,
         tasks: taskStore,
+        frameFeedback,
         emit: (event, payload) => {
           if (event === 'cards:changed') {
             events.emit('cards:changed', { day: payload.day ?? selectedDay });
@@ -11026,7 +11602,7 @@ function wireIpc(): void {
         events.emit('tasks:changed', { taskId: id });
         broadcastState();
         return trashError
-          ? { ok: true, error: `任务已移除，但 Vault 视频移入废纸篓失败：${trashError}` }
+          ? { ok: true, error: `任务已移除，但 Vault 视频移入${desktopSystemLabels(process.platform).trash}失败：${trashError}` }
           : trashReason
             ? { ok: true, error: `任务已移除，视频已保留：${trashReason}` }
             : { ok: true };
@@ -11035,6 +11611,98 @@ function wireIpc(): void {
       }
     });
   });
+  trustedIpc.handle(
+    IPC.TasksAssignProject,
+    async (event, raw: unknown): Promise<TaskAssignProjectResult> => {
+      if (!isTrustedWorkbenchFrameSender(event)) return { ok: false, error: '不可信的请求来源' };
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return { ok: false, error: '无效的项目归入请求' };
+      }
+      const record = raw as Record<string, unknown>;
+      const taskIds = normalizeTaskIdList(record.taskIds);
+      if (!taskIds || taskIds.length === 0) {
+        return { ok: false, error: '请选择要归入项目的任务' };
+      }
+      if (
+        record.projectId !== null &&
+        record.projectId !== undefined &&
+        typeof record.projectId !== 'string'
+      ) {
+        return { ok: false, error: '项目参数无效' };
+      }
+      let projectId =
+        typeof record.projectId === 'string' && record.projectId.trim()
+          ? record.projectId.trim()
+          : null;
+      const newProjectName =
+        typeof record.newProjectName === 'string' ? record.newProjectName.trim() : '';
+      let projectName: string | null = null;
+      try {
+        if (newProjectName) {
+          // Reuse an existing same-name active project so the queue never splits
+          // into two visually duplicate project headers.
+          const listed = studyDeskHomeService?.listProjects?.();
+          const normalized = newProjectName.replace(/\s+/g, ' ').trim().toLowerCase();
+          const existing =
+            listed && listed.ok
+              ? listed.projects.find(
+                  (project) =>
+                    project.name.replace(/\s+/g, ' ').trim().toLowerCase() === normalized
+                )
+              : undefined;
+          if (existing) {
+            projectId = existing.id;
+            projectName = existing.name;
+          } else {
+            if (!studyDeskHomeService) return { ok: false, error: '案头项目服务尚未就绪' };
+            const saved = studyDeskHomeService.saveProject({ name: newProjectName });
+            if (!saved.ok) return { ok: false, error: saved.error };
+            projectId = saved.project.id;
+            projectName = saved.project.name;
+          }
+        } else if (projectId) {
+          const listed = studyDeskHomeService?.listProjects?.();
+          const existing =
+            listed && listed.ok
+              ? listed.projects.find((project) => project.id === projectId)
+              : undefined;
+          if (!existing) return { ok: false, error: '项目不存在或已归档' };
+          projectName = existing.name;
+        }
+        const updated = taskStore.assignTasksProject(taskIds, projectId);
+        events.emit('tasks:changed', {});
+        broadcastState();
+        return { ok: true, updated, projectId, projectName };
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+    }
+  );
+  trustedIpc.handle(
+    IPC.TasksSetArchived,
+    (event, raw: unknown): TaskSetArchivedResult => {
+      if (!isTrustedWorkbenchFrameSender(event)) return { ok: false, error: '不可信的请求来源' };
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return { ok: false, error: '无效的归档请求' };
+      }
+      const record = raw as Record<string, unknown>;
+      const taskIds = normalizeTaskIdList(record.taskIds);
+      if (!taskIds || taskIds.length === 0) {
+        return { ok: false, error: '请选择要归档或还原的任务' };
+      }
+      if (typeof record.archived !== 'boolean') {
+        return { ok: false, error: '归档参数无效' };
+      }
+      try {
+        const updated = taskStore.setTasksArchived(taskIds, record.archived);
+        events.emit('tasks:changed', {});
+        broadcastState();
+        return { ok: true, updated };
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+    }
+  );
   if (pipelineService) {
     registerPipelineIpc(trustedIpc, pipelineService, {
       isQuitting: () => isQuitting,
@@ -11093,6 +11761,66 @@ function wireIpc(): void {
       }
     })();
   });
+  trustedIpc.handle(IPC.VaultPickDir, async () => {
+    try {
+      if (isQuitting) return { ok: false, error: '应用正在退出' };
+      const result = await desktop.showOpenDialog({
+        properties: ['openDirectory', 'createDirectory']
+      });
+      if (result.canceled || !result.filePaths[0]) return { ok: false, canceled: true };
+      if (isQuitting) return { ok: false, error: '应用正在退出' };
+      const vaultDir = path.resolve(result.filePaths[0]);
+      if (!fs.statSync(vaultDir).isDirectory()) return { ok: false, error: '请选择有效目录' };
+      const saved = saveSettingsWithResult(userDataDir, { vaultDir });
+      if (!saved.ok || !saved.persisted) return { ok: false, error: saved.error || '保存目录失败' };
+      settings = saved.settings;
+      return { ok: true, vaultDir, requiresRestart: true };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+  trustedIpc.handle(IPC.AppRelaunch, () => {
+    app.relaunch();
+    app.exit(0);
+  });
+  trustedIpc.handle(IPC.FrameFeedbackGetStats, () => frameFeedback.getStats());
+  trustedIpc.handle(IPC.FrameFeedbackOpenDir, async () => {
+    fs.mkdirSync(frameFeedback.directory, { recursive: true });
+    return desktop.openPath(frameFeedback.directory);
+  });
+  trustedIpc.handle(
+    IPC.FrameFeedbackExportDataset,
+    async (): Promise<FrameFeedbackExportResult> => {
+      try {
+        const chosen = await desktop.showOpenDialog({
+          properties: ['openDirectory', 'createDirectory']
+        });
+        if (chosen.canceled || !chosen.filePaths[0]) return { canceled: true };
+        const parent = fs.realpathSync(chosen.filePaths[0]);
+        for (const root of [vaultRoot, frameFeedback.directory]) {
+          const relative = path.relative(
+            fs.existsSync(root) ? fs.realpathSync(root) : root,
+            parent
+          );
+          const insideRoot =
+            !relative ||
+            (!relative.startsWith('..' + path.sep) &&
+              relative !== '..' &&
+              !path.isAbsolute(relative));
+          if (insideRoot) {
+            return { error: '请选择笔记库和样本库以外的导出目录' };
+          }
+        }
+        const date = new Date().toISOString().slice(0, 10);
+        return frameFeedback.exportDataset(
+          path.join(parent, `StudyDesk-frames-${date}-${crypto.randomUUID().slice(0, 8)}`)
+        );
+      } catch (error) {
+        return { error: error instanceof Error ? error.message : String(error) };
+      }
+    }
+  );
+  trustedIpc.handle(IPC.FrameFeedbackClear, () => frameFeedback.clear());
   trustedIpc.handle(IPC.SettingsGet, (): PublicStudyDeskSettings => {
     refreshSettingsDiagnostics();
     return buildPublicSettings();
@@ -11107,6 +11835,12 @@ function wireIpc(): void {
       const saved = saveSettingsWithResult(userDataDir, patch);
       if (saved.settings) {
         settings = saved.settings;
+        try {
+          buildMenu();
+        } catch {
+          // Menu refresh is best-effort during shutdown.
+        }
+        frameFeedback.configure(settings.frameFeedbackEnabled, settings.frameFeedbackMaxMb);
         for (const moduleId of OPTIONAL_HIDEABLE_MODULES) {
           if (
             settings.plugins.hiddenModules.includes(moduleId) &&
@@ -11324,6 +12058,23 @@ function wireIpc(): void {
       return result;
     } catch (error) {
       kernel?.reportFailure('video-distill', 'runOfflineAsr', error);
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+  trustedIpc.handle(IPC.TasksFinishPreparation, async (_event, rawTaskId: unknown) => {
+    const taskId = typeof rawTaskId === 'string' ? rawTaskId.trim() : '';
+    if (!taskId) return { ok: false, error: '缺少任务 ID' };
+    if (isQuitting) return { ok: false, error: '应用正在退出，暂不接受新任务' };
+    const service = videoDistill?.service;
+    if (!service || typeof service.finishInterruptedPreparation !== 'function') {
+      return { ok: false, error: 'video-distill 插件尚未就绪' };
+    }
+    try {
+      const result = await service.finishInterruptedPreparation(taskId);
+      broadcastState();
+      return result;
+    } catch (error) {
+      kernel?.reportFailure('video-distill', 'finishInterruptedPreparation', error);
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
   });
@@ -11573,18 +12324,21 @@ function wireIpc(): void {
   const deskService = studyDeskHomeService;
   if (deskService) {
     registerStudyDeskHomeIpc(trustedIpc, deskService, {
-      pickLocalVideos: async () => {
+      pickLocalVideos: async (options?: { mode?: 'files' | 'directory' }) => {
+        const directory = options?.mode === 'directory';
         const result = await desktop.showOpenDialog({
-          title: '选择本地视频',
-          properties: ['openFile', 'multiSelections'],
-          filters: [
-            {
-              name: '视频文件',
-              extensions: Array.from(VIDEO_EXTENSIONS).map((extension) =>
-                extension.replace(/^\./, '')
-              )
-            }
-          ]
+          title: directory ? '选择视频文件夹' : '选择本地视频',
+          properties: directory ? ['openDirectory'] : ['openFile', 'multiSelections'],
+          filters: directory
+            ? undefined
+            : [
+                {
+                  name: '视频文件',
+                  extensions: Array.from(VIDEO_EXTENSIONS).map((extension) =>
+                    extension.replace(/^\./, '')
+                  )
+                }
+              ]
         });
         return { canceled: result.canceled, filePaths: result.filePaths };
       },
@@ -11702,7 +12456,9 @@ function wireIpc(): void {
             if (!started.ok || !started.task) {
               return {
                 ok: false,
-                code: 'INTERNAL_ERROR',
+                code: ('code' in started && started.code === 'YTDLP_MISSING'
+                  ? 'YTDLP_MISSING'
+                  : 'INTERNAL_ERROR') as 'INTERNAL_ERROR',
                 error: started.error ?? '开始蒸馏失败'
               };
             }
@@ -11716,19 +12472,53 @@ function wireIpc(): void {
           if (!fresh.localPath) {
             return { ok: false, code: 'INVALID_LOCAL_VIDEO', error: '本地视频路径无效' };
           }
-          const started = await service.submitLocalVideo({
-            filePath: fresh.localPath,
-            title: fresh.title,
-            contentProfile: settings.distill.contentProfile,
-            hostingMode: settings.distill.localVideoHostingMode,
-            asrMode: settings.asr.mode
-          });
+          const submitTrusted = service.submitLocalVideo as (
+            input: SubmitLocalVideoInput,
+            trusted: {
+              relativeDir?: string | null;
+              expectedSha256?: string | null;
+              expectedBytes?: number | null;
+              retryTaskId?: string | null;
+            }
+          ) => Promise<DistillTaskActionResult>;
+          const started = await submitTrusted.call(
+            service,
+            {
+              filePath: fresh.localPath,
+              title: fresh.title,
+              contentProfile: settings.distill.contentProfile,
+              hostingMode: settings.distill.localVideoHostingMode,
+              asrMode: settings.asr.mode
+            },
+            {
+              relativeDir: (fresh as DeskStartDistillTarget & { relativeDir?: string | null })
+                .relativeDir,
+              expectedSha256: fresh.sha256,
+              expectedBytes: fresh.bytes,
+              retryTaskId: fresh.retryable ? fresh.existingTaskId : null
+            }
+          );
           if (!started.ok || !started.task) {
             return {
               ok: false,
               code: 'INTERNAL_ERROR',
               error: started.error ?? '开始蒸馏失败'
             };
+          }
+          if (started.task.vaultVideoRelPath) {
+            const attach = deskService.attachTaskToItem as (
+              itemId: string,
+              taskId: string,
+              packId: string | null,
+              vaultRelPath: string
+            ) => unknown;
+            attach.call(
+              deskService,
+              fresh.itemId,
+              started.task.id,
+              started.task.packId ?? null,
+              started.task.vaultVideoRelPath
+            );
           }
           return {
             ok: true,
@@ -11805,6 +12595,7 @@ async function captureCourseFrame(
   const url = wc.getURL();
   try {
     let probe: VideoFrameProbeResult | null = null;
+    let probeError: string | null = null;
     try {
       const raw = await withTimeout(
         wc.executeJavaScript(VIDEO_FRAME_PROBE, true),
@@ -11813,8 +12604,9 @@ async function captureCourseFrame(
       );
       if (raw && typeof raw === 'object') probe = raw as VideoFrameProbeResult;
     } catch (error) {
+      probeError = error instanceof Error ? error.message : String(error);
       appendLog('course-video-probe-error', {
-        message: error instanceof Error ? error.message : String(error)
+        message: probeError
       });
     }
 
@@ -11987,10 +12779,12 @@ async function captureCourseFrame(
     // B02: never silently fall back to a whole-page screenshot — a login
     // overlay / comment section must not be recorded as a course frame.
     if (options.allowViewportFallback !== true) {
+      const probeFailure = probeError ?? (typeof probe?.error === 'string' ? probe.error : null);
       appendLog('course-frame-missing', {
         url,
-        reason: probe?.reason ?? 'no-video',
-        videoFound: Boolean(probe?.found)
+        reason: probeError ? 'probe-error' : (probe?.reason ?? 'no-video'),
+        videoFound: Boolean(probe?.found),
+        ...(probeFailure ? { error: probeFailure.slice(0, 200) } : {})
       });
       return null;
     }
@@ -12294,22 +13088,27 @@ app.whenReady().then(async () => {
       .join('；') || null;
   settings = loadSettings(userDataDir);
   refreshSettingsDiagnostics();
-  vaultRoot = resolveVaultPath({
-    explicit: parseVaultArg(process.argv),
-    env: process.env,
-    config,
+  vaultRoot = resolveEffectiveVaultDir({
+    envVault: process.env.STUDYDESK_VAULT,
+    configuredVaultDir: settings.vaultDir || parseVaultArg(process.argv) || config.vaultPath,
     homeDir: app.getPath('home')
   });
   notesVault = new NotesVault(vaultRoot);
   notesVault.init();
   store = new StudyStore(path.join(userDataDir, 'store'));
   store.init();
-  taskStore = new TaskStore(store.dbPath);
+  frameFeedback = new FrameFeedbackStore(userDataDir);
+  frameFeedback.configure(settings.frameFeedbackEnabled, settings.frameFeedbackMaxMb);
+  taskStore = new TaskStore({
+    dbPath: store.dbPath,
+    onDistilled: (task) => settleTaskFrameFeedback(frameFeedback, store, task)
+  });
   taskStore.init();
   studyDeskHomeService = new StudyDeskHomeService({
     dbPath: store.dbPath,
     vaultRoot: () => getVaultRoot(),
-    now: nowDate
+    now: nowDate,
+    onDeskChanged: () => sendToUi(IPC.StudyDeskChanged, { reason: 'desk' })
   });
   // Initializes the desk tables and safely backfills legacy video tasks
   // (manual notes / audio-only captures and missing digests are skipped).
@@ -12328,6 +13127,8 @@ app.whenReady().then(async () => {
   });
   vpmService = new VpmService({
     store,
+    frameFeedback,
+    getTask: (id) => taskStore.getTask(id),
     vpmStore,
     imageProcessor: electronImageProcessor,
     baseUrl: () => receiver?.url ?? 'http://127.0.0.1:47821',
@@ -12444,8 +13245,16 @@ app.whenReady().then(async () => {
     // added during kernel.initAll()) so its 404 fallback cannot swallow V3.
     routeRegistry.registerRoute(
       'practice',
-      createPracticeV3Routes(practiceV3Service, (type, data) =>
-        appendLog(`practice-v3:${type}`, data)
+      createPracticeV3Routes(
+        practiceV3Service,
+        (type, data) => appendLog(`practice-v3:${type}`, data),
+        (path) => {
+          for (const win of BrowserWindow.getAllWindows()) {
+            if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+              win.webContents.send(IPC.PracticeV3Changed, { path });
+            }
+          }
+        }
       )
     );
   }
@@ -12477,6 +13286,8 @@ app.whenReady().then(async () => {
     getAutoFinalizeOnLessonSwitch: () => settings.distill.autoFinalizeOnLessonSwitch,
     getDefaultIntervalSeconds: () => settings.distill.defaultIntervalSeconds,
     getDefaultDetectionMode: () => settings.distill.defaultDetectionMode,
+    getActiveCardNoteRefs: (cardId) =>
+      activeNoteRefsForCard(activeNoteRefsByWebContents, cardId).map((ref) => ref.lessonLabel),
     generateAiDraft: runAiDraft,
     getVaultRoot: () => notesVault.root,
     trashFile: (absPath) => desktop.trashItem(absPath)
@@ -12585,7 +13396,7 @@ app.whenReady().then(async () => {
     transcriberDetail: transcriber.detail
   });
 
-  protocol.handle(ASSET_PROTOCOL, (request) => {
+  protocol.handle(ASSET_PROTOCOL, async (request) => {
     const authority = /^studydesk-asset:\/\/([^/?#]*)/i.exec(request.url)?.[1] ?? '';
     if (authority !== 'vault') return vaultFileAssetProtocolResponse(authority, request.url);
     if (isPracticeV2AssetProtocolRequest(request.url)) {
@@ -12596,6 +13407,10 @@ app.whenReady().then(async () => {
       return new Response(resolved.status === 404 ? 'Not found' : 'Forbidden', {
         status: resolved.status
       });
+    }
+    if (request.url.includes('?w=') || request.url.includes('&w=')) {
+      const thumb = await (await import('../entities/store/thumbCache')).resolveAssetThumbnail({ requestUrl: request.url, absPath: resolved.absPath, contentType: resolved.contentType, userDataDir, processor: electronImageProcessor });
+      if (thumb) return new Response(new Uint8Array(thumb.buffer), { headers: { 'content-type': 'image/jpeg', 'cache-control': 'no-cache' } });
     }
     // Audit #03 P1-04: the same bounded regular-file reader every other asset
     // entry uses — no stat-then-readFileSync window and no FIFO blocking.
@@ -12706,6 +13521,7 @@ app.on('before-quit', (event) => {
           // One failing store must not prevent the remaining stores from closing.
         }
       };
+      closeSafely(frameFeedback);
       closeSafely(taskStore);
       closeSafely(studyDeskHomeService);
       studyDeskHomeService = null;

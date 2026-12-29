@@ -14,6 +14,7 @@ import {
   validateLocalDragDrop
 } from './vaultTreeState';
 import { VaultTreeContextMenu } from './VaultTreeContextMenu';
+import { isImeKeyEvent } from '../../ui/TaskMaterialDrawer';
 import {
   ChevronRightIcon,
   CloseIcon,
@@ -63,6 +64,35 @@ type Edit = { kind: 'note' | 'folder' | 'rename'; parent: string; path?: string;
 const protectedNode = (node: VaultTreeNode) =>
   node.relPath === 'notes' || node.isGeneratedMoc || node.name === '_MOC.md';
 
+export function resolveVisibleFocusPath(
+  visiblePaths: readonly string[],
+  focusPath: string | null,
+  activeRelPath: string | null
+): string | null {
+  if (visiblePaths.length === 0) return null;
+  if (focusPath && visiblePaths.includes(focusPath)) return focusPath;
+  if (activeRelPath && visiblePaths.includes(activeRelPath)) return activeRelPath;
+  return visiblePaths[0] ?? null;
+}
+
+export interface TreeDropHighlight {
+  path: string;
+  allowed: boolean;
+  reason?: string;
+}
+
+export function sameTreeDropHighlight(
+  prev: TreeDropHighlight | null,
+  next: TreeDropHighlight
+): boolean {
+  return Boolean(
+    prev &&
+      prev.path === next.path &&
+      prev.allowed === next.allowed &&
+      prev.reason === next.reason
+  );
+}
+
 export function VaultFileTree(props: VaultFileTreeProps) {
   const { rootNodes, activeRelPath, searchMode, searchQuery } = props;
   const [expanded, setExpanded] = useState<Set<string>>(
@@ -76,6 +106,7 @@ export function VaultFileTree(props: VaultFileTreeProps) {
   );
   const [message, setMessage] = useState('');
   const [focusPath, setFocusPath] = useState<string | null>(null);
+  const composingRef = useRef(false);
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hoverPath = useRef<string | null>(null);
   const rowRefs = useRef(new Map<string, HTMLDivElement>());
@@ -109,6 +140,14 @@ export function VaultFileTree(props: VaultFileTreeProps) {
     () => flattenVisibleTree(filtered.nodes, visibleExpanded),
     [filtered.nodes, visibleExpanded]
   );
+  const visiblePaths = useMemo(() => rows.map((row) => row.node.relPath), [rows]);
+  const effectiveFocusPath = useMemo(
+    () => resolveVisibleFocusPath(visiblePaths, focusPath, activeRelPath),
+    [visiblePaths, focusPath, activeRelPath]
+  );
+  useEffect(() => {
+    if (effectiveFocusPath !== focusPath) setFocusPath(effectiveFocusPath);
+  }, [effectiveFocusPath, focusPath]);
 
   const toggle = (path: string) =>
     setExpanded((old) => {
@@ -142,20 +181,41 @@ export function VaultFileTree(props: VaultFileTreeProps) {
     <div className="vault-tree-edit" style={{ paddingLeft: 8 + depth * 14 }}>
       <input
         autoFocus
+        tabIndex={0}
         aria-label={edit?.kind === 'rename' ? '重命名' : '新建名称'}
         value={edit?.value ?? ''}
         onChange={(event) => setEdit((old) => old && { ...old, value: event.target.value })}
+        onCompositionStart={() => {
+          composingRef.current = true;
+        }}
+        onCompositionEnd={() => {
+          composingRef.current = false;
+        }}
         onKeyDown={(event) => {
+          if (event.defaultPrevented || composingRef.current || isImeKeyEvent(event)) {
+            if (event.key === 'Escape' && (composingRef.current || isImeKeyEvent(event))) {
+              event.stopPropagation();
+            }
+            return;
+          }
           if (event.key === 'Enter') {
             event.preventDefault();
+            event.stopPropagation();
             submit();
           }
           if (event.key === 'Escape') {
             event.preventDefault();
+            event.stopPropagation();
             setEdit(null);
           }
         }}
-        onBlur={submit}
+        onBlur={() => {
+          if (composingRef.current) {
+            setEdit(null);
+            return;
+          }
+          submit();
+        }}
       />
     </div>
   );
@@ -164,6 +224,7 @@ export function VaultFileTree(props: VaultFileTreeProps) {
     rowRefs.current.get(path)?.focus();
   };
   const keyDown = (event: ReactKeyboardEvent, node: VaultTreeNode) => {
+    if (event.defaultPrevented || isImeKeyEvent(event)) return;
     const index = rows.findIndex((row) => row.node.relPath === node.relPath);
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
@@ -183,7 +244,7 @@ export function VaultFileTree(props: VaultFileTreeProps) {
       )
         toggle(node.relPath);
       else if (node.parentRelPath) focus(node.parentRelPath);
-    } else if (event.key === 'Enter') {
+    } else if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
       event.preventDefault();
       if (node.kind === 'file') props.onOpenFile(node.relPath);
       else toggle(node.relPath);
@@ -203,7 +264,12 @@ export function VaultFileTree(props: VaultFileTreeProps) {
     event.stopPropagation();
     const result = validateLocalDragDrop(drag, path);
     event.dataTransfer.dropEffect = result.allowed ? 'move' : 'none';
-    setDrop({ path, ...result });
+    const nextDrop: TreeDropHighlight = {
+      path,
+      allowed: result.allowed,
+      ...(result.reason !== undefined ? { reason: result.reason } : {})
+    };
+    setDrop((prev) => (sameTreeDropHighlight(prev, nextDrop) ? prev : nextDrop));
     if (result.allowed && hoverPath.current !== path) {
       clearHover();
       hoverPath.current = path;
@@ -348,7 +414,7 @@ export function VaultFileTree(props: VaultFileTreeProps) {
                       node.kind === 'folder' ? visibleExpanded.has(node.relPath) : undefined
                     }
                     aria-selected={activeRelPath === node.relPath}
-                    tabIndex={(focusPath ?? rows[0]?.node.relPath) === node.relPath ? 0 : -1}
+                    tabIndex={effectiveFocusPath === node.relPath ? 0 : -1}
                     className={`vault-tree-row${activeRelPath === node.relPath ? ' is-active' : ''}${drop?.path === node.relPath ? (drop.allowed ? ' is-drop' : ' is-forbidden') : ''}`}
                     style={{ paddingLeft: 8 + depth * 14 }}
                     title={

@@ -35,14 +35,7 @@
   overflow: hidden;
   background: #faf6ef;
   color: var(--sdh-ink);
-  font-family:
-    'Noto Sans SC',
-    -apple-system,
-    BlinkMacSystemFont,
-    'PingFang SC',
-    'Microsoft YaHei',
-    'Segoe UI',
-    sans-serif;
+  font-family: var(--font-sans);
   font-size: 13px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
@@ -290,7 +283,9 @@
   align-items: flex-start;
   justify-content: space-between;
   gap: 4px 12px;
-  min-height: 18px;
+  height: 20px;
+  min-height: 20px;
+  overflow: hidden;
   padding: 0 2px;
 }
 
@@ -306,6 +301,9 @@
 }
 
 .sdh-intake-errors {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -318,6 +316,10 @@
 }
 
 .sdh-intake-error {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   margin: 0;
   font-size: 11.5px;
   color: var(--sdh-danger);
@@ -424,11 +426,13 @@
 }
 
 .sdh-pick-btn {
-  min-width: 104px;
+  width: 158px;
+  flex: 0 0 158px;
 }
 
 .sdh-intake-submit {
-  min-width: 108px;
+  width: 108px;
+  flex: 0 0 108px;
 }
 
 .sdh-vault-pick {
@@ -593,8 +597,12 @@
   padding: 16px 16px 10px;
 }
 
+.sdh-pane-list {
+  padding: 0 16px 12px;
+}
+
 .sdh-pane-list .sdh-pane-head {
-  padding-bottom: 8px;
+  padding-inline: 0;
 }
 
 .sdh-pane-title {
@@ -635,11 +643,18 @@
 
 /* ---------- Filters ---------- */
 
+.sdh-list-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .sdh-filters {
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
-  padding: 0 16px 10px;
+  padding: 0;
 }
 
 .sdh-filter {
@@ -671,7 +686,8 @@
 .sdh-project-filter-row {
   display: flex;
   align-items: center;
-  padding: 0 16px 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .sdh-project-filter {
@@ -722,7 +738,7 @@
 .sdh-items {
   list-style: none;
   margin: 0;
-  padding: 0 8px 8px;
+  padding: 0;
 }
 
 .sdh-item + .sdh-item {
@@ -733,8 +749,8 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: 56px;
-  padding: 8px;
+  min-height: 48px;
+  padding: 6px 8px;
   border-radius: 10px;
   transition:
     background-color 140ms ease,
@@ -1645,4 +1661,206 @@
   .sdh-root *::after {
     transition: none !important;
   }
+}
+
+/* The checklist grows with its groups inside the page scrollport. */
+.sdh-groups {
+  margin-top: 12px;
+}
+
+.sdh-group + .sdh-group {
+  border-top: 1px solid var(--sdh-border-soft);
+}
+
+.sdh-group-head {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--sdh-ink-2);
+  text-align: left;
+}
+
+.sdh-group-head:hover,
+.sdh-group-head[aria-expanded='true'] {
+  background: var(--sdh-inset-soft);
+}
+
+.sdh-group-chevron {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-right: 6px;
+  color: var(--sdh-ink-4);
+  transition: transform 160ms ease;
+}
+
+.sdh-group-chevron.is-expanded {
+  transform: rotate(90deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sdh-group-chevron {
+    transition: none;
+  }
+}
+
+.sdh-group-label {
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.sdh-group-name {
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--sdh-ink);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.sdh-group-count {
+  flex: none;
+  white-space: nowrap;
+  color: var(--sdh-ink-3);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sdh-group-content > .sdh-group {
+  margin-left: 12px;
+}
+
+.sdh-group-more {
+  display: block;
+  margin: 4px 0 6px;
+  padding: 5px 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--sdh-pine-deep);
+}
+
+.sdh-group-more:hover {
+  border-color: var(--sdh-pine-border);
+  background: var(--sdh-pine-soft);
+}
+
+.sdh-item-title {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--sdh-ink);
+  text-align: left;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+}
+.sdh-item-title.is-done {
+  color: var(--sdh-ink-5);
+}
+.sdh-item-title:hover {
+  text-decoration: underline;
+  text-decoration-color: #aaa090;
+  text-underline-offset: 3px;
+}
+.sdh-item-error {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 180px;
+  color: #9b6154;
+}
+.sdh-error-action {
+  width: 96px;
+  min-width: 96px;
+  height: 24px;
+  flex: 0 0 96px;
+  border: 0;
+  background: transparent;
+  color: #766b5b;
+  font-size: 11px;
+  cursor: pointer;
+}
+.sdh-selection-bar {
+  position: fixed;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 30;
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 10px 14px;
+  background: #fbf9f4;
+  border: 1px solid #e8e2d8;
+  border-radius: 8px;
+  box-shadow: 0 6px 25px #4038201a;
+}
+
+.sdh-intake-picks {
+  position: relative;
+}
+.sdh-new-project-popover {
+  position: absolute;
+  z-index: 10;
+  top: 100%;
+  left: 0;
+  padding: 12px;
+  background: #fbf9f4;
+  border: 1px solid #e8e2d8;
+  border-radius: 8px;
+  box-shadow: 0 6px 20px #4038201a;
+}
+.sdh-new-project-popover label {
+  display: grid;
+  gap: 6px;
+}
+
+.sdh-select-mode {
+  min-width: 74px;
+}
+
+.sdh-select-mode[aria-pressed='true'] {
+  border-color: var(--sdh-pine-border);
+  background: var(--sdh-pine-soft);
+}
+.sdh-item.is-selecting .sdh-item-row {
+  cursor: pointer;
+}
+
+.sdh-pick-summary {
+  position: absolute;
+  z-index: 9;
+  top: 100%;
+  right: 0;
+  display: flex;
+  gap: 6px;
+  padding: 6px;
+  background: var(--sdh-card);
+  border: 1px solid var(--sdh-border);
+  border-radius: 8px;
+  box-shadow: 0 6px 20px #4038201a;
 }

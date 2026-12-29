@@ -318,6 +318,7 @@ describe('content profiles', () => {
     expect(probe.hasAudio).toBe(true);
     const cover = await extractAudioCover(file, probe, root);
     expect(cover).toHaveLength(1);
+    expect(cover[0]?.syntheticAudioCover).toBe(true);
     expect(PNG.sync.read(cover[0]!.png)).toMatchObject({ width: 640, height: 360 });
     const out = path.join(root, 'converted.wav');
     await extractAudioWav(file, out);
@@ -334,6 +335,7 @@ describe('content profiles', () => {
     expect(probe.hasAudio).toBe(true);
     const cover = await extractAudioCover(video, probe, root);
     expect(cover).toHaveLength(1);
+    expect(cover[0]?.syntheticAudioCover).toBeUndefined();
     expect(PNG.sync.read(cover[0]!.png)).toMatchObject({ width: 1280, height: 720 });
     const out = path.join(root, 'full.wav');
     await extractAudioWav(video, out);
@@ -413,7 +415,7 @@ describe('content profiles', () => {
       expect(done).toMatchObject({
         status: 'ready_for_agent',
         contentProfile: 'audio_only',
-        frameCount: 1,
+        frameCount: 0,
         pendingAudioChunks: 1
       });
       expect(done?.packId).toBeTruthy();
@@ -430,23 +432,21 @@ describe('content profiles', () => {
       const pack = buildPacks(store.listAllWithMeta()).find(
         (item) => item.manifest.pack === done?.packId
       );
-      expect(pack?.manifest.counts.scenes).toBe(1);
-      expect(pack?.manifest.coverage.frames.count).toBe(1);
+      expect(pack?.manifest.counts.scenes).toBe(0);
+      expect(pack?.manifest.coverage.frames.count).toBe(0);
       expect(pack?.segments).toHaveLength(0);
       const detail = store.listAllWithMeta().filter((card) => card.taskId === task.id);
       expect(detail).toHaveLength(1);
-      expect(detail[0]).toMatchObject({ audioOnly: false, hasImage: true });
+      expect(detail[0]).toMatchObject({ audioOnly: true, hasImage: false });
       const inspectorDeps = {
         store,
         tasks,
         resolveAssetUrl: (relPath: string) => `asset://${relPath}`
       };
       const snapshot = inspectTaskMaterials(inspectorDeps, task.id);
-      expect(snapshot.frames).toHaveLength(1);
-      expect(snapshot.frames[0]?.fileExists).toBe(true);
-      expect(snapshot.frames[0]?.imageUrl).toContain('asset://');
+      expect(snapshot.frames).toHaveLength(0);
       expect(snapshot.hasAudio).toBe(true);
-      expect(listTaskFrameThumbs(inspectorDeps, [task.id])[task.id]).toHaveLength(1);
+      expect(listTaskFrameThumbs(inspectorDeps, [task.id])[task.id]).toHaveLength(0);
       const service = new VideoDistillServiceImpl({ getVaultRoot: () => path.join(root, 'vault') });
       service.setContext(ctx);
       try {
@@ -464,7 +464,7 @@ describe('content profiles', () => {
         );
         expect(tasks.getTask(submitted.task!.id)).toMatchObject({
           contentProfile: 'audio_only',
-          frameCount: 1,
+          frameCount: 0,
           videoStorage: 'external'
         });
         expect(fs.existsSync(file)).toBe(true);
@@ -496,6 +496,7 @@ describe('content profiles', () => {
 const fs = require('node:fs');
 const path = require('node:path');
 const args = process.argv.slice(2);
+if (args[0] === '--version') process.exit(0);
 const out = args[args.indexOf('-o') + 1];
 const dir = path.dirname(out);
 fs.mkdirSync(dir, { recursive: true });

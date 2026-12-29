@@ -144,11 +144,74 @@ function stripFrontmatter(markdown: string): string {
     : normalized;
 }
 
-export function extractMarkdownHeadings(
-  markdown: string,
-  idPrefix = ''
-): Array<{ level: number; text: string; id: string; line: number }> {
-  const result: Array<{ level: number; text: string; id: string; line: number }> = [];
+export interface MarkdownHeading {
+  level: number;
+  text: string;
+  id: string;
+  line: number;
+}
+
+interface MarkdownHeadingCacheEntry {
+  headings: MarkdownHeading[];
+  lineToId: Map<number, string>;
+}
+
+export const MARKDOWN_HEADING_CACHE_LIMIT = 16;
+
+const markdownHeadingCache = new Map<string, MarkdownHeadingCacheEntry>();
+const markdownHeadingCacheStats = { parses: 0, hits: 0, misses: 0 };
+
+function markdownHeadingCacheKey(markdown: string, idPrefix: string): string {
+  return `${idPrefix.length}:${idPrefix}:${markdown}`;
+}
+
+function readMarkdownHeadingCache(key: string): MarkdownHeadingCacheEntry | null {
+  const entry = markdownHeadingCache.get(key);
+  if (!entry) {
+    markdownHeadingCacheStats.misses += 1;
+    return null;
+  }
+  // Refresh recency: Map preserves insertion order, so re-insert the hit last.
+  markdownHeadingCache.delete(key);
+  markdownHeadingCache.set(key, entry);
+  markdownHeadingCacheStats.hits += 1;
+  return entry;
+}
+
+function writeMarkdownHeadingCache(key: string, entry: MarkdownHeadingCacheEntry): void {
+  markdownHeadingCache.delete(key);
+  markdownHeadingCache.set(key, entry);
+  while (markdownHeadingCache.size > MARKDOWN_HEADING_CACHE_LIMIT) {
+    const oldest = markdownHeadingCache.keys().next();
+    if (oldest.done) break;
+    markdownHeadingCache.delete(oldest.value);
+  }
+}
+
+export function getMarkdownHeadingCacheStats(): {
+  parses: number;
+  hits: number;
+  misses: number;
+  size: number;
+} {
+  return {
+    parses: markdownHeadingCacheStats.parses,
+    hits: markdownHeadingCacheStats.hits,
+    misses: markdownHeadingCacheStats.misses,
+    size: markdownHeadingCache.size
+  };
+}
+
+export function resetMarkdownHeadingCache(): void {
+  markdownHeadingCache.clear();
+  markdownHeadingCacheStats.parses = 0;
+  markdownHeadingCacheStats.hits = 0;
+  markdownHeadingCacheStats.misses = 0;
+}
+
+function parseMarkdownHeadings(markdown: string, idPrefix: string): MarkdownHeading[] {
+  markdownHeadingCacheStats.parses += 1;
+  const result: MarkdownHeading[] = [];
   const used = new Set<string>();
   type HeadingTreeNode = {
     type: string;
@@ -179,6 +242,32 @@ export function extractMarkdownHeadings(
   };
   visit(parseNoteMarkdown(markdown));
   return result;
+}
+
+/**
+ * Parses markdown headings once per (markdown, idPrefix) pair and keeps the
+ * latest 16 documents in an LRU cache. Vault/live editors resolve heading ids
+ * per rendered heading; without this cache a 40-heading note re-parsed the
+ * whole document 40 times per render (Astra C03).
+ */
+export function extractMarkdownHeadings(markdown: string, idPrefix = ''): MarkdownHeading[] {
+  const key = markdownHeadingCacheKey(markdown, idPrefix);
+  const cached = readMarkdownHeadingCache(key);
+  if (cached) return cached.headings;
+  const headings = parseMarkdownHeadings(markdown, idPrefix);
+  const lineToId = new Map<number, string>();
+  for (const heading of headings) lineToId.set(heading.line, heading.id);
+  writeMarkdownHeadingCache(key, { headings, lineToId });
+  return headings;
+}
+
+function markdownHeadingLineMap(markdown: string, idPrefix: string): Map<number, string> {
+  const key = markdownHeadingCacheKey(markdown, idPrefix);
+  if (!markdownHeadingCache.has(key)) {
+    extractMarkdownHeadings(markdown, idPrefix);
+    return markdownHeadingCache.get(key)?.lineToId ?? new Map<number, string>();
+  }
+  return readMarkdownHeadingCache(key)?.lineToId ?? new Map<number, string>();
 }
 
 export function extractStudyDeskCardIds(markdown: string): string[] {
@@ -482,12 +571,10 @@ export function createNoteMarkdownRenderer(
 ) {
   const jumpOptions = { ...options, onJumpCard: options.onJumpCard ?? options.onSeek };
   const definitions = markdownDefinitions(root);
-  const headingIds = new Map(
-    extractMarkdownHeadings(source, options.headingIdPrefix).map((heading) => [
-      heading.line,
-      heading.id
-    ])
-  );
+  const headingIds =
+    options.headingIdPrefix !== undefined
+      ? markdownHeadingLineMap(source, options.headingIdPrefix)
+      : null;
   const raw = (node: RootContent): string =>
     source.slice(node.position?.start.offset, node.position?.end.offset);
 
@@ -742,7 +829,7 @@ export function createNoteMarkdownRenderer(
               data-level={node.depth}
               id={
                 options.headingIdPrefix !== undefined && node.depth <= 4
-                  ? headingIds.get(node.position?.start.line ?? 0)
+                  ? headingIds?.get(node.position?.start.line ?? 0)
                   : undefined
               }
             >

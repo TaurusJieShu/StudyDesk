@@ -174,7 +174,7 @@ export function ObsidianIcon(props: VaultIconProps): ReactElement {
   );
 }
 
-export function FinderIcon(props: VaultIconProps): ReactElement {
+export function FileManagerIcon(props: VaultIconProps): ReactElement {
   return (
     <svg {...baseProps(props)}>
       <path d="M2 5A1.5 1.5 0 0 1 3.5 3.5h2.9l1.4 1.5h4.7A1.5 1.5 0 0 1 14 6.5v5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-6.5Z" />

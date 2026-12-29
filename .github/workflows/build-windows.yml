@@ -26,6 +26,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          # workflow_dispatch builds the requested tag; tag pushes build the tag ref.
+          ref: ${{ inputs.release_tag || github.ref }}
 
       - name: Setup Node 24
         uses: actions/setup-node@v4
@@ -35,6 +37,9 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Verify PE resource editor
+        run: node --input-type=module -e "import('resedit').then(() => import('pe-library'))"
 
       - name: Install NSIS
         shell: pwsh
@@ -59,6 +64,9 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Verify Windows icon assets
+        run: npm run build:win-icon
+
       - name: Package Windows x64 (portable ZIP + NSIS)
         run: node scripts/package-win.mjs --skip-build
 
@@ -68,6 +76,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           node scripts/package-win.mjs --verify-release-artifacts
           if ($LASTEXITCODE -ne 0) { throw 'Release artifact verification failed' }
+          # Publish the cross-platform checksum name expected by the release docs
+          # while keeping the package-win.mjs output name unchanged.
+          $sums = 'dist-app/win-x64/SHA256SUMS-win.txt'
+          if (-not (Test-Path -LiteralPath $sums)) { throw "Missing $sums" }
+          Copy-Item -LiteralPath $sums -Destination 'dist-app/win-x64/SHA256SUMS-windows.txt' -Force
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
@@ -78,6 +91,7 @@ jobs:
             dist-app/win-x64/StudyDesk-*-win-x64-portable.zip
             dist-app/win-x64/StudyDesk-Setup-*-x64.exe
             dist-app/win-x64/SHA256SUMS-win.txt
+            dist-app/win-x64/SHA256SUMS-windows.txt
 
       - name: Upload release assets
         if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
@@ -92,9 +106,21 @@ jobs:
           $assets = @(Get-ChildItem 'dist-app/win-x64' -File | Where-Object {
             $_.Name -like 'StudyDesk-*-win-x64-portable.zip' -or
             $_.Name -like 'StudyDesk-Setup-*-x64.exe' -or
-            $_.Name -eq 'SHA256SUMS-win.txt'
+            $_.Name -eq 'SHA256SUMS-win.txt' -or
+            $_.Name -eq 'SHA256SUMS-windows.txt'
           } | ForEach-Object { $_.FullName })
           if ($assets.Count -eq 0) { throw 'No release assets found' }
-          gh release view $tag --repo $env:GITHUB_REPOSITORY | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "GitHub Release $tag does not exist" }
+          # A tag push can race the release creation (including --draft): wait
+          # for the Draft/Published release to exist, then append assets without
+          # creating or publishing a release. This never creates a release and
+          # never flips a Draft release to public.
+          $ready = $false
+          for ($attempt = 1; $attempt -le 20; $attempt++) {
+            gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) { $ready = $true; break }
+            if ($attempt -lt 20) { Start-Sleep -Seconds 15 }
+          }
+          if (-not $ready) {
+            throw "GitHub Release $tag was not found (Draft or Published) after waiting; create it first with release:public --version ... --draft --execute"
+          }
           gh release upload $tag @assets --clobber --repo $env:GITHUB_REPOSITORY

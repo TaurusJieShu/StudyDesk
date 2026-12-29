@@ -223,6 +223,59 @@ describe('VPM pack manifest / scenes / coverage', () => {
     expect(result.scenes[2]?.note).toContain('不是语义章节');
   });
 
+  it('persists soft marks and leaves frame retrieval unchanged', () => {
+    const { pack } = seedPack();
+    const scenes = service.listScenes(pack).scenes;
+    const first = scenes[0]!.card_id;
+    const second = scenes[1]!.card_id;
+    expect(service.getManifest(pack).exact_image_groups).toEqual([
+      scenes.map((scene) => scene.card_id)
+    ]);
+    const before = service.getManifest(pack).frame_set_id;
+    expect(
+      store.setUserFrameValues([
+        { cardId: first, value: 'unnecessary' },
+        { cardId: second, value: 'useful' },
+        { cardId: 'missing', value: 'useful' }
+      ])
+    ).toEqual([
+      { cardId: first, before: null, after: 'unnecessary' },
+      { cardId: second, before: null, after: 'useful' }
+    ]);
+    expect(store.readUserFrameValues([first, second]).get(first)).toBe('unnecessary');
+    expect(service.listScenes(pack).scenes[0]?.user_frame_value).toBe('unnecessary');
+    expect(service.getManifest(pack).frame_set_id).toBe(before);
+    expect(service.getFrames({ pack, times: [3] }).images).toHaveLength(1);
+    const changes = store.setUserFrameValues([
+      { cardId: first, value: 'useful' },
+      { cardId: second, value: null }
+    ]);
+    store.setUserFrameValues(changes.map(({ cardId, before: value }) => ({ cardId, value })));
+    expect([...store.readUserFrameValues([first, second]).values()]).toEqual([
+      'unnecessary',
+      'useful'
+    ]);
+    store.close();
+    store.init();
+    expect(store.readUserFrameValues([first]).get(first)).toBe('unnecessary');
+    expect(fs.existsSync(path.join(tmpRoot, 'store', 'feedback'))).toBe(false);
+  });
+
+  it('groups exact bytes only and ignores failed image reads', () => {
+    const { pack } = seedPack();
+    const scenes = service.listScenes(pack).scenes;
+    const cards = store.listAllWithMeta();
+    const imagePath = (index: number) =>
+      store.resolveAsset(cards.find((card) => card.id === scenes[index]!.card_id)!.image);
+    fs.writeFileSync(imagePath(1), Buffer.from('different'));
+    expect(service.getManifest(pack).exact_image_groups).toEqual([
+      [scenes[0]!.card_id, scenes[2]!.card_id]
+    ]);
+    fs.unlinkSync(imagePath(0));
+    fs.unlinkSync(imagePath(1));
+    expect(service.getManifest(pack).exact_image_groups).toBeUndefined();
+  });
+
   it('sorts packs by created time desc and requires explicit pack when multiple exist', () => {
     seedPack();
     store.saveCard({
@@ -322,6 +375,66 @@ describe('VPM get_transcript pagination and global indices', () => {
 });
 
 describe('VPM frames / regions / OCR', () => {
+  it('never returns an audioOnly synthetic cover as a visual frame', () => {
+    const audioCoverId = '20261224-230000-audio';
+    store.saveCard({
+      id: audioCoverId,
+      day: DAY,
+      created: '2026-12-24T23:00:00.000+08:00',
+      course: COURSE,
+      courseUrl: COURSE_URL,
+      anchorSeconds: 0,
+      width: 640,
+      height: 360,
+      durationSeconds: 36,
+      audioOnly: true,
+      hasImage: false,
+      png: TINY_PNG
+    });
+    const pack = service.listPacks().packs[0]!.pack;
+    expect(service.listScenes(pack).scenes).toEqual([]);
+
+    const expectNoFrames = (run: () => unknown) => {
+      try {
+        run();
+        throw new Error('expected no_frames');
+      } catch (error) {
+        expect(error).toBeInstanceOf(VpmError);
+        expect((error as VpmError).code).toBe('no_frames');
+      }
+    };
+    expectNoFrames(() => service.getFrameAt({ pack, t: 0 }));
+    expectNoFrames(() => service.getFrameAt({ pack, t: 0, card_id: audioCoverId }));
+    const emptyBatch = service.getFrames({ pack, times: [0] });
+    expect(emptyBatch.images).toEqual([]);
+    expect(emptyBatch.meta.errors).toEqual([
+      expect.objectContaining({ index: 0, t: 0, error: expect.stringContaining('no_frames') })
+    ]);
+    const cardBatch = service.getFrames({ pack, times: [0], card_id: audioCoverId });
+    expect(cardBatch.images).toEqual([]);
+    expect(cardBatch.meta.errors).toEqual([
+      expect.objectContaining({ index: 0, t: 0, error: expect.stringContaining('no_frames') })
+    ]);
+
+    const realCoverId = '20261224-230001-visual';
+    store.saveCard({
+      id: realCoverId,
+      day: DAY,
+      created: '2026-12-24T23:00:01.000+08:00',
+      course: COURSE,
+      courseUrl: COURSE_URL,
+      anchorSeconds: 0,
+      width: 740,
+      height: 392,
+      durationSeconds: 36,
+      png: TINY_PNG
+    });
+    expect(service.getFrameAt({ pack, t: 0 }).meta.card_id).toBe(realCoverId);
+    expect(service.getFrameAt({ pack, t: 0, card_id: realCoverId }).meta.card_id).toBe(realCoverId);
+    expect(service.getFrames({ pack, times: [0] }).images).toHaveLength(1);
+    expectNoFrames(() => service.getFrameAt({ pack, t: 0, card_id: audioCoverId }));
+  });
+
   it('returns nearest sampled frame metadata plus native image bytes', () => {
     const { pack } = seedPack();
     const result = service.getFrameAt({ pack, t: 12, resolution: 'low' });

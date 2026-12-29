@@ -149,8 +149,29 @@ export function NotesIcon(props: IconProps): ReactElement {
 export function DistillQueueIcon(props: IconProps): ReactElement {
   return (
     <svg {...baseProps(props)}>
-      <path d="M2.5 4h11M4.5 8h7M6.5 12h3" />
-      <circle cx="12.5" cy="11.5" r="1.5" />
+      <path d="M6.1 2.5h3.8" />
+      <path d="M6.6 2.5v3.1L3.45 11.65a1.25 1.25 0 0 0 1.1 1.85h6.9a1.25 1.25 0 0 0 1.1-1.85L9.4 5.6V2.5" />
+      <path d="M5.15 9.35h5.7" />
+      <path d="M7.25 11.15h1.5" />
+    </svg>
+  );
+}
+
+export function ArchiveIcon(props: IconProps): ReactElement {
+  return (
+    <svg {...baseProps(props)}>
+      <rect x="2.5" y="2.75" width="11" height="3.25" rx="1" />
+      <path d="M3.75 6v6.25a1 1 0 0 0 1 1h6.5a1 1 0 0 0 1-1V6" />
+      <path d="M6.5 9h3" />
+    </svg>
+  );
+}
+
+export function SelectBoxIcon(props: IconProps): ReactElement {
+  return (
+    <svg {...baseProps(props)}>
+      <rect x="2.5" y="2.5" width="11" height="11" rx="2.6" />
+      <path d="m5.15 8.15 1.9 1.9 3.8-4.1" />
     </svg>
   );
 }

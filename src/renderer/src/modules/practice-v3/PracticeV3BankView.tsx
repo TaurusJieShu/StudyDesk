@@ -1,4 +1,16 @@
-import { useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type CompositionEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactElement,
+  type RefObject
+} from 'react';
+import { registerTopModal } from '../../ui/topModalStack';
 import {
   QUESTION_TYPE_LABELS_V3,
   WEAK_DIAGNOSIS_MIN_QUESTIONS,
@@ -107,6 +119,8 @@ export interface WeakDiagnosisDrawerProps {
   open: boolean;
   analytics: PracticeAnalyticsV3 | null;
   onClose: () => void;
+  /** The 「薄弱诊断」 trigger; focus returns here after Esc / close. */
+  triggerRef?: RefObject<HTMLElement | null>;
 }
 
 const WEAK_KIND_LABELS: Readonly<Record<'tag' | 'subject' | 'topic', string>> = {
@@ -115,15 +129,41 @@ const WEAK_KIND_LABELS: Readonly<Record<'tag' | 'subject' | 'topic', string>> = 
   topic: '考点'
 };
 
+const useIsoLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
+
 export function WeakDiagnosisDrawer({
   open,
   analytics,
-  onClose
+  onClose,
+  triggerRef
 }: WeakDiagnosisDrawerProps): ReactElement | null {
+  const overlayRef = useRef<HTMLDivElement>(null);
+  const drawerRef = useRef<HTMLElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const triggerRefRef = useRef(triggerRef);
+  triggerRefRef.current = triggerRef;
+
+  // Reuses the app-wide top-modal stack: Esc closes, Tab stays inside the
+  // drawer, the close button receives focus on open, and focus returns to the
+  // 「薄弱诊断」 trigger after close (Astra B08).
+  useIsoLayoutEffect(() => {
+    if (!open) return undefined;
+    return registerTopModal({
+      id: 'pv3-weak-diagnosis',
+      container: drawerRef.current,
+      layer: overlayRef.current,
+      initialFocus: closeButtonRef.current,
+      trigger: triggerRefRef.current?.current ?? null,
+      onClose: () => onCloseRef.current()
+    });
+  }, [open]);
+
   if (!open) return null;
   const gate = evaluateWeakDiagnosis(analytics);
   return (
-    <div className="pv3-overlay" role="presentation">
+    <div className="pv3-overlay" role="presentation" ref={overlayRef}>
       <button
         type="button"
         className="pv3-overlay__veil"
@@ -131,6 +171,8 @@ export function WeakDiagnosisDrawer({
         onClick={onClose}
       />
       <aside
+        ref={drawerRef}
+        tabIndex={-1}
         className="pv3-drawer pv3-diagnosis-drawer"
         role="dialog"
         aria-modal="true"
@@ -145,8 +187,10 @@ export function WeakDiagnosisDrawer({
           </div>
           <button
             type="button"
+            ref={closeButtonRef}
             className="pv3-icon-btn"
             aria-label="关闭薄弱诊断"
+            data-testid="pv3-weak-diagnosis-close"
             onClick={onClose}
           >
             <PracticeV3CloseIcon />
@@ -302,6 +346,8 @@ export interface PracticeV3BankViewProps {
   onStartSelected: (questionIds: string[]) => void | Promise<void>;
   onStartStudySet: (studySetId: string) => void | Promise<void>;
   onPinSelected: (input: PinSelectedInput) => void | Promise<void>;
+  /** Called when the diagnosis drawer opens so analytics can refresh on demand. */
+  onDiagnosisOpen?: () => void;
   onToast?: PracticeV3ToastHandler;
 }
 
@@ -312,6 +358,69 @@ const QUESTION_TYPE_FILTERS: ReadonlyArray<{ value: QuestionTypeV3 | 'all'; labe
   { value: 'fill', label: '填空' },
   { value: 'essay', label: '解答' }
 ];
+
+export const BANK_SEARCH_DEBOUNCE_MS = 180;
+
+/**
+ * Debounces bank search commits so typing echoes immediately while IPC
+ * `listQuestions` runs once after the user pauses (Astra C08).
+ */
+export class BankSearchDebouncer {
+  private timer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(
+    private readonly delayMs: number,
+    private readonly commit: (query: string) => void
+  ) {}
+
+  schedule(query: string): void {
+    this.cancel();
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this.commit(query);
+    }, this.delayMs);
+  }
+
+  /** Commits right away (Enter / clear) and drops any pending debounce. */
+  flush(query: string): void {
+    this.cancel();
+    this.commit(query);
+  }
+
+  cancel(): void {
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+  }
+}
+
+export interface BankSearchKeyEventLike {
+  key: string;
+  isComposing?: boolean;
+  keyCode?: number;
+  shiftKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  nativeEvent?: { isComposing?: boolean; keyCode?: number };
+}
+
+export function resolveBankSearchKeyIntent(
+  event: BankSearchKeyEventLike,
+  composing = false
+): 'immediate' | 'ignore' | 'default' {
+  if (event.key !== 'Enter') return 'default';
+  const imeComposing =
+    composing ||
+    event.isComposing === true ||
+    event.nativeEvent?.isComposing === true ||
+    event.keyCode === 229 ||
+    event.nativeEvent?.keyCode === 229;
+  if (imeComposing) return 'ignore';
+  if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return 'default';
+  return 'immediate';
+}
 
 export function PracticeV3BankView(props: PracticeV3BankViewProps): ReactElement {
   const {
@@ -326,12 +435,37 @@ export function PracticeV3BankView(props: PracticeV3BankViewProps): ReactElement
     onFilterChange,
     onStartSelected,
     onStartStudySet,
-    onPinSelected
+    onPinSelected,
+    onDiagnosisOpen
   } = props;
   const [selectedIds, setSelectedIds] = useState<string[]>(() =>
     Array.from(new Set(props.initialSelectedIds ?? []))
   );
   const [diagnosisOpen, setDiagnosisOpen] = useState(props.initialDiagnosisOpen === true);
+  const diagnosisTriggerRef = useRef<HTMLButtonElement>(null);
+  const [searchDraft, setSearchDraft] = useState(filter.q);
+  const searchDraftRef = useRef(filter.q);
+  const lastFilterQRef = useRef(filter.q);
+  const searchComposingRef = useRef(false);
+  const onFilterChangeRef = useRef(onFilterChange);
+  onFilterChangeRef.current = onFilterChange;
+  const searchDebouncerRef = useRef<BankSearchDebouncer | null>(null);
+  if (searchDebouncerRef.current === null) {
+    searchDebouncerRef.current = new BankSearchDebouncer(BANK_SEARCH_DEBOUNCE_MS, (query) => {
+      onFilterChangeRef.current({ q: query, page: 1 });
+    });
+  }
+  useEffect(() => {
+    return () => searchDebouncerRef.current?.cancel();
+  }, []);
+  useEffect(() => {
+    if (lastFilterQRef.current === filter.q) return;
+    lastFilterQRef.current = filter.q;
+    if (searchDraftRef.current === filter.q) return;
+    searchDebouncerRef.current?.cancel();
+    searchDraftRef.current = filter.q;
+    setSearchDraft(filter.q);
+  }, [filter.q]);
   const activeBatches = useMemo(
     () => batches.filter((batch) => batch.status === 'active'),
     [batches]
@@ -394,6 +528,9 @@ export function PracticeV3BankView(props: PracticeV3BankViewProps): ReactElement
   };
 
   const clearFilters = (): void => {
+    searchDebouncerRef.current?.cancel();
+    searchDraftRef.current = '';
+    setSearchDraft('');
     onFilterChange({
       q: '',
       subject: undefined,
@@ -403,6 +540,49 @@ export function PracticeV3BankView(props: PracticeV3BankViewProps): ReactElement
       studySetId: undefined,
       page: 1
     });
+  };
+
+  const handleSearchChange = (event: ChangeEvent<HTMLInputElement>): void => {
+    const value = event.target.value;
+    searchDraftRef.current = value;
+    setSearchDraft(value);
+    const native = event.nativeEvent as Event & { isComposing?: boolean; keyCode?: number };
+    if (searchComposingRef.current || native.isComposing === true) return;
+    searchDebouncerRef.current?.schedule(value);
+  };
+
+  const handleSearchCompositionStart = (): void => {
+    searchComposingRef.current = true;
+    searchDebouncerRef.current?.cancel();
+  };
+
+  const handleSearchCompositionEnd = (event: CompositionEvent<HTMLInputElement>): void => {
+    searchComposingRef.current = false;
+    const value = event.currentTarget.value;
+    searchDraftRef.current = value;
+    setSearchDraft(value);
+    searchDebouncerRef.current?.schedule(value);
+  };
+
+  const handleSearchKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>): void => {
+    const intent = resolveBankSearchKeyIntent(event, searchComposingRef.current);
+    if (intent === 'ignore') {
+      if (event.key === 'Enter') event.preventDefault();
+      return;
+    }
+    if (intent !== 'immediate') return;
+    event.preventDefault();
+    const value = event.currentTarget.value;
+    searchDraftRef.current = value;
+    setSearchDraft(value);
+    searchDebouncerRef.current?.flush(value);
+  };
+
+  const clearSearch = (): void => {
+    searchDebouncerRef.current?.cancel();
+    searchDraftRef.current = '';
+    setSearchDraft('');
+    onFilterChangeRef.current({ q: '', page: 1 });
   };
 
   const hasActiveFilter =
@@ -425,17 +605,21 @@ export function PracticeV3BankView(props: PracticeV3BankViewProps): ReactElement
             <PracticeV3SearchIcon size={15} />
             <input
               className="pv3-search__input"
-              value={filter.q}
+              value={searchDraft}
               aria-label="搜索题目"
               placeholder="搜索题干、考点或解析…"
-              onChange={(event) => onFilterChange({ q: event.target.value, page: 1 })}
+              enterKeyHint="search"
+              onChange={handleSearchChange}
+              onCompositionStart={handleSearchCompositionStart}
+              onCompositionEnd={handleSearchCompositionEnd}
+              onKeyDown={handleSearchKeyDown}
             />
-            {filter.q ? (
+            {searchDraft ? (
               <button
                 type="button"
                 className="pv3-icon-btn pv3-icon-btn--small"
                 aria-label="清空搜索"
-                onClick={() => onFilterChange({ q: '', page: 1 })}
+                onClick={clearSearch}
               >
                 <PracticeV3CloseIcon size={13} />
               </button>
@@ -443,8 +627,14 @@ export function PracticeV3BankView(props: PracticeV3BankViewProps): ReactElement
           </div>
           <button
             type="button"
+            ref={diagnosisTriggerRef}
             className="pv3-btn pv3-btn--diagnosis"
-            onClick={() => setDiagnosisOpen(true)}
+            aria-haspopup="dialog"
+            aria-expanded={diagnosisOpen}
+            onClick={() => {
+              onDiagnosisOpen?.();
+              setDiagnosisOpen(true);
+            }}
           >
             <PracticeV3TargetIcon />
             薄弱诊断
@@ -709,7 +899,11 @@ export function PracticeV3BankView(props: PracticeV3BankViewProps): ReactElement
                     <button
                       type="button"
                       className="pv3-bank-row__main"
-                      onClick={() => toggleSelection(item.id)}
+                      onClick={() =>
+                        selectedIds.length
+                          ? toggleSelection(item.id)
+                          : void onStartSelected([item.id])
+                      }
                     >
                       <span className="pv3-bank-row__top">
                         <span className="pv3-type-badge">{QUESTION_TYPE_LABELS_V3[item.type]}</span>
@@ -784,6 +978,7 @@ export function PracticeV3BankView(props: PracticeV3BankViewProps): ReactElement
         open={diagnosisOpen}
         analytics={analytics}
         onClose={() => setDiagnosisOpen(false)}
+        triggerRef={diagnosisTriggerRef}
       />
     </div>
   );

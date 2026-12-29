@@ -33,7 +33,7 @@ export function resolveDesktopPlatform(): string {
 }
 
 export function isMacDesktopPlatform(platform: string = resolveDesktopPlatform()): boolean {
-  return platform === 'darwin';
+  return platform === 'darwin' || /mac/i.test(platform);
 }
 
 export function isWindowsPlatform(platform: string = resolveDesktopPlatform()): boolean {
@@ -135,5 +135,40 @@ export function noteShortcutLabels(
     pasteImage,
     save,
     placeholder: `随手记（${insertTimestamp} 插时刻 · ${pasteImage} 贴图 · ${save} 保存）`
+  };
+}
+
+/** Labels and dependency installation commands shared by renderer and main process. */
+export function desktopSystemLabels(platform: string = resolveDesktopPlatform()) {
+  const mac = platform === 'darwin';
+  const win = platform === 'win32';
+  return {
+    trash: mac ? '废纸篓' : '回收站',
+    fileManager: mac ? 'Finder' : '文件资源管理器',
+    fileManagerAfterVerb: mac ? ' Finder' : '文件资源管理器',
+    revealIn: mac ? '在 Finder 中显示' : '在文件资源管理器中显示',
+    paste: mac ? '⌘V' : 'Ctrl+V',
+    save: mac ? '⌘↵' : 'Ctrl+Enter',
+    saveContinue: mac ? '⌘⇧↵' : 'Ctrl+Shift+Enter',
+    ytDlp: mac
+      ? 'brew install yt-dlp'
+      : win
+        ? 'winget install yt-dlp.yt-dlp'
+        : 'sudo apt-get install yt-dlp',
+    ffmpeg: mac
+      ? 'brew install ffmpeg'
+      : win
+        ? 'winget install Gyan.FFmpeg'
+        : '安装 ffmpeg 并加入 PATH',
+    libreOffice: mac
+      ? 'brew install --cask libreoffice'
+      : win
+        ? 'winget install TheDocumentFoundation.LibreOffice'
+        : '安装 LibreOffice 并加入 PATH',
+    poppler: mac
+      ? 'brew install poppler'
+      : win
+        ? 'winget install oschwartz10612.Poppler'
+        : 'sudo apt-get install poppler-utils'
   };
 }

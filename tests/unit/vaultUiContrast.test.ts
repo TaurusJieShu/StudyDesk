@@ -122,7 +122,7 @@ describe('vault Paper contrast and visual tokens', () => {
       'SourceIcon',
       'OutlineIcon',
       'ObsidianIcon',
-      'FinderIcon',
+      'FileManagerIcon',
       'RefreshIcon',
       'MoreIcon',
       'TrashIcon',

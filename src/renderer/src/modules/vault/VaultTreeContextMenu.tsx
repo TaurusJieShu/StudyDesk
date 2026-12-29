@@ -1,10 +1,11 @@
+import { desktopSystemLabels } from '../../../../shared/shortcutLabels';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
 import type { VaultTreeNode } from '../../../../shared/vaultWorkspace';
 import {
   EditIcon,
   FileTextIcon,
-  FinderIcon,
+  FileManagerIcon,
   NewFolderIcon,
   NewNoteIcon,
   ObsidianIcon,
@@ -106,7 +107,7 @@ export function VaultTreeContextMenu({
         </>
       )}
       {item('重命名', onRename, <EditIcon size={15} />, { disabled: protectedItem })}
-      {item('在 Finder 中显示', onReveal, <FinderIcon size={15} />)}
+      {item(desktopSystemLabels().revealIn, onReveal, <FileManagerIcon size={15} />)}
       {node.kind === 'file' &&
         onOpenInObsidian &&
         item(
@@ -115,7 +116,7 @@ export function VaultTreeContextMenu({
           <ObsidianIcon size={15} />
         )}
       <div className="vault-tree-menu-separator" role="separator" />
-      {item('移入废纸篓', onTrash, <TrashIcon size={15} />, {
+      {item(`移入${desktopSystemLabels().trash}`, onTrash, <TrashIcon size={15} />, {
         disabled: protectedItem,
         danger: true
       })}

@@ -27,6 +27,7 @@ const NEW_TOOLS = [
   'list_due_flashcards',
   'export_anki_tsv'
 ];
+const FRAME_FEEDBACK_TOOLS = ['mark_frame_feedback', 'get_frame_feedback'];
 const EXPECTED_TOOL_NAMES = [
   'read_session_material',
   'write_note',
@@ -53,6 +54,8 @@ const EXPECTED_TOOL_NAMES = [
   'list_issues',
   'update_issue',
   'export_review_bundle',
+  'mark_frame_feedback',
+  'get_frame_feedback',
   'search_knowledge_base',
   'practice_overview',
   'practice_upload_image',
@@ -67,8 +70,17 @@ const EXPECTED_TOOL_NAMES = [
   'practice_manage_issue',
   'practice_get_blackboard',
   'practice_manage_blackboard',
-  'practice_manage_organization'
+  'practice_manage_organization',
+  'desk_list_projects',
+  'desk_upsert_project',
+  'desk_list_items',
+  'desk_upsert_items',
+  'desk_reorder_items',
+  'desk_update_item'
 ];
+const CORE_EXPECTED_TOOL_NAMES = EXPECTED_TOOL_NAMES.filter(
+  (name) => !FRAME_FEEDBACK_TOOLS.includes(name)
+);
 const ANKI_TSV = [
   '#separator:Tab',
   '#html:false',
@@ -386,7 +398,10 @@ function runMcpCli(
     'STUDYDESK_TOKEN',
     'STUDYDESK_API_URL',
     'STUDYDESK_USER_DATA',
-    'STUDYDESK_DEMO_DIR'
+    'STUDYDESK_DEMO_DIR',
+    'STUDYDESK_CONFIG_DIR',
+    'STUDYDESK_CONFIG_PATH',
+    'STUDYDESK_DEMO'
   ]) {
     delete merged[key];
   }
@@ -417,7 +432,7 @@ describe('StudyDesk v0.7.5 MCP tool surface', () => {
         instructions?: string;
       };
     };
-    expect(init.result.serverInfo).toEqual({ name: 'studydesk-notes', version: '0.7.8' });
+    expect(init.result.serverInfo).toEqual({ name: 'studydesk-notes', version: '0.7.9' });
     expect(init.result.capabilities).toEqual({ tools: {}, resources: {} });
     const instructions = init.result.instructions ?? '';
     for (const name of NEW_TOOLS) expect(instructions).toContain(name);
@@ -430,15 +445,16 @@ describe('StudyDesk v0.7.5 MCP tool surface', () => {
     expect(instructions).toContain('annotations');
   });
 
-  it('tools/list exposes exactly 40 unique tools with valid JSON schemas', async () => {
+  it('tools/list exposes exactly 46 core tools by default with valid JSON schemas', async () => {
     const tools = createNoteTools({ apiUrl: 'http://127.0.0.1:1', token: 'unused-token' });
     const list = (await handleRequest({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, tools)) as {
       result: { tools: Array<{ name: string; description: string; inputSchema: unknown }> };
     };
     const names = list.result.tools.map((tool) => tool.name);
-    expect(names).toHaveLength(40);
-    expect(new Set(names).size).toBe(40);
-    expect([...names].sort()).toEqual([...EXPECTED_TOOL_NAMES].sort());
+    expect(names).toHaveLength(46);
+    expect(new Set(names).size).toBe(46);
+    expect([...names].sort()).toEqual([...CORE_EXPECTED_TOOL_NAMES].sort());
+    for (const name of FRAME_FEEDBACK_TOOLS) expect(names).not.toContain(name);
     for (const name of NEW_TOOLS) expect(names).toContain(name);
     for (const unavailable of [
       'prepare_video',
@@ -459,17 +475,45 @@ describe('StudyDesk v0.7.5 MCP tool surface', () => {
       expect(schema.type, `${tool.name} inputSchema.type`).toBe('object');
       expect(schema.additionalProperties, `${tool.name} additionalProperties`).toBe(false);
     }
+
+    const enabledTools = createNoteTools({
+      apiUrl: 'http://127.0.0.1:1',
+      token: 'unused-token',
+      frameFeedbackEnabled: true
+    });
+    const enabledList = (await handleRequest(
+      { jsonrpc: '2.0', id: 3, method: 'tools/list' },
+      enabledTools
+    )) as { result: { tools: Array<{ name: string }> } };
+    const enabledNames = enabledList.result.tools.map((tool) => tool.name);
+    expect(enabledNames).toHaveLength(48);
+    expect([...enabledNames].sort()).toEqual([...EXPECTED_TOOL_NAMES].sort());
+    for (const name of FRAME_FEEDBACK_TOOLS) expect(enabledNames).toContain(name);
   });
 
-  it('tools/list attaches matching ToolAnnotations to every one of the 40 tools', async () => {
+  it('tools/list attaches matching ToolAnnotations to every default and optional tool', async () => {
     const tools = createNoteTools({ apiUrl: 'http://127.0.0.1:1', token: 'unused-token' });
     const list = (await handleRequest({ jsonrpc: '2.0', id: 21, method: 'tools/list' }, tools)) as {
       result: {
         tools: Array<{ name: string; annotations?: Record<string, boolean> }>;
       };
     };
-    expect(list.result.tools).toHaveLength(40);
-    for (const tool of list.result.tools) {
+    expect(list.result.tools).toHaveLength(46);
+    const enabled = createNoteTools({
+      apiUrl: 'http://127.0.0.1:1',
+      token: 'unused-token',
+      frameFeedbackEnabled: true
+    });
+    const enabledList = (await handleRequest(
+      { jsonrpc: '2.0', id: 22, method: 'tools/list' },
+      enabled
+    )) as { result: { tools: Array<{ name: string; annotations?: Record<string, boolean> }> } };
+    expect(enabledList.result.tools).toHaveLength(48);
+    const allTools = [...list.result.tools, ...enabledList.result.tools];
+    const seen = new Set<string>();
+    for (const tool of allTools) {
+      if (seen.has(tool.name)) continue;
+      seen.add(tool.name);
       const annotations = tool.annotations;
       expect(annotations, `${tool.name} annotations`).toBeTruthy();
       expect(annotations, tool.name).toEqual(TOOL_ANNOTATIONS[tool.name]);
@@ -484,6 +528,7 @@ describe('StudyDesk v0.7.5 MCP tool surface', () => {
       }
       expect(annotations?.openWorldHint, `${tool.name} is local-only`).toBe(false);
     }
+    expect(seen.size).toBe(48);
     const byName = new Map(list.result.tools.map((tool) => [tool.name, tool.annotations] as const));
     expect(byName.get('write_note')).toMatchObject({
       readOnlyHint: false,
@@ -549,7 +594,7 @@ describe('StudyDesk v0.7.5 MCP tool surface', () => {
     const text = response.result.contents[0]?.text ?? '';
     expect(text).toBe(renderStudyDeskGuideMarkdown());
     expect(text).toContain('# StudyDesk MCP Agent Guide');
-    expect(text).toContain('Tools currently exposed: 40');
+    expect(text).toContain('Tools currently exposed: 46');
     expect(text).toContain(`\`${STUDYDESK_GUIDE_URI}\``);
   });
 
@@ -972,7 +1017,7 @@ describe('scripts/mcp.mjs v0.7.5 CLI', () => {
     expect(output).not.toContain(FAKE_TOKEN);
   });
 
-  it('--demo --check exits 0 and detects all 40 tools with isolated demo storage', () => {
+  it('--demo --check exits 0 and detects all 46 core tools with isolated demo storage', () => {
     const root = makeTempRoot('studydesk-v075-mcp-demo-');
     const userData = path.join(root, 'userdata');
     const demoDir = path.join(root, 'demo');
@@ -982,8 +1027,8 @@ describe('scripts/mcp.mjs v0.7.5 CLI', () => {
     });
     const output = `${result.stdout}${result.stderr}`;
     expect(result.status, output.slice(-2000)).toBe(0);
-    expect(output).toContain('MCP 工具：40 个');
-    expect(output).toContain('MCP 工具：40 个（全部带 annotations）');
+    expect(output).toContain('MCP 工具：46 个');
+    expect(output).toContain('MCP 工具：46 个（全部带 annotations）');
     expect(output).toContain('MCP 资源：studydesk://guide');
     for (const name of NEW_TOOLS) expect(output).toContain(name);
     expect(output).toContain('结论：可连接');

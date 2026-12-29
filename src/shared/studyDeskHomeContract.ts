@@ -2,16 +2,19 @@ import type { DistillTaskStatus } from './tasks';
 
 /**
  * Frozen IPC channel names for the StudyDesk 「研习案头」 home refactor.
- * Every channel is intended to be registered through the main-process
- * `trustedIpc` registrar as WORKBENCH_ONLY.
+ * Every channel is registered through the main-process `trustedIpc` registrar
+ * with an explicit workbench/module role policy.
  */
 export const DESK_IPC_CHANNELS = {
   snapshot: 'desk:snapshot',
+  listProjectSummaries: 'desk:list-project-summaries',
   pickLocal: 'desk:pick-local',
   listVaultVideos: 'desk:list-vault-videos',
   addBatch: 'desk:add-batch',
   updateItem: 'desk:update-item',
   hideItem: 'desk:hide-item',
+  moveItems: 'desk:move-items',
+  refreshTitle: 'desk:refresh-title',
   saveProject: 'desk:save-project',
   archiveProject: 'desk:archive-project',
   startDistill: 'desk:start-distill',
@@ -41,6 +44,7 @@ export const DESK_ERROR_CODES = {
   VALIDATION_FAILED: 'VALIDATION_FAILED',
   UNAUTHORIZED: 'UNAUTHORIZED',
   NOT_READY: 'NOT_READY',
+  YTDLP_MISSING: 'YTDLP_MISSING',
   INTERNAL_ERROR: 'INTERNAL_ERROR'
 } as const;
 
@@ -112,6 +116,7 @@ export interface StudyDeskItem {
   sourceUrl: string | null;
   localPath: string | null;
   vaultRelPath: string | null;
+  relativeDir: string | null;
   sha256: string | null;
   bytes: number | null;
   taskId: string | null;
@@ -129,6 +134,7 @@ export interface StudyDeskItem {
   /** Derived from linked task / distilled credential / verified note. */
   status: DeskItemStatus;
   linkedTaskStatus: DistillTaskStatus | null;
+  linkedTaskError: string | null;
   /** Todo checked or video confirmed by a verified finished note. */
   completed: boolean;
   /** Distilled but no verified note binding could be found. */
@@ -157,6 +163,13 @@ export interface StudyDeskSnapshot {
   warnings: string[];
 }
 
+/** Minimal read-only project metadata for project pickers, including archived names. */
+export interface DeskProjectSummary {
+  id: string;
+  name: string;
+  archivedAt: string | null;
+}
+
 export type DeskBatchEntryKind = 'auto' | 'todo' | 'web_video' | 'local_video' | 'vault_video';
 
 export interface DeskBatchEntryInput {
@@ -180,6 +193,7 @@ export interface DeskBatchAddInput {
   lines?: string[];
   /** `null` means 未归类. */
   projectId?: string | null;
+  newProjectName?: string | null;
   dueDate?: string | null;
   vaultVideoId?: string | null;
   vaultVideoIds?: string[];
@@ -226,6 +240,7 @@ export interface DeskBatchAddResult {
   invalid: number;
   needsVerification: number;
   details: DeskBatchAddDetail[];
+  createdProjectId?: string | null;
 }
 
 export interface DeskUpdateItemInput {
@@ -321,6 +336,7 @@ export interface DeskStartDistillTarget {
   sha256: string | null;
   bytes: number | null;
   /** Existing active/retryable task to reuse instead of creating a duplicate. */
+  relativeDir?: string | null;
   existingTaskId: string | null;
   activeTaskIds?: string[];
   retryable: boolean;
@@ -350,7 +366,7 @@ export type DeskItemActionResolution =
 /**
  * Main -> renderer notification channels for the home desk. These are one-way
  * events (never registered as request handlers), so they stay outside the
- * frozen eleven `DESK_IPC_CHANNELS` above.
+ * frozen `DESK_IPC_CHANNELS` above.
  */
 export const DESK_EVENT_CHANNELS = {
   changed: 'study-desk:changed',
@@ -383,11 +399,17 @@ export type DeskActionEvent =
  */
 export interface DeskHomeClient {
   getSnapshot(): Promise<StudyDeskSnapshot>;
-  pickLocal(): Promise<DeskPickLocalResult>;
+  listProjectSummaries(): Promise<DeskProjectSummary[]>;
+  pickLocal(options?: { mode?: 'files' | 'directory' }): Promise<DeskPickLocalResult>;
   listVaultVideos(): Promise<DeskVaultVideoListResult>;
   addBatch(input: DeskBatchAddInput): Promise<DeskBatchAddResult>;
   updateItem(input: DeskUpdateItemInput): Promise<DeskUpdateItemResult>;
   hideItem(itemId: string): Promise<DeskHideItemResult>;
+  moveItems(input: {
+    itemIds: string[];
+    projectId: string | null;
+  }): Promise<{ ok: true; moved: number } | DeskErrorResult>;
+  refreshTitle(input: { itemId: string }): Promise<{ ok: true; queued: boolean } | DeskErrorResult>;
   saveProject(input: DeskSaveProjectInput): Promise<DeskSaveProjectResult>;
   archiveProject(projectId: string): Promise<DeskArchiveProjectResult>;
   startDistill(itemId: string): Promise<DeskStartDistillResult>;
@@ -408,11 +430,17 @@ export interface DeskBridgeApi extends DeskHomeClient {
 export interface DeskWindowBridge {
   snapshot?: () => Promise<unknown> | unknown;
   getSnapshot?: () => Promise<unknown> | unknown;
-  pickLocal?: () => Promise<unknown> | unknown;
+  listProjectSummaries?: () => Promise<unknown> | unknown;
+  pickLocal?: (options?: { mode?: 'files' | 'directory' }) => Promise<unknown> | unknown;
   listVaultVideos?: () => Promise<unknown> | unknown;
   addBatch?: (input: DeskBatchAddInput) => Promise<unknown> | unknown;
   updateItem?: (input: DeskUpdateItemInput) => Promise<unknown> | unknown;
   hideItem?: (itemId: string) => Promise<unknown> | unknown;
+  moveItems?: (input: {
+    itemIds: string[];
+    projectId: string | null;
+  }) => Promise<unknown> | unknown;
+  refreshTitle?: (input: { itemId: string }) => Promise<unknown> | unknown;
   saveProject?: (input: DeskSaveProjectInput) => Promise<unknown> | unknown;
   archiveProject?: (projectId: string) => Promise<unknown> | unknown;
   startDistill?: (itemId: string) => Promise<unknown> | unknown;

@@ -104,6 +104,7 @@ const SCHEMA_SQL = `
     position INTEGER NOT NULL,
     snapshot_json TEXT NOT NULL,
     user_answer TEXT NOT NULL DEFAULT '',
+    flagged_for_issue INTEGER NOT NULL DEFAULT 0,
     excluded_options_json TEXT NOT NULL DEFAULT '[]',
     answer_images_json TEXT NOT NULL DEFAULT '[]',
     auto_verdict TEXT
@@ -377,6 +378,10 @@ const SCHEMA_SQL = `
 /** Idempotent schema migration + built-in quick tag seed. */
 export function initPracticeV3Schema(db: DatabaseSync, now: Date = new Date()): void {
   db.exec(SCHEMA_SQL);
+  const columns = db.prepare('PRAGMA table_info(practice_v3_paper_items)').all() as Array<{ name: string }>;
+  if (!columns.some((column) => column.name === 'flagged_for_issue')) {
+    db.exec('ALTER TABLE practice_v3_paper_items ADD COLUMN flagged_for_issue INTEGER NOT NULL DEFAULT 0');
+  }
   seedPracticeV3DefaultTags(db, now);
 }
 

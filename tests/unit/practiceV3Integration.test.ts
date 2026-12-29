@@ -181,13 +181,13 @@ describe('Practice V3 real end-to-end integration (service + HTTP router + MCP)'
       args: Record<string, unknown> = {}
     ): Promise<Record<string, unknown>> => parseToolData(await callMcp(name, args));
 
-    // MCP registration: 26 pre-existing tools + 14 practice tools = 40.
+    // MCP registration: 26 core tools + 14 practice tools + 6 desk tools = 46.
     const toolList = (await handleRequest(
       { jsonrpc: '2.0', id: 2, method: 'tools/list' },
       mcpTools
     )) as { result: { tools: Array<{ name: string; annotations?: Record<string, boolean> }> } };
     const toolNames = toolList.result.tools.map((tool) => tool.name);
-    expect(toolNames).toHaveLength(40);
+    expect(toolNames).toHaveLength(46);
     for (const required of [
       'practice_overview',
       'practice_upload_image',

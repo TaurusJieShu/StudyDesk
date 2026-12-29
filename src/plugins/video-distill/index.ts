@@ -21,6 +21,7 @@ export function createVideoDistillPlugin(
   options: VideoDistillServiceOptions = {}
 ): VideoDistillPlugin {
   const impl = new VideoDistillServiceImpl(options);
+  let kernelCtx: PluginKernelContext | null = null;
 
   return {
     manifest: {
@@ -37,13 +38,26 @@ export function createVideoDistillPlugin(
       ]
     },
     service: impl,
-    init(kernelCtx: PluginKernelContext) {
-      impl.setContext(kernelCtx);
-      kernelCtx.routes.registerRoute('video-distill', createVideoDistillRoutes(impl, kernelCtx));
-      kernelCtx.log('plugin-init', { id: 'video-distill' });
+    init(context: PluginKernelContext) {
+      kernelCtx = context;
+      impl.setContext(context);
+      context.routes.registerRoute('video-distill', createVideoDistillRoutes(impl, context));
+      context.log('plugin-init', { id: 'video-distill' });
+    },
+    start() {
+      // Item 301: re-label orphaned `preparing` tasks that outlived the last
+      // process so the queue can show「已暂停」/continue instead of a fake run.
+      try {
+        impl.recoverInterruptedTasksOnStartup();
+      } catch (error) {
+        kernelCtx?.log('video-distill-startup-recover-error', {
+          message: error instanceof Error ? error.message : String(error)
+        });
+      }
     },
     stop() {
       impl.clearAutoCapture();
+      kernelCtx?.events.emit('tasks:changed', {});
     },
     dispose() {
       return impl.dispose();

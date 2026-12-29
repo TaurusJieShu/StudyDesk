@@ -14,8 +14,12 @@ export const VPM_PACK_TOOL_NAMES = [
   'report_issue',
   'list_issues',
   'update_issue',
-  'export_review_bundle'
+  'export_review_bundle',
+  'mark_frame_feedback',
+  'get_frame_feedback'
 ];
+
+export const FRAME_FEEDBACK_TOOL_NAMES = ['mark_frame_feedback', 'get_frame_feedback'];
 
 export const KB_TOOL_NAMES = ['search_knowledge_base'];
 
@@ -139,7 +143,7 @@ export function createVpmPackTools({ apiUrl, token, fetchImpl = fetch }) {
     {
       name: 'get_manifest',
       description:
-        '读取单个 pack 的完整材料清单：pack/video/duration_s/source_id/created/updated(Unix 秒)/state/counts/asr/files，以及本服务必须如实暴露的 coverage 与 limitations；该课存在用户前台随堂稿时同时返回 foreground_note（仅本工具返回正文，list_packs 不会）。请先看 state、asr.ok/reason（local/remote/srt/mixed/none）、coverage.transcript、coverage.frames 再判断能写多少。',
+        '读取单个 pack 的完整材料清单：pack/video/duration_s/source_id/created/updated(Unix 秒)/state/counts/asr/files，以及本服务必须如实暴露的 coverage 与 limitations；同字节重复图片按 exact_image_groups 给出 card_id 分组。该课存在用户前台随堂稿时同时返回 foreground_note（仅本工具返回正文，list_packs 不会）。请先看 state、asr.ok/reason（local/remote/srt/mixed/none）、coverage.transcript、coverage.frames 再判断能写多少。',
       inputSchema: {
         type: 'object',
         properties: { pack: PACK_PARAM },
@@ -149,7 +153,7 @@ export function createVpmPackTools({ apiUrl, token, fetchImpl = fetch }) {
     {
       name: 'list_scenes',
       description:
-        '列出采样帧及最近邻覆盖分区，返回 {"scenes":[{index,t0,t1,mmss,preview,sampled_at,sampled,card_id,track,frame_origin,note}]}。这是采样帧，不是语义章节或完整知识点列表；track/frame_origin 区分 user 手动框选与自动蒸馏（distill）。preview 只是包内相对路径，请用 get_frame_at(t=sampled_at, card_id=...) 取真图；同一时刻有多张图时应按 scene_index 或 card_id 分别取回。',
+        '列出采样帧及最近邻覆盖分区，返回 {"scenes":[{index,t0,t1,mmss,preview,sampled_at,sampled,card_id,track,frame_origin,note}]}。这是采样帧，不是语义章节或完整知识点列表；track/frame_origin 区分 user 手动框选与自动蒸馏（distill）。preview 只是包内相对路径，请用 get_frame_at(t=sampled_at, card_id=...) 取真图；同一时刻有多张图时应按 scene_index 或 card_id 分别取回。user_frame_value 是用户在主库的有用/废标记；仅当开启本机样本库且该帧已有反馈样本时，scene 额外带只读 frame_value 与 label_kind，两者可与 user_frame_value 不同且互不覆盖；关闭时不附样本字段也不读取反馈库。',
       inputSchema: {
         type: 'object',
         properties: { pack: PACK_PARAM },
@@ -422,6 +426,104 @@ export function createVpmPackTools({ apiUrl, token, fetchImpl = fetch }) {
         },
         required: ['pack'],
         additionalProperties: false
+      }
+    },
+    {
+      name: 'mark_frame_feedback',
+      description:
+        '在读取视频素材进行蒸馏时，顺手批量标记该素材包中哪些帧是不必要的冗余帧（如纯人脸、仅滚动字幕、重复帧、糊帧）或有用关键帧，仅写入本机样本库用于后续训练，不删除原帧。每次最多 200 帧；每条用 card_id（list_scenes 返回）/ scene_index（0-based）/ t（秒，匹配 pack 内最近帧，容差 ≤ 2s）三选一定位；verdict 取 unnecessary 或 useful，reason 可选枚举（talking_head / subtitle_only / duplicate / blurry / off_topic / key_content / other，不存任意自由文本以防隐私泄露）；duplicate_of 可选，填同 pack 内代表帧 card_id（≤128 字符、不能指向自身），仅原样记录，不做 pHash/Δ 阈值或自动聚类。人类真实标注（deleted_frame / note_cited / evidence_used / manual_capture）永远优先，已有此类标注的帧返回 outcome=preserved_human_label 不覆盖；未找到的帧记 outcome=not_found 不影响整批。仅在用户已开启本机样本库（frameFeedbackEnabled）时出现在 tools/list；关闭时直接调用返回 {ok:true, enabled:false, recorded:0, skippedDisabled, results:[], hint} 且零磁盘写入；演示模式强制不落盘。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          pack: {
+            type: 'string',
+            description: 'list_packs 返回的 32 位小写十六进制 pack ID（必填）'
+          },
+          items: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 200,
+            description: '批量标记列表（1–200 帧）',
+            items: {
+              type: 'object',
+              properties: {
+                card_id: {
+                  type: 'string',
+                  minLength: 1,
+                  description: '可选：list_scenes 返回的 card_id（与 scene_index / t 三选一）'
+                },
+                scene_index: {
+                  type: 'integer',
+                  minimum: 0,
+                  description:
+                    '可选：list_scenes 返回的 0-based scene index（与 card_id / t 三选一）'
+                },
+                t: {
+                  type: 'number',
+                  minimum: 0,
+                  description: '可选：时间戳秒，匹配该 pack 内最近采样帧（容差 ≤ 2s）'
+                },
+                verdict: {
+                  type: 'string',
+                  enum: ['unnecessary', 'useful'],
+                  description: 'unnecessary=不必要的冗余帧（label=0），useful=有用关键帧（label=1）'
+                },
+                reason: {
+                  type: 'string',
+                  enum: [
+                    'talking_head',
+                    'subtitle_only',
+                    'duplicate',
+                    'blurry',
+                    'off_topic',
+                    'key_content',
+                    'other'
+                  ],
+                  description: '可选简短原因枚举（严格白名单，不接受自由文本）'
+                },
+                duplicate_of: {
+                  type: 'string',
+                  minLength: 1,
+                  maxLength: 128,
+                  description:
+                    '可选：同 pack 内代表帧 card_id（不能指向自身）；仅轻量原样记录，不做 pHash/Δ 阈值或聚类'
+                }
+              },
+              required: ['verdict'],
+              additionalProperties: false
+            }
+          }
+        },
+        required: ['pack', 'items'],
+        additionalProperties: false
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false
+      }
+    },
+    {
+      name: 'get_frame_feedback',
+      description:
+        '只读回读该 pack 在本机反馈样本库中的标注汇总与逐帧条目：返回 {ok,enabled,pack,summary:{total,humanUseful,humanDeleted,agentUseful,agentUnnecessary,labelKinds},items:[{card_id,frame_value:"useful"|"unnecessary",label_kind,marked_by:"human"|"agent",reason,duplicate_of,updated_at}]}。本工具只在开启本机样本库（frameFeedbackEnabled）时出现在 tools/list；关闭时直接调用返回 {ok:true,enabled:false,total:0,items:[],hint} 且不创建/打开 feedback.sqlite。反馈库尚未创建或该 pack 无标注时优雅返回空 items，不写盘。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          pack: {
+            type: 'string',
+            description: 'list_packs 返回的 32 位小写十六进制 pack ID（必填）'
+          }
+        },
+        required: ['pack'],
+        additionalProperties: false
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false
       }
     },
     {

@@ -2,7 +2,13 @@ import type { AsrProvider } from '../shared/settings';
 import type http from 'node:http';
 import type { CardRecord } from '../entities/card/model';
 import type {
+  ReplaceAutoVisualInput,
+  ReplaceAutoVisualOptions,
+  ReplaceAutoVisualResult
+} from '../entities/store/studyStore';
+import type {
   CardWithMeta,
+  AutoVisualCardMeta,
   SaveCardInput,
   SaveCardResult,
   TranscriptMetaInput
@@ -51,6 +57,13 @@ export interface CardStoreLike {
   archiveCard?(day: string, id: string): boolean;
   findCardByOperationId?(operationId: string): { cardId: string; anchor: string } | null;
   listCardsByTaskId?(taskId: string): CardRecord[];
+  readAutoFrameMeta?(cardId: string): string | null;
+  listAutoVisualCardsForTask?(taskId: string): AutoVisualCardMeta[];
+  replaceAutoVisual?(
+    input: ReplaceAutoVisualInput,
+    victimCardId: string,
+    options?: ReplaceAutoVisualOptions
+  ): ReplaceAutoVisualResult;
   setCardTaskId?(day: string, id: string, taskId: string): void;
   normalizeAudioRelPath?(rawPath: string): string | null;
   setTranscriptStatus?(
@@ -91,11 +104,16 @@ export interface CreateTaskRecordInput {
   failedAudioChunks?: number;
   asrProvider?: string;
   audioChunkCount?: number;
+  /** Durable capture origin (e.g. `web-auto-capture`). */
+  source?: string;
   frameLimitReached?: boolean;
   aiDraftPath?: string | null;
   aiDraftModel?: string | null;
   aiDraftAt?: string | null;
   draftGenerationSeq?: number;
+  projectId?: string | null;
+  archivedAt?: string | null;
+  interruptedAt?: string | null;
   error?: string | null;
 }
 
@@ -107,6 +125,8 @@ export interface TaskStoreLike {
   listTasks(filter?: { status?: DistillTask['status']; kind?: DistillTaskKind }): DistillTask[];
   updateTask(input: UpdateDistillTaskInput): DistillTask | null;
   deleteTask(id: string): boolean;
+  assignTasksProject?(taskIds: string[], projectId: string | null): number;
+  setTasksArchived?(taskIds: string[], archived: boolean): number;
   /** Persist a published finished-note credential before task completion. */
   recordPublishedDistillNote?(input: {
     taskId: string;
@@ -192,6 +212,10 @@ export interface StudyDeskPlugin {
 
 export interface CapturedCourseFrame {
   png: Buffer;
+  /** Optional pre-resized structural probe (~160×90) to avoid a second full decode. */
+  gray?: Uint8Array | null;
+  grayWidth?: number;
+  grayHeight?: number;
   anchorSeconds: number;
   durationSeconds: number | null;
   title: string;
@@ -266,6 +290,15 @@ export interface VideoDistillServiceApi {
     gapEndSeconds: number;
     captureFrame?: () => Promise<CapturedCourseFrame | null>;
   }): Promise<GapBackfillStartResult>;
+  /** Item 301: re-label orphaned preparing tasks after a restart/hot reload. */
+  recoverInterruptedTasksOnStartup?(): {
+    pausedWebAuto: number;
+    failedOffline: number;
+  };
+  /** Item 301: seal an interrupted preparation without more recording. */
+  finishInterruptedPreparation?(taskId: string): Promise<DistillTaskActionResult>;
+  /** Item 301: persist live counters before a window close / quit. */
+  pauseActiveSessionForWindowClose?(): void;
 }
 
 export interface VideoDistillPlugin extends StudyDeskPlugin {

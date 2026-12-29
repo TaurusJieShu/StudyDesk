@@ -270,7 +270,7 @@ export const PRACTICE_MCP_TOOLS = Object.freeze([
         operation_id: {
           type: 'string',
           minLength: 1,
-          maxLength: 200,
+          maxLength: 128,
           description: '幂等操作 ID；重试同一批写入时复用'
         }
       },
@@ -395,7 +395,7 @@ export const PRACTICE_MCP_TOOLS = Object.freeze([
         operation_id: {
           type: 'string',
           minLength: 1,
-          maxLength: 200,
+          maxLength: 128,
           description: '幂等操作 ID'
         }
       },
@@ -438,7 +438,7 @@ export const PRACTICE_MCP_TOOLS = Object.freeze([
         operation_id: {
           type: 'string',
           minLength: 1,
-          maxLength: 200,
+          maxLength: 128,
           description: '幂等操作 ID'
         }
       },
@@ -458,6 +458,8 @@ export const PRACTICE_MCP_TOOLS = Object.freeze([
         subject: { type: 'string', description: '科目' },
         tag: { type: 'string', description: '灵活标签（key 或 label）' },
         paper_id: idProperty('按试卷过滤'),
+        question_id: idProperty('按题目过滤'),
+        has_note: { type: 'boolean', description: '是否含批注' },
         page: { type: 'integer', minimum: 1, description: '页码，从 1 开始' },
         page_size: { type: 'integer', minimum: 1, maximum: 200, description: '每页条数（1–200）' }
       },
@@ -509,7 +511,7 @@ export const PRACTICE_MCP_TOOLS = Object.freeze([
         operation_id: {
           type: 'string',
           minLength: 1,
-          maxLength: 200,
+          maxLength: 128,
           description: '幂等操作 ID'
         }
       },
@@ -523,7 +525,7 @@ export const PRACTICE_MCP_TOOLS = Object.freeze([
       '纯只读读取心流黑板（GET /api/practice/v3/blackboard）：返回当前批次列表与卡片顺序，卡片含题面/选项、我的作答、最新回复、答案与 compare_note 易混对照要点。读取不会写库。\nEnglish: Read-only snapshot of blackboard batches and ordered cards with compare notes.',
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: { batch_id: idProperty('指定批次') },
       additionalProperties: false
     },
     annotations: toolAnnotations(true, true, false)
@@ -589,7 +591,7 @@ export const PRACTICE_MCP_TOOLS = Object.freeze([
         operation_id: {
           type: 'string',
           minLength: 1,
-          maxLength: 200,
+          maxLength: 128,
           description: '幂等操作 ID'
         }
       },
@@ -668,7 +670,7 @@ export const PRACTICE_MCP_TOOLS = Object.freeze([
         operation_id: {
           type: 'string',
           minLength: 1,
-          maxLength: 200,
+          maxLength: 128,
           description: '幂等操作 ID'
         }
       },
@@ -1045,7 +1047,7 @@ function parseBlackboardCards(rawCards, { required, minItems = 0 }) {
     }
     const position =
       raw.position === undefined || raw.position === null
-        ? index + 1
+        ? undefined
         : normalizeInteger(raw.position, `${label}.position`, { min: 0 });
     const compareNote = normalizeOptionalString(raw.compare_note, `${label}.compare_note`, {
       maxLength: 2000,
@@ -1054,7 +1056,7 @@ function parseBlackboardCards(rawCards, { required, minItems = 0 }) {
     return {
       ...(issueId !== undefined ? { issueId } : {}),
       ...(questionId !== undefined ? { questionId } : {}),
-      position,
+      ...(position !== undefined ? { position } : {}),
       ...(compareNote ? { compareNote } : {}),
       pinnedBy: 'agent'
     };
@@ -1157,7 +1159,7 @@ async function dispatchPracticeTool(name, args, requestJson) {
     }
     const dryRun = normalizeOptionalBoolean(args.dry_run, 'dry_run');
     const operationId = normalizeOptionalString(args.operation_id, 'operation_id', {
-      maxLength: 200
+      maxLength: 128
     });
     const questions = args.questions.map((item, index) => normalizeQuestionItem(item, index));
     return requestJson('POST', `${API_PREFIX}/questions/save`, {
@@ -1233,7 +1235,7 @@ async function dispatchPracticeTool(name, args, requestJson) {
     const paperId = normalizeIdValue(args.paper_id, 'paper_id');
     const includeAnswers = normalizeOptionalBoolean(args.include_answers, 'include_answers');
     const route = appendQuery(`${API_PREFIX}/papers/${encodeURIComponent(String(paperId))}`, [
-      ['includeAnswers', includeAnswers === true ? '1' : undefined]
+      ['includeAnswers', includeAnswers === undefined ? undefined : includeAnswers ? '1' : '0']
     ]);
     return requestJson('GET', route);
   }
@@ -1277,7 +1279,7 @@ async function dispatchPracticeTool(name, args, requestJson) {
       };
     });
     const operationId = normalizeOptionalString(args.operation_id, 'operation_id', {
-      maxLength: 200
+      maxLength: 128
     });
     return requestJson(
       'POST',
@@ -1311,7 +1313,7 @@ async function dispatchPracticeTool(name, args, requestJson) {
       throw new Error('operator 仅允许 agent 或 user');
     }
     const operationId = normalizeOptionalString(args.operation_id, 'operation_id', {
-      maxLength: 200
+      maxLength: 128
     });
     return requestJson(
       'POST',
@@ -1344,6 +1346,8 @@ async function dispatchPracticeTool(name, args, requestJson) {
           ? undefined
           : normalizeIdValue(args.paper_id, 'paper_id')
       ],
+      ['questionId', args.question_id == null ? undefined : normalizeIdValue(args.question_id, 'question_id')],
+      ['hasNote', args.has_note == null ? undefined : normalizeOptionalBoolean(args.has_note, 'has_note') ? '1' : '0'],
       ['page', page],
       ['pageSize', pageSize]
     ]);
@@ -1352,7 +1356,7 @@ async function dispatchPracticeTool(name, args, requestJson) {
 
   if (name === 'practice_manage_issue') {
     const operationId = normalizeOptionalString(args.operation_id, 'operation_id', {
-      maxLength: 200
+      maxLength: 128
     });
     const hasIssueId = args.issue_id !== undefined && args.issue_id !== null;
     if (hasIssueId) {
@@ -1423,7 +1427,8 @@ async function dispatchPracticeTool(name, args, requestJson) {
   }
 
   if (name === 'practice_get_blackboard') {
-    return requestJson('GET', `${API_PREFIX}/blackboard`);
+    const batchId = args.batch_id == null ? undefined : normalizeIdValue(args.batch_id, 'batch_id');
+    return requestJson('GET', appendQuery(`${API_PREFIX}/blackboard`, [['batchId', batchId]]));
   }
 
   if (name === 'practice_manage_blackboard') {
@@ -1432,7 +1437,7 @@ async function dispatchPracticeTool(name, args, requestJson) {
       throw new Error(`action 仅允许 ${BLACKBOARD_ACTIONS.join(' / ')}`);
     }
     const operationId = normalizeOptionalString(args.operation_id, 'operation_id', {
-      maxLength: 200
+      maxLength: 128
     });
     const expectedVersion = normalizeOptionalInteger(args.expected_version, 'expected_version', {
       min: 1
@@ -1462,25 +1467,15 @@ async function dispatchPracticeTool(name, args, requestJson) {
         max: 1000000
       });
       const cards = parseBlackboardCards(args.cards, { required: false, minItems: 0 });
-      const created = await requestJson('POST', `${API_PREFIX}/blackboard/manage`, {
+      return requestJson('POST', `${API_PREFIX}/blackboard/manage`, {
         action,
         title,
         ...(summary !== undefined ? { summary } : {}),
         ...(category !== undefined ? { category } : {}),
         ...(sortOrder !== undefined ? { sortOrder } : {}),
+        ...(cards?.length ? { items: cards } : {}),
         createdBy: 'agent',
         ...opSuffix
-      });
-      if (!cards || cards.length === 0) return created;
-      const createdBatchId = isPlainObject(created?.batch) ? created.batch.id : undefined;
-      if (typeof createdBatchId !== 'string' || !createdBatchId) {
-        throw new Error('创建黑板批次未返回 batch.id，无法贴入卡片');
-      }
-      return requestJson('POST', `${API_PREFIX}/blackboard/manage`, {
-        action: 'pin',
-        batchId: createdBatchId,
-        items: cards,
-        ...(operationId ? { operationId: `${operationId}:pin` } : {})
       });
     }
     const batchId = normalizeIdValue(args.batch_id, 'batch_id');
@@ -1590,7 +1585,7 @@ async function dispatchPracticeTool(name, args, requestJson) {
       throw new Error(`action 仅允许 ${ORGANIZATION_ACTIONS.join(' / ')}`);
     }
     const operationId = normalizeOptionalString(args.operation_id, 'operation_id', {
-      maxLength: 200
+      maxLength: 128
     });
     const opSuffix = operationId ? { operationId } : {};
     if (action === 'list_tags') {
@@ -1633,7 +1628,7 @@ async function dispatchPracticeTool(name, args, requestJson) {
         ...(tagId !== undefined ? { id: tagId } : {}),
         ...(key !== undefined ? { key } : {}),
         ...(label !== undefined ? { label } : {}),
-        ...(color !== undefined ? { color } : {}),
+        ...(color ? { color } : {}),
         ...(shortcut !== undefined ? { shortcut } : {}),
         ...(archived !== undefined ? { archived } : {}),
         ...opSuffix

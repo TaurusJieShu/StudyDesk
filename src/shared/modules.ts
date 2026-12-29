@@ -131,7 +131,7 @@ export const CORE_MODULES: readonly ModuleDescriptor[] = [
   },
   {
     id: 'tasks',
-    label: '待蒸馏',
+    label: '蒸馏池',
     shortLabel: '蒸馏池',
     description: '后台自动蒸馏队列、离线 ASR 提交、本地视频与链接拆分',
     detachable: true,

@@ -7,7 +7,8 @@ import type { AppState, DistillTask, DistillTaskActionResult } from '../../src/s
 import type { TaskFramePreview, TaskMaterialSnapshot } from '../../src/shared/taskInspector';
 import {
   DistillQueueModule,
-  mergeRemainingLocalPaths
+  mergeRemainingLocalPaths,
+  withTaskThumbWidth
 } from '../../src/renderer/src/modules/DistillQueueModule';
 import {
   useStudyDesk,
@@ -633,6 +634,7 @@ function pressKey(
   for (const handler of [...keyHandlers].reverse()) {
     if (handler.type !== 'keydown') continue;
     let prevented = false;
+    let stopped = false;
     handler.listener({
       key,
       isComposing: false,
@@ -641,9 +643,11 @@ function pressKey(
       preventDefault: () => {
         prevented = true;
       },
-      stopPropagation: () => undefined
+      stopPropagation: () => undefined,
+      stopImmediatePropagation: () => { stopped = true; }
     } as unknown as KeyboardEvent);
     void prevented;
+    if (stopped) break;
   }
 }
 
@@ -901,6 +905,51 @@ describe('#247 rendered gallery: 299 frames, lightbox cross-window, deletion, ad
     harness.unmount();
   });
 
+  it('marks a selection and undoes mixed values, then opens the lightbox menu', async () => {
+    const frames = makeFrames(3);
+    frames[0]!.userFrameValue = 'useful';
+    frames[1]!.userFrameValue = 'unnecessary';
+    const values = new Map<string, 'useful' | 'unnecessary' | null>([['card-1', 'useful'], ['card-2', 'unnecessary']]);
+    const setFrameValues = vi.fn(async ({ changes }: { changes: Array<{ cardId: string; value: 'useful' | 'unnecessary' | null }> }) => ({
+      ok: true, changed: changes.flatMap(({ cardId, value }) => {
+        const before = values.get(cardId) ?? null;
+        values.set(cardId, value);
+        return before === value ? [] : [{ cardId, before, after: value }];
+      })
+    }));
+    Object.assign(fakeWindowTarget, { studydesk: { tasks: { setFrameValues } } });
+    const { harness } = setupDrawer(frames);
+    click(findByTestId(harness.root(), 'toggle-select-dot-card-1')!);
+    const third = findByTestId(harness.root(), 'select-frame-card-3')!;
+    (third.props.onChange as (event: unknown) => void)({ nativeEvent: { shiftKey: false } });
+    const buttons = () => findAll(harness.root(), (n) => n.type === 'button');
+    click(buttons().find((n) => textOf(n.children) === '标记')!);
+    const markItems = () => findAll(findAll(harness.root(), (n) => n.props.className === 'frame-mark-menu'), (n) => n.props.role === 'menuitem');
+    expect(markItems()).toHaveLength(3);
+    click(buttons().find((n) => n.props.role === 'menuitem' && textOf(n.children).includes('标为废帧'))!);
+    await flushPromises();
+    expect(values.get('card-1')).toBe('unnecessary');
+    expect(values.get('card-3')).toBe('unnecessary');
+    expect(textOf(harness.root())).toContain('已标为废帧 2 张');
+    click(buttons().find((n) => textOf(n.children) === '撤销')!);
+    await flushPromises();
+    expect(values.get('card-1')).toBe('useful');
+    expect(values.get('card-3')).toBeNull();
+    expect(setFrameValues).toHaveBeenCalledTimes(2);
+    click(findByTestId(harness.root(), 'toggle-gallery-multi-select')!);
+    const card = findAllByTestId(harness.root(), 'gallery-frame-card')[0]!;
+    click(findAll([card], (n) => n.props.className === 'material-frame-thumb-btn')[0]!);
+    expect(findByTestId(harness.root(), 'material-lightbox')).toBeDefined();
+    click(buttons().find((n) => textOf(n.children) === '标记')!);
+    const items = markItems();
+    expect(items).toHaveLength(3);
+    expect(textOf(items[0]!.children)).toContain('✓');
+    pressKey('Escape');
+    expect(findByTestId(harness.root(), 'material-lightbox')).toBeDefined();
+    expect(markItems()).toHaveLength(0);
+    harness.unmount();
+  });
+
   it('falls back windowStart automatically after deleting tail-page frames via refreshed snapshot', async () => {
     let frames = makeFrames(291);
     const onDeleteFrame = vi.fn(async (_taskId: string, cardId: string) => {
@@ -933,7 +982,7 @@ describe('#247 rendered gallery: 299 frames, lightbox cross-window, deletion, ad
     const card = findAllByTestId(harness.root(), 'gallery-frame-card')[0]!;
     const trashBtn = findAll(
       [card],
-      (n) => n.type === 'button' && n.props.title === '移除这张废帧（不影响视频原文件）'
+      (n) => n.type === 'button' && n.props.title === '从素材中删除这张画面'
     )[0]!;
     click(trashBtn);
     expect(findByTestId(harness.root(), 'delete-popover-card-291')).toBeDefined();
@@ -1343,7 +1392,8 @@ describe('#251 honest offline ASR toasts and post-ASR inspector refresh', () => 
       makeQueueProps({ onInspectTask, onRunOfflineAsr })
     );
 
-    click(findByTestId(harness.root(), 'btn-inspect-task')!);
+    click(findByTestId(harness.root(), 'task-overflow-btn')!);
+    click(findByTestId(harness.root(), 'menu-inspect-task')!);
     await flushPromises();
     harness.flush();
     expect(onInspectTask).toHaveBeenCalledTimes(1);
@@ -1428,6 +1478,7 @@ describe('#249 subview switching and fixed modal overlays', () => {
   it('opens AI draft preview as fixed modal overlay without touching queue flow', async () => {
     const harness = mountComponent(DistillQueueModule, makeQueueProps());
     const initialFlow = flowChildTypes(harness.root());
+    click(findByTestId(harness.root(), 'task-overflow-btn')!);
     click(findByTestId(harness.root(), 'btn-task-ai-draft')!);
     await flushPromises();
     harness.flush();
@@ -1475,7 +1526,8 @@ describe('#249 subview switching and fixed modal overlays', () => {
     );
 
     // Click 查看素材 -> full subview, queue unmounted, zero top-inserted panel.
-    click(findByTestId(harness.root(), 'btn-inspect-task')!);
+    click(findByTestId(harness.root(), 'task-overflow-btn')!);
+    click(findByTestId(harness.root(), 'menu-inspect-task')!);
     expect(findByTestId(harness.root(), 'distill-task-list')).toBeUndefined();
     const inspectorSection = findAll(
       harness.root(),
@@ -1498,7 +1550,8 @@ describe('#249 subview switching and fixed modal overlays', () => {
     expect(readyTabAfter.props['aria-selected']).toBe(true);
 
     // Enter again and press Esc (no lightbox) -> returns to queue.
-    click(findByTestId(harness.root(), 'btn-inspect-task')!);
+    click(findByTestId(harness.root(), 'task-overflow-btn')!);
+    click(findByTestId(harness.root(), 'menu-inspect-task')!);
     await flushPromises();
     harness.flush();
     expect(findByTestId(harness.root(), 'task-material-drawer')).toBeDefined();
@@ -1642,5 +1695,246 @@ describe('#247 / #249 / #242 distill-subview.css rules', () => {
     expect(css).toMatch(/\.distill-module \.fixed-size-btn[\s\S]*?\{[^}]*display:\s*inline-grid/);
     expect(css).toContain('grid-area: stack');
     expect(moduleSource).toContain("import '../styles/distill-subview.css'");
+  });
+});
+
+describe('direct material interactions', () => {
+  const setupDrawer = (frames: ReturnType<typeof makeFrames>) => ({ harness: mountComponent(TaskMaterialDrawer, { open: true, loading: false, runningAsr: false, snapshot: makeSnapshot(frames), coverage: null, onClose: () => undefined, onDeleteFrame: async () => true }) });
+  it('selects an image in multi-select mode and opens it normally outside that mode', () => {
+    const { harness } = setupDrawer(makeFrames(3));
+    const thumb = () => findAll(harness.root(), (n) => n.type === 'button' && n.props.className === 'material-frame-thumb-btn')[0]!;
+    click(findByTestId(harness.root(), 'toggle-gallery-multi-select')!);
+    click(thumb());
+    expect(findByTestId(harness.root(), 'select-frame-card-1')?.props.checked).toBe(true);
+    expect(findByTestId(harness.root(), 'material-lightbox')).toBeUndefined();
+    click(thumb());
+    expect(findByTestId(harness.root(), 'select-frame-card-1')?.props.checked).toBe(false);
+    click(findByTestId(harness.root(), 'toggle-gallery-multi-select')!);
+    click(thumb());
+    expect(findByTestId(harness.root(), 'material-lightbox')).toBeDefined();
+    harness.unmount();
+  });
+  it('places add-frame inside the overflow menu', () => {
+    const { harness } = setupDrawer(makeFrames(1));
+    const menu = findByTestId(harness.root(), 'inspector-overflow-menu')!;
+    expect(findByTestId(menu.children, 'open-add-frame')).toBeDefined();
+    expect(findByTestId(harness.root(), 'gallery-toolbar')).toBeUndefined();
+    harness.unmount();
+  });
+  it('opens the web source inside the workbench from the header', async () => {
+    const onOpenCourse = vi.fn(async () => true);
+    const onOpenWebSource = vi.fn(async () => ({ ok: true, timestampApplied: false, platform: 'generic' as const }));
+    const harness = mountComponent(TaskMaterialDrawer, { open: true, loading: false, runningAsr: false, snapshot: makeSnapshot(makeFrames(1), { webJumpSupported: true }), coverage: null, onClose: () => undefined, onOpenCourse, onOpenWebSource });
+    click(findByTestId(harness.root(), 'inspector-open-web')!);
+    await flushPromises();
+    expect(onOpenCourse).toHaveBeenCalledWith('https://example.test/video', null);
+    expect(onOpenWebSource).not.toHaveBeenCalled();
+    const head = findAll(harness.root(), (node) => node.props.className === 'material-inspector-head-actions')[0]!;
+    const direct = head.children.filter((node) => node.kind === 'host') as HostNode[];
+    expect(direct).toHaveLength(3);
+    const refresh = findByTestId(head.children, 'inspector-refresh')!;
+    expect(refresh.props.title).toBe('刷新快照');
+    expect(refresh.props['aria-label']).toBe('刷新快照');
+    expect(textOf(refresh.children)).toBe('');
+    expect(findByTestId(findByTestId(head.children, 'inspector-overflow-menu')!.children, 'open-add-frame')).toBeDefined();
+    harness.unmount();
+  });
+  it('opens task materials when the queue title is clicked', async () => {
+    const onInspectTask = vi.fn(async (taskId: string) => makeSnapshot(makeFrames(1), { taskId }));
+    const harness = mountComponent(DistillQueueModule, makeQueueProps({ state: makeAppState([makeTask('title')]), onInspectTask }));
+    const title = findAll(harness.root(), (n) => n.props.className === 'task-title-link')[0]!;
+    click(title);
+    await flushPromises();
+    expect(onInspectTask).toHaveBeenCalledWith('title');
+    harness.unmount();
+  });
+});
+
+describe('queue grouping, search, pagination and 360px thumbnails', () => {
+  it('groups a ≥2-task series, keeps history collapsed, caps rows at 12 and expands by 24', async () => {
+    const seriesTasks = Array.from({ length: 30 }, (_, index) =>
+      makeTask(`series-${index}`, {
+        title: `【动手学深度学习v2】第 ${index + 1} 讲`,
+        status: index < 20 ? 'ready_for_agent' : 'distilled'
+      })
+    );
+    const historyTasks = [
+      makeTask('history-done', { title: '独立已完成任务', status: 'distilled' }),
+      makeTask('history-cancelled', { title: '独立已取消任务', status: 'cancelled' })
+    ];
+    const onFetchTaskThumbs = vi.fn(async () => ({}));
+    const harness = mountComponent(
+      DistillQueueModule,
+      makeQueueProps({
+        state: makeAppState([...seriesTasks, ...historyTasks]),
+        onFetchTaskThumbs
+      })
+    );
+    await flushPromises();
+    harness.flush();
+
+    const groups = findAllByTestId(harness.root(), 'task-group');
+    const toggles = findAllByTestId(harness.root(), 'task-group-toggle');
+    expect(groups).toHaveLength(2);
+    expect(toggles[0]?.props['aria-expanded']).toBe(true);
+    expect(textOf(toggles[0]?.children ?? [])).toContain('【动手学深度学习v2】');
+    expect(textOf(toggles[0]?.children ?? [])).toContain('10/30');
+    expect(toggles[1]?.props['aria-expanded']).toBe(false);
+    expect(textOf(toggles[1]?.children ?? [])).toContain('已完成 / 其他');
+    expect(textOf(toggles[1]?.children ?? [])).toContain('1/2');
+
+    const firstList = findByTestId(harness.root(), 'distill-task-list')!;
+    expect(findAll(firstList.children, (node) => node.type === 'li')).toHaveLength(12);
+    expect(onFetchTaskThumbs).toHaveBeenCalledWith(
+      seriesTasks.slice(0, 12).map((task) => task.id),
+      5
+    );
+    const expand = findByTestId(harness.root(), 'task-group-expand')!;
+    expect(textOf(expand.children)).toContain('展开其余 18 条');
+
+    click(expand);
+    harness.flush();
+    await flushPromises();
+    harness.flush();
+    expect(
+      findAll(
+        findByTestId(harness.root(), 'distill-task-list')!.children,
+        (node) => node.type === 'li'
+      )
+    ).toHaveLength(30);
+    expect(findByTestId(harness.root(), 'task-group-expand')).toBeUndefined();
+
+    click(findAllByTestId(harness.root(), 'task-group-toggle')[1]!);
+    harness.flush();
+    const expandedLists = findAllByTestId(harness.root(), 'distill-task-list');
+    expect(expandedLists).toHaveLength(2);
+    expect(findAll(expandedLists[1]!.children, (node) => node.type === 'li')).toHaveLength(2);
+    harness.unmount();
+  });
+
+  it('requests 360px asset thumbnails with lazy async fixed dimensions', async () => {
+    const thumbs = [
+      {
+        cardId: 'card-1',
+        anchorSeconds: 12,
+        anchorLabel: '0:12',
+        imageUrl: 'studydesk-asset://vault/assets/frame%201.jpg?v=4',
+        sourceLabel: '后台自动截图'
+      }
+    ];
+    const onFetchTaskThumbs = vi.fn(async () => ({ 'task-1': thumbs }));
+    const harness = mountComponent(
+      DistillQueueModule,
+      makeQueueProps({ onFetchTaskThumbs })
+    );
+    await flushPromises();
+    harness.flush();
+
+    const image = findAll(harness.root(), (node) => node.type === 'img')[0]!;
+    expect(image.props.src).toBe('studydesk-asset://vault/assets/frame%201.jpg?v=4&w=360');
+    expect(image.props.loading).toBe('lazy');
+    expect(image.props.decoding).toBe('async');
+    expect(image.props.width).toBe(360);
+    expect(image.props.height).toBe(203);
+    expect(withTaskThumbWidth('data:image/png;base64,abc')).toBe('data:image/png;base64,abc');
+    expect(withTaskThumbWidth('https://example.test/a.jpg')).toBe('https://example.test/a.jpg');
+    harness.unmount();
+  });
+
+  it('prefers linked StudyDesk project names before title series tags', async () => {
+    const first = makeTask('linked-1', { title: '【动手学深度学习v2】第 1 讲' });
+    const second = makeTask('linked-2', { title: '【动手学深度学习v2】第 2 讲' });
+    (window as unknown as { studyDesk?: unknown }).studyDesk = {
+      desk: {
+        getSnapshot: async () => ({
+          items: [
+            {
+              taskId: first.id,
+              projectName: '深度学习专项',
+              sourceUrl: null,
+              localPath: null
+            }
+          ]
+        })
+      }
+    };
+    const harness = mountComponent(
+      DistillQueueModule,
+      makeQueueProps({ state: makeAppState([first, second]) })
+    );
+    await flushPromises();
+    harness.flush();
+    await flushPromises();
+    harness.flush();
+
+    const toggles = findAllByTestId(harness.root(), 'task-group-toggle');
+    const labels = toggles.map((toggle) => textOf(toggle.children));
+    expect(labels[0]).toContain('深度学习专项');
+    expect(labels[0]).toContain('0/1');
+    expect(labels[1]).toContain('【动手学深度学习v2】');
+    expect(labels[1]).toContain('0/1');
+    harness.unmount();
+  });
+
+  it('debounces search at 150ms and switches between grouped pagination and timeline pagination', async () => {
+    const tasks = Array.from({ length: 20 }, (_, index) =>
+      makeTask(`group-${index}`, {
+        title:
+          index < 4 ? `【动手学深度学习v2】第 ${index + 1} 讲` : `独立课程 ${index - 3}`,
+        status: index === 19 ? 'failed' : 'ready_for_agent',
+        sourceUrl:
+          index === 18
+            ? 'https://example.test/special-bilibili'
+            : `https://example.test/lesson/${index}`
+      })
+    );
+    const harness = mountComponent(
+      DistillQueueModule,
+      makeQueueProps({
+        state: makeAppState(tasks),
+        onFetchTaskThumbs: vi.fn(async () => ({}))
+      })
+    );
+    await flushPromises();
+    harness.flush();
+    const taskRows = () =>
+      findAll(
+        harness.root(),
+        (node) =>
+          node.type === 'li' &&
+          typeof node.props.className === 'string' &&
+          node.props.className.includes('task-row')
+      );
+    expect(taskRows()).toHaveLength(16);
+
+    const search = findByTestId(harness.root(), 'distill-queue-search')!;
+    (search.props.onChange as (event: { target: { value: string } }) => void)({
+      target: { value: 'bilibili' }
+    });
+    harness.flush();
+    expect(taskRows()).toHaveLength(16);
+
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    harness.flush();
+    expect(taskRows()).toHaveLength(1);
+    expect(findAllByTestId(harness.root(), 'task-group-toggle')).toHaveLength(1);
+
+    const clearSearch = findAll(
+      harness.root(),
+      (node) => node.props['aria-label'] === '清除搜索'
+    )[0]!;
+    click(clearSearch);
+    harness.flush();
+    expect(taskRows()).toHaveLength(16);
+
+    click(findByTestId(harness.root(), 'queue-view-timeline')!);
+    harness.flush();
+    expect(taskRows()).toHaveLength(12);
+    const timelineExpand = findByTestId(harness.root(), 'task-timeline-expand')!;
+    expect(textOf(timelineExpand.children)).toContain('展开其余 8 条');
+    click(timelineExpand);
+    harness.flush();
+    expect(taskRows()).toHaveLength(20);
+    harness.unmount();
   });
 });

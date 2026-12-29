@@ -39,10 +39,12 @@ function virtualUserDataDir(name: string): string {
 
 beforeEach(() => {
   tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'studydesk-settings-yaml-unit-'));
+  vi.stubEnv('STUDYDESK_CONFIG_DIR', path.join(tmpRoot, 'isolated-config'));
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 });
 
@@ -650,6 +652,7 @@ describe('settingsStore path resolution', () => {
     fs.mkdirSync(userDataDir, { recursive: true });
     const previous = process.env.STUDYDESK_USER_DATA;
     process.env.STUDYDESK_USER_DATA = userDataDir;
+    vi.stubEnv('STUDYDESK_CONFIG_DIR', '');
     try {
       expect(settingsPath(userDataDir)).toBe(path.join(userDataDir, 'config.yaml'));
       saveSettings(userDataDir, { distill: { autoStartOnPlay: true } });
@@ -722,6 +725,7 @@ describe('settingsStore path resolution', () => {
     expect(summary.kbChunkCount).toBe(7);
 
     const tmpUserData = path.join(tmpRoot, 'public-user-data');
+    vi.stubEnv('STUDYDESK_CONFIG_DIR', tmpUserData);
     const withUserData = toPublicSettings(saved, '/vault', { userDataDir: tmpUserData });
     expect(withUserData.configPath).toBe(path.join(tmpUserData, 'config.yaml'));
     expect(withUserData.courseSessionDir).toBe(path.join(tmpUserData, 'Partitions', 'course'));

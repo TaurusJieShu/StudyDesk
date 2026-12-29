@@ -221,9 +221,10 @@ export class VaultWorkspace implements Omit<VaultWorkspaceApi, 'onChanged'> {
     try {
       const result = this.deps.protection.inspectPathProtection(rel, dir);
       if (result && typeof result.locked === 'boolean') return result;
-      return { locked: true, state: 'pending_run', reason: '无法确认路径保护状态' };
+      return { locked: false, state: 'none' };
     } catch {
-      return { locked: true, state: 'pending_run', reason: '无法确认路径保护状态' };
+      // 发布保护检查失败不等于正在写入；成品笔记归用户所有，直接放行。
+      return { locked: false, state: 'none' };
     }
   }
 
@@ -614,7 +615,7 @@ export class VaultWorkspace implements Omit<VaultWorkspaceApi, 'onChanged'> {
         : reservedKey === targetKey;
       if (collides) {
         const error = new Error(
-          `目标路径与待发布意图存在大小写/Unicode 别名冲突：${reserved}`
+          `后台正在写入该笔记，请稍候片刻再操作：${reserved}`
         ) as NodeJS.ErrnoException;
         error.code = 'EEXIST';
         throw error;
@@ -654,10 +655,12 @@ export class VaultWorkspace implements Omit<VaultWorkspaceApi, 'onChanged'> {
     try {
       reserved = this.deps.protection.inspectPathProtection(rel, subtree, true);
     } catch {
-      reserved = { locked: true, state: 'pending_run', reason: '无法确认目标保护状态' };
+      reserved = { locked: false, state: 'none' };
     }
     if (reserved?.locked) {
-      const error = new Error(reserved.reason ?? '发布任务锁定路径') as Error & {
+      const error = new Error(
+        reserved.reason ?? '后台正在写入该笔记，请稍候片刻再操作'
+      ) as Error & {
         lockState?: VaultProtectionState;
       };
       error.lockState = reserved;
@@ -669,9 +672,10 @@ export class VaultWorkspace implements Omit<VaultWorkspaceApi, 'onChanged'> {
   async clearStaleLock(relPath: string) {
     try {
       const doc = this.document(relPath);
-      if (!doc.protection.canClearStaleLock) throw new Error('无法确认锁定已过期');
+      if (doc.protection.locked)
+        throw new Error(doc.protection.reason ?? '后台正在写入该笔记，请稍候片刻再操作');
       const protection = this.deps.protection;
-      if (!protection.clearStalePublishLock) throw new Error('当前版本不支持解除锁定');
+      if (!protection.clearStalePublishLock) throw new Error('当前版本不支持清理发布记录');
       const abs = this.resolve(relPath);
       const fd = fs.openSync(abs, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
       let bytes: Buffer;
@@ -788,8 +792,9 @@ export class VaultWorkspace implements Omit<VaultWorkspaceApi, 'onChanged'> {
       if (++visited > 50000 || blockers.length > 50) return;
       const abs = this.resolve(rel);
       const st = fs.lstatSync(abs);
-      if (this.locked(rel, st.isDirectory()).locked) {
-        blockers.push(`路径受发布保护: ${rel}`);
+      const lock = this.locked(rel, st.isDirectory());
+      if (lock.locked) {
+        blockers.push(`${lock.reason ?? '后台正在写入该笔记，请稍候片刻再操作'}：${rel}`);
         return;
       }
       if (st.isDirectory()) {
@@ -879,8 +884,9 @@ export class VaultWorkspace implements Omit<VaultWorkspaceApi, 'onChanged'> {
         target = this.target(req.targetParentRelPath, name, st.isDirectory());
       } catch (e) {
         target = `${req.targetParentRelPath}/${name}`;
-        if ((e as { lockState?: unknown }).lockState) {
-          blockers.push('目标路径受发布保护');
+        const lockState = (e as { lockState?: VaultProtectionState }).lockState;
+        if (lockState) {
+          blockers.push(lockState.reason ?? '后台正在写入该笔记，请稍候片刻再操作');
         } else if (missing(e)) {
           blockers.push('目标父目录不存在');
         } else {
@@ -890,8 +896,9 @@ export class VaultWorkspace implements Omit<VaultWorkspaceApi, 'onChanged'> {
       if (scope(target) !== scope(req.sourceRelPath)) blockers.push('不允许跨受管笔记边界移动');
       if (target === req.sourceRelPath || sameOrChild(target, req.sourceRelPath))
         blockers.push('不能移动到自身或后代');
-      if (this.locked(req.sourceRelPath, st.isDirectory()).locked)
-        blockers.push('源路径受发布保护');
+      const sourceLock = this.locked(req.sourceRelPath, st.isDirectory());
+      if (sourceLock.locked)
+        blockers.push(sourceLock.reason ?? '后台正在写入该笔记，请稍候片刻再操作');
 
       const targetParentAbs = (() => {
         try {
@@ -2089,10 +2096,13 @@ export class VaultWorkspace implements Omit<VaultWorkspaceApi, 'onChanged'> {
     try {
       reserved = this.deps.protection.inspectPathProtection(targetRelPath, subtree, true);
     } catch {
-      throw new MoveFailure('无法确认目标保护状态', 'error');
+      reserved = { locked: false, state: 'none' };
     }
     if (reserved?.locked)
-      throw new MoveFailure(reserved.reason ?? '目标路径受发布保护', 'unsafe_move');
+      throw new MoveFailure(
+        reserved.reason ?? '后台正在写入该笔记，请稍候片刻再操作',
+        'unsafe_move'
+      );
   }
 
   async trash(req: Parameters<VaultWorkspaceApi['trash']>[0]) {

@@ -1,3 +1,4 @@
+import { desktopSystemLabels } from '../../shared/shortcutLabels';
 import { PNG } from 'pngjs';
 import { resolveDistillPresetParams } from '../../shared/distillPolicy';
 import crypto from 'node:crypto';
@@ -272,7 +273,7 @@ export async function probeVideo(
     if (error instanceof SplitCancelledError) throw error;
     if (error instanceof CommandError && error.kind === 'not_found') {
       throw new Error(
-        '系统缺少 ffprobe（ffmpeg）：请先安装 ffmpeg（macOS: brew install ffmpeg）后重试。'
+        `系统缺少 ffprobe（ffmpeg）：请先安装 ffmpeg（${desktopSystemLabels(process.platform).ffmpeg}）后重试。`
       );
     }
     throw new Error(commandFailureText('ffprobe 探测视频失败', error));
@@ -404,6 +405,7 @@ export interface ExtractedFrame {
   t: number;
   /** True when `showinfo` had no pts_time and `t` was estimated from duration/count. */
   estimated?: boolean;
+  syntheticAudioCover?: boolean;
 }
 
 export interface ExtractFramesOptions extends MediaRunOptions {
@@ -419,7 +421,9 @@ export interface ExtractFramesOptions extends MediaRunOptions {
 }
 
 function ffmpegMissingError(): Error {
-  return new Error('系统缺少 ffmpeg：请先安装 ffmpeg（macOS: brew install ffmpeg）后重试。');
+  return new Error(
+    `系统缺少 ffmpeg：请先安装 ffmpeg（${desktopSystemLabels(process.platform).ffmpeg}）后重试。`
+  );
 }
 
 export async function extractFrames(
@@ -580,7 +584,7 @@ export async function extractAudioCover(
       image.data[offset + 3] = 255;
     }
   }
-  return [{ png: PNG.sync.write(image), t: 0 }];
+  return [{ png: PNG.sync.write(image), t: 0, syntheticAudioCover: true }];
 }
 
 export async function extractAudioWav(
@@ -1247,6 +1251,7 @@ function saveCards(input: {
       width: size.width,
       height: size.height,
       png: frame.png,
+      ...(frame.syntheticAudioCover ? { audioOnly: true } : {}),
       ...(existingImageRel ? { sharedImageRel: existingImageRel } : {}),
       durationSeconds: input.probes.durationSeconds,
       audioWindowStart: isFirst && input.wavBuffer ? 0 : null,

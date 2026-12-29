@@ -275,7 +275,7 @@ describe('研习案头: naming, layout and quiet Paper shell', () => {
     const empty = renderHome(makeSnapshot());
     expect(empty).toContain('案头还是空的');
     expect(empty).toContain('还没有项目');
-    expect(empty).toContain('新建项目');
+    expect(empty.match(/>新建项目</g)).toHaveLength(1);
     expect(empty).toContain('>文档<');
     expect(empty).toContain('>练习<');
 
@@ -290,7 +290,7 @@ describe('研习案头: naming, layout and quiet Paper shell', () => {
     const disabledPdf: PluginHealth = {
       id: 'pdf-ppt',
       name: 'PDF / PPT',
-      version: '0.7.8',
+      version: '0.7.9',
       description: 'docs',
       state: 'disabled',
       optional: true,
@@ -828,119 +828,42 @@ describe('案头清单行、筛选与项目进度', () => {
   ];
   const snapshot = makeSnapshot({ projects: [projectA, projectB], items });
 
-  it('maps status to one primary action and clearly disables missing-note direct access', () => {
+  it('uses source opening as the primary video action for every status', () => {
     expect(
       resolveItemPrimaryAction(makeItem({ id: 'a', kind: 'todo', title: 'a', status: 'todo_open' }))
-    ).toEqual({
-      kind: 'toggle',
-      label: '完成',
-      disabled: false,
-      disabledReason: null
-    });
+    ).toMatchObject({ kind: 'toggle', label: '完成' });
     expect(
       resolveItemPrimaryAction(makeItem({ id: 'b', kind: 'todo', title: 'b', status: 'todo_done' }))
-    ).toEqual({
-      kind: 'toggle',
-      label: '恢复',
-      disabled: false,
-      disabledReason: null
-    });
-    expect(
-      resolveItemPrimaryAction(
-        makeItem({ id: 'c', kind: 'web_video', title: 'c', status: 'video_waiting' })
-      )
-    ).toMatchObject({
-      kind: 'distill',
-      label: '一键蒸馏',
-      disabled: false
-    });
-    expect(
-      resolveItemPrimaryAction(
-        makeItem({ id: 'd', kind: 'web_video', title: 'd', status: 'video_failed' })
-      )
-    ).toMatchObject({
-      kind: 'distill',
-      label: '重新蒸馏'
-    });
-    expect(
-      resolveItemPrimaryAction(
-        makeItem({ id: 'e', kind: 'web_video', title: 'e', status: 'video_ready_for_agent' })
-      )
-    ).toMatchObject({
-      kind: 'open-source',
-      label: '去学习'
-    });
-    expect(
-      resolveItemPrimaryAction(
-        makeItem({ id: 'f', kind: 'web_video', title: 'f', status: 'video_distilled' })
-      )
-    ).toMatchObject({
-      kind: 'open-note',
-      label: '看成品笔记',
-      disabled: false
-    });
-    expect(
-      resolveItemPrimaryAction(
-        makeItem({ id: 'g', kind: 'web_video', title: 'g', status: 'video_distilled_note_missing' })
-      )
-    ).toMatchObject({
-      kind: 'open-note',
-      label: '看成品笔记',
-      disabled: true,
-      disabledReason: '已蒸馏 · 笔记待找回'
-    });
-    expect(
-      resolveItemPrimaryAction(
-        makeItem({ id: 'h', kind: 'web_video', title: 'h', status: 'video_distilled_conflict' })
-      )
-    ).toMatchObject({
-      kind: 'open-note',
-      disabled: true,
-      disabledReason: '已蒸馏 · 笔记待核对'
-    });
-
+    ).toMatchObject({ kind: 'toggle', label: '恢复' });
+    for (const item of items.filter((entry) => entry.kind !== 'todo')) {
+      expect(resolveItemPrimaryAction(item)).toMatchObject({
+        kind: 'open-source',
+        label: item.kind === 'local_video' ? '打开播放' : '打开学习',
+        disabled: false
+      });
+    }
     const html = renderHome(snapshot, { initialFilter: 'all' });
-    for (const label of ['待完成', '今日', '全部', '视频', '待办', '已完成']) {
-      expect(html).toContain(label);
-    }
-    const waiting = chunkFor(html, 'data-item-id="video-waiting"', '<li class="sdh-item');
-    expect(waiting).toContain('一键蒸馏');
-    expect(waiting).toContain('待蒸馏');
-    const preparing = chunkFor(html, 'data-item-id="video-preparing"', '<li class="sdh-item');
-    expect(preparing).toContain('去学习');
-    const distilled = chunkFor(html, 'data-item-id="video-distilled"', '<li class="sdh-item');
-    expect(distilled).toContain('看成品笔记');
-    expect(distilled).toMatch(/<button[^>]*>看成品笔记<\/button>/);
-    expect(distilled).not.toMatch(/<button[^>]*disabled[^>]*>看成品笔记<\/button>/);
-    const missing = chunkFor(html, 'data-item-id="video-missing"', '<li class="sdh-item');
-    expect(missing).toContain('已蒸馏 · 笔记待找回');
-    expect(missing).toMatch(/<button[^>]*disabled[^>]*>看成品笔记<\/button>/);
-    const conflict = chunkFor(html, 'data-item-id="video-conflict"', '<li class="sdh-item');
-    expect(conflict).toContain('已蒸馏 · 笔记待核对');
-    expect(conflict).toMatch(/<button[^>]*disabled[^>]*>看成品笔记<\/button>/);
-    const failed = chunkFor(html, 'data-item-id="video-failed"', '<li class="sdh-item');
-    expect(failed).toContain('重新蒸馏');
-    const todoOpen = chunkFor(html, 'data-item-id="todo-open"', '<li class="sdh-item');
-    expect(todoOpen).toContain('role="checkbox"');
-    expect(todoOpen).toContain('aria-checked="false"');
-    expect(todoOpen).toContain('今日到期');
+    expect(html).toContain('data-testid="desk-item-list"');
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).not.toContain('data-item-id="video-waiting"');
+  });
 
-    const rowChunks = html.match(/<li class="sdh-item[\s\S]*?<\/li>/g) ?? [];
-    expect(rowChunks).toHaveLength(items.length);
-    for (const row of rowChunks) {
-      const contentSlots = row.match(/data-sdh-slot="/g) ?? [];
-      expect(contentSlots.length).toBeLessThanOrEqual(5);
-      const primaryActions = row.match(/data-sdh-primary-action="/g) ?? [];
-      expect(primaryActions).toHaveLength(1);
-      expect(row).toContain('aria-label="更多操作：');
-    }
-    expect((html.match(/aria-label="更多操作：/g) ?? []).length).toBe(items.length);
-
-    const source = readSource('src/renderer/src/modules/desk-home/StudyDeskHomeView.tsx');
-    expect(source).toContain('role="menu"');
-    expect(source).toContain('编辑');
-    expect(source).toContain('改项目');
-    expect(source).toContain('移出清单');
+  it('keeps a 72-item unassigned group folded by default', () => {
+    const unassigned = Array.from({ length: 72 }, (_, index) =>
+      makeItem({
+        id: `unassigned-${index}`,
+        title: `待办 ${index + 1}`,
+        kind: 'todo',
+        status: 'todo_open'
+      })
+    );
+    const html = renderHome(makeSnapshot({ items: unassigned }));
+    const listHtml = chunkFor(html, 'data-testid="desk-item-list"', '</section>');
+    expect(listHtml).toContain('aria-expanded="false"');
+    expect(listHtml).toContain('未归类');
+    expect(listHtml).toContain('0/72');
+    expect(listHtml).not.toContain('data-item-id');
+    expect(html.indexOf('>多选</button>')).toBeLessThan(html.indexOf('data-testid="desk-filters"'));
   });
 
   it('filters by status and project while project progress keeps its full denominator', () => {
@@ -1039,8 +962,11 @@ describe('案头清单行、筛选与项目进度', () => {
     expect(html).toContain('线性代数');
     expect(html).toContain('aria-label="清除项目筛选"');
     const listHtml = chunkFor(html, 'data-testid="desk-item-list"', '</section>');
-    expect(listHtml).toContain('读第一章');
-    expect(listHtml).toContain('等待蒸馏');
+    expect(listHtml).toContain('aria-expanded="false"');
+    expect(listHtml).toContain('>线性代数</span>');
+    expect(listHtml).toContain('0/2');
+    expect(listHtml).not.toContain('读第一章');
+    expect(listHtml).not.toContain('等待蒸馏');
     expect(listHtml).not.toContain('准备蒸馏');
     const p1Row = chunkFor(html, 'data-project-id="p1"', 'data-project-id="p2"');
     expect(p1Row).toContain('aria-pressed="true"');

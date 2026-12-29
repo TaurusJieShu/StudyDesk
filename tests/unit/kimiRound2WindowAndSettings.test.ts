@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   WindowManager,
   type BoundsRect,
@@ -95,9 +95,11 @@ describe('settings field-level merge, expectedBase conflicts and summary fields'
 
   beforeEach(() => {
     tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'studydesk-kimi-settings-unit-'));
+    vi.stubEnv('STUDYDESK_CONFIG_DIR', path.join(tmpRoot, 'config'));
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   });
 

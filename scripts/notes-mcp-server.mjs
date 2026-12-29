@@ -1,16 +1,26 @@
 #!/usr/bin/env node
+import {
+  DESK_MCP_TOOLS,
+  DESK_MCP_GUIDE_SECTION,
+  isDeskMcpTool,
+  handleDeskMcpTool
+} from './desk-mcp-tools.mjs';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { pathToFileURL, URLSearchParams } from 'node:url';
 import {
   renderStudyDeskGuideMarkdown,
+  STUDYDESK_CORE_TOOL_NAMES,
   STUDYDESK_GUIDE_URI,
   STUDYDESK_MCP_PROFILE,
+  STUDYDESK_TOOL_NAMES,
   TOOL_ANNOTATIONS,
   VIDEO_NOTES_URI
 } from './mcp-guide.mjs';
 import {
+  FRAME_FEEDBACK_TOOL_NAMES,
   createVpmPackTools,
   KB_TOOL_NAMES,
   VPM_PACK_TOOL_NAMES,
@@ -25,6 +35,149 @@ import {
 
 const DEFAULT_API_URL = 'http://127.0.0.1:47821';
 const MAX_ASSET_BYTES = 8 * 1024 * 1024;
+const CONFIG_FILE_NAMES = ['config.yaml', 'conf.yaml', 'config.yml', 'conf.yml'];
+const FRAME_FEEDBACK_HINT = '需在 StudyDesk「设置 → 本机有用帧样本库 → 收集有用帧样本」开启后重试';
+
+function isFile(candidate) {
+  try {
+    return fs.statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function findExistingConfigFile(directory) {
+  for (const name of CONFIG_FILE_NAMES) {
+    const candidate = path.join(directory, name);
+    if (isFile(candidate)) return candidate;
+  }
+  return null;
+}
+
+function isTemporaryUserDataDir(userDataDir) {
+  const roots = new Set([path.resolve(os.tmpdir())]);
+  try {
+    roots.add(fs.realpathSync(os.tmpdir()));
+  } catch {
+    // os.tmpdir() may not exist in sandboxed environments.
+  }
+  let realCandidate = null;
+  try {
+    realCandidate = fs.realpathSync(userDataDir);
+  } catch {
+    realCandidate = path.resolve(userDataDir);
+  }
+  const within = (root, candidate) => {
+    const relative = path.relative(root, candidate);
+    return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+  };
+  for (const root of roots) {
+    if (within(root, path.resolve(userDataDir))) return true;
+    if (within(root, realCandidate)) return true;
+  }
+  return false;
+}
+
+function defaultMcpUserDataDir(env, platform, homeDir) {
+  if (env.STUDYDESK_USER_DATA?.trim()) return path.resolve(env.STUDYDESK_USER_DATA);
+  if (platform === 'darwin')
+    return path.join(homeDir, 'Library', 'Application Support', 'StudyDesk');
+  if (platform === 'win32') {
+    return path.join(env.APPDATA || path.join(homeDir, 'AppData', 'Roaming'), 'StudyDesk');
+  }
+  return path.join(env.XDG_CONFIG_HOME || path.join(homeDir, '.config'), 'StudyDesk');
+}
+
+function readFrameFeedbackEnabledFromYaml(content) {
+  const normalized = String(content ?? '')
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n?/g, '\n');
+  const trimmed = normalized.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      return parsed?.frameFeedbackEnabled === true;
+    } catch {
+      // Fall through to tolerant top-level key scanning.
+    }
+  }
+  const lines = normalized.split('\n');
+  let enabled = false;
+  for (const line of lines) {
+    if (!line || /^\s/.test(line)) continue;
+    const match =
+      /^(?:frameFeedbackEnabled|"frameFeedbackEnabled"|'frameFeedbackEnabled')\s*:\s*(.*)$/.exec(
+        line
+      );
+    if (!match) continue;
+    const raw = match[1].replace(/\s+#.*$/, '').trim();
+    if (!raw || raw.startsWith('"') || raw.startsWith("'")) {
+      enabled = false;
+      continue;
+    }
+    enabled = raw.toLowerCase() === 'true';
+  }
+  return enabled;
+}
+
+/**
+ * Reads frameFeedbackEnabled live from the same YAML settings target the
+ * desktop app uses. Missing key/file defaults to false.
+ */
+export function readFrameFeedbackEnabled(options = {}) {
+  const env = options.env ?? process.env;
+  if (options.demo === true || env.STUDYDESK_DEMO === '1') return false;
+  const homeDir = options.homeDir ?? os.homedir();
+  const platform = options.platform ?? process.platform;
+  try {
+    const explicitPath = env.STUDYDESK_CONFIG_PATH?.trim();
+    const explicitDir = env.STUDYDESK_CONFIG_DIR?.trim();
+    const hasExplicitTarget = Boolean(
+      explicitPath || explicitDir || env.STUDYDESK_USER_DATA?.trim()
+    );
+    // Keep automated tests isolated from a developer's real ~/.studydesk config.
+    if (
+      !hasExplicitTarget &&
+      (env.VITEST || env.NODE_ENV === 'test') &&
+      !isTemporaryUserDataDir(homeDir)
+    ) {
+      return false;
+    }
+    const homeConfigDir = path.join(homeDir, '.studydesk');
+    const homeConfig =
+      findExistingConfigFile(homeConfigDir) ?? path.join(homeConfigDir, 'config.yaml');
+    const userDataDir = defaultMcpUserDataDir(env, platform, homeDir);
+    const platformDefaultUserData = defaultMcpUserDataDir({}, platform, homeDir);
+    const isolatedUserData =
+      isTemporaryUserDataDir(userDataDir) ||
+      (Boolean(env.STUDYDESK_USER_DATA?.trim()) &&
+        path.resolve(userDataDir) !== path.resolve(platformDefaultUserData));
+    const userDataConfig =
+      findExistingConfigFile(userDataDir) ?? path.join(userDataDir, 'config.yaml');
+    let target;
+    if (explicitPath) target = explicitPath;
+    else if (explicitDir) {
+      target = findExistingConfigFile(explicitDir) ?? path.join(explicitDir, 'config.yaml');
+    } else if (isolatedUserData) {
+      target = userDataConfig;
+    } else if (env.STUDYDESK_USER_DATA?.trim() && isFile(userDataConfig)) {
+      target = userDataConfig;
+    } else {
+      target = homeConfig;
+    }
+    if (isFile(target)) {
+      return readFrameFeedbackEnabledFromYaml(fs.readFileSync(target, 'utf8'));
+    }
+    const legacy = path.join(userDataDir, 'settings.json');
+    if (isFile(legacy)) {
+      const parsed = JSON.parse(fs.readFileSync(legacy, 'utf8').replace(/^\uFEFF/, ''));
+      return parsed?.frameFeedbackEnabled === true;
+    }
+  } catch {
+    // A missing or malformed settings file must never break MCP startup.
+  }
+  return false;
+}
 
 export const STUDYDESK_GUIDE_RESOURCE = Object.freeze({
   uri: STUDYDESK_GUIDE_URI,
@@ -50,6 +203,7 @@ export const STUDYDESK_MCP_INSTRUCTIONS = `StudyDesk MCP：既是「已捕获素
 - pack 是 32 位小写十六进制 ID；list_packs（目录摘要，不返回 foreground_note 正文）→ get_manifest(pack)（该课完整清单 + 该课 foreground_note）→ list_scenes → get_transcript 全量分页（offset=0, limit=200，直到 next_offset=null）→ get_frame_at/get_frames/get_frame_region 真实看图 → record_evidence → report_issue。
 - get_transcript 的 segment_refs.index 是全局 0 基 index，分页/筛选不重新编号；segment_id 是内容寻址的不可变稳定标识（由卡片/时间/文本哈希生成，前插新句不会漂移），不用作位置序号；返回 transcript_version/cursor，翻页回传 cursor，若中途补录重排会返回 stale_cursor=true，此时请从 offset=0 重读；timing="chunk" 是块级区间，不是逐句精确时刻；time_estimated=true 表示该句时间字段缺失、起始秒为估计；不支持 max_chars。
 - get_frame_at/get_frames/get_frame_region 会返回原生 image/jpeg 或 image/png 内容（不是只有路径）；必须真实查看图片。同一时刻有多张采样帧平局（ties/candidate_card_ids）时，用 card_id 或 scene_index 分别取回。
+- 蒸馏看图时可顺手用 mark_frame_feedback 批量标记冗余帧（unnecessary，如纯人脸/仅滚动字幕/重复帧/糊帧）或有用关键帧（useful），可选白名单 reason 与 duplicate_of；get_frame_feedback(pack) 只读回读 summary/items。两者仅在 frameFeedbackEnabled 开启时出现在 tools/list（默认 46 个核心工具，开启后 48 个）；关闭时直接调用返回 enabled:false + hint 且不碰 feedback.sqlite；仅写入本机样本库、绝不删除原帧、绝不覆盖人类标注，演示模式下不落盘。
 - 客户端只显示元数据时，可在运行 StudyDesk 的机器上用 node /路径/scripts/mcp.mjs --read-artifact <artifact.id> <artifact.sha256>（无宿主 Node 的打包版用 StudyDesk 可执行文件并设 ELECTRON_RUN_AS_NODE=1）把图片写入临时文件再打开查看。具体步骤见 studydesk://guide。没有实际看图时把画面依据留为待核查。
 - record_evidence 的 assessment=visual_supported 会校验图片真实 sampled_t 落在声明 [start,end] 内（±0.5s），否则拒绝；请降级 unverified / 改范围 / 用 missing_context 报缺口。
 - StudyDesk 只有用户按 S 框选的采样帧与最近音频窗口：manifest 的 coverage 与 limitations 如实说明未采样区间、未捕获音频区间、转录来源与缺口。先读 manifest，再决定哪些能证实、哪些标 [待证] 或 report_issue；不要写假装覆盖完整的笔记。
@@ -83,15 +237,25 @@ ${VPM_UNAVAILABLE_TOOLS.join(', ')}；也没有 list_videos 工具。StudyDesk �
 - resources/list 暴露 ${STUDYDESK_GUIDE_URI}，resources/read 返回 Markdown 指南（工具发现方式、证据流程、幂等重试、Vault 纯净与隐私边界）；开始工作前先读该指南。
 - tools/list 里每个工具都带 annotations（readOnlyHint / idempotentHint / destructiveHint / openWorldHint），先读注解判断只读、幂等与破坏性再调用。
 
-${PRACTICE_MCP_GUIDE_SECTION}`;
+${PRACTICE_MCP_GUIDE_SECTION}
+
+${DESK_MCP_GUIDE_SECTION}`;
 
 export function createNoteTools({
   apiUrl,
   token,
   fetchImpl = fetch,
-  readFileImpl = fs.readFileSync
+  readFileImpl = fs.readFileSync,
+  frameFeedbackEnabled
 }) {
   const baseUrl = (apiUrl || DEFAULT_API_URL).replace(/\/+$/, '');
+  const frameFeedbackEnabledResolver =
+    typeof frameFeedbackEnabled === 'function'
+      ? frameFeedbackEnabled
+      : typeof frameFeedbackEnabled === 'boolean'
+        ? () => frameFeedbackEnabled
+        : () => readFrameFeedbackEnabled();
+  const isFrameFeedbackEnabled = () => frameFeedbackEnabledResolver() === true;
 
   async function request(method, route, body) {
     if (!token) {
@@ -328,6 +492,8 @@ export function createNoteTools({
             type: 'string',
             description: '本机图片路径（素材包里的截图）；与 base64 二选一'
           },
+          cardId: { type: 'string', description: '引用的 StudyDesk 原始画面卡片 ID（可选）' },
+          artifactId: { type: 'string', description: '引用的视觉图片 artifact ID（可选）' },
           base64: {
             type: 'string',
             description: '图片 base64（不含 data: 前缀）；与 sourcePath 二选一'
@@ -545,6 +711,8 @@ export function createNoteTools({
           subject: args.subject,
           course: args.course,
           assetPath: args.assetPath,
+          cardId: args.cardId,
+          artifactId: args.artifactId,
           base64,
           overwrite: args.overwrite === true
         });
@@ -822,14 +990,52 @@ export function createNoteTools({
   const vpm = createVpmPackTools({ apiUrl, token, fetchImpl });
   const vpmNames = new Set(vpm.tools.map((tool) => tool.name));
   const noteCallTool = callTool;
-  return {
-    tools: [...tools, ...vpm.tools, ...PRACTICE_MCP_TOOLS].map((tool) => ({
+  const textResult = (data) => ({
+    content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
+    structuredContent: data
+  });
+  const allTools = [...tools, ...vpm.tools, ...PRACTICE_MCP_TOOLS, ...DESK_MCP_TOOLS].map(
+    (tool) => ({
       ...tool,
       annotations: tool.annotations ?? TOOL_ANNOTATIONS[tool.name]
-    })),
+    })
+  );
+  const frameFeedbackToolSet = new Set(FRAME_FEEDBACK_TOOL_NAMES);
+  const visibleTools = () =>
+    isFrameFeedbackEnabled()
+      ? allTools
+      : allTools.filter((tool) => !frameFeedbackToolSet.has(tool.name));
+  const disabledFrameFeedbackResult = (name, args) => {
+    if (name === 'mark_frame_feedback') {
+      return textResult({
+        ok: true,
+        enabled: false,
+        recorded: 0,
+        skippedDisabled: Array.isArray(args?.items) ? args.items.length : 0,
+        results: [],
+        hint: FRAME_FEEDBACK_HINT
+      });
+    }
+    return textResult({
+      ok: true,
+      enabled: false,
+      total: 0,
+      items: [],
+      hint: FRAME_FEEDBACK_HINT
+    });
+  };
+  return {
+    get tools() {
+      return visibleTools();
+    },
+    isFrameFeedbackEnabled,
     instructions: STUDYDESK_MCP_INSTRUCTIONS,
     callTool: async (name, args) => {
+      if (frameFeedbackToolSet.has(name) && !isFrameFeedbackEnabled()) {
+        return disabledFrameFeedbackResult(name, args);
+      }
       if (vpmNames.has(name)) return vpm.callTool(name, args);
+      if (isDeskMcpTool(name)) return handleDeskMcpTool(name, args, { requestJson: request });
       if (isPracticeMcpTool(name)) {
         return handlePracticeMcpTool(name, args, {
           requestJson: (method, route, body) => request(method, route, body)
@@ -848,7 +1054,7 @@ export async function handleRequest(message, tools) {
     return reply({
       protocolVersion: params?.protocolVersion ?? '2024-11-05',
       capabilities: { tools: {}, resources: {} },
-      serverInfo: { name: 'studydesk-notes', version: '0.7.8' },
+      serverInfo: { name: 'studydesk-notes', version: '0.7.9' },
       ...(tools.instructions ? { instructions: tools.instructions } : {})
     });
   }
@@ -893,7 +1099,15 @@ export async function handleRequest(message, tools) {
         {
           uri: STUDYDESK_GUIDE_URI,
           mimeType: 'text/markdown',
-          text: renderStudyDeskGuideMarkdown()
+          text: renderStudyDeskGuideMarkdown(
+            typeof tools.isFrameFeedbackEnabled === 'function'
+              ? {
+                  availableTools: tools.isFrameFeedbackEnabled()
+                    ? STUDYDESK_TOOL_NAMES
+                    : STUDYDESK_CORE_TOOL_NAMES
+                }
+              : {}
+          )
         }
       ]
     });

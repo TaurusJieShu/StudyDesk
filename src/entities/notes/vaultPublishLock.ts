@@ -1,5 +1,5 @@
-import fs from 'node:fs';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import {
   readVaultPublishIntent,
@@ -12,23 +12,46 @@ import type { VaultFileIdentity, VaultProtectionPort } from './vaultWorkspacePor
 export interface VaultPublishLockOptions {
   draftsDir: string;
   getTaskStatus(taskId: string): string | null | undefined;
-  hasPendingRun(taskId: string, intent?: VaultPublishIntent): boolean;
+  /**
+   * True only while the task is definitively publishing/writing to the Vault
+   * right now (an in-process publish lease or a pipeline currently executing
+   * its write_vault step). Historical, failed or unknown runs return false.
+   */
   hasActiveRun?(taskId: string, intent?: VaultPublishIntent): boolean;
   getBoundTaskId?(relPath: string): string | null;
-  /** Serializes stale-lock cleanup with pipeline/draft/ASR operations for the same task. */
+  /** Serializes stale-journal cleanup with pipeline/draft/ASR operations for the same task. */
   withTaskLock?<T>(taskId: string, fn: () => T): T;
+  /** Injectable clock for deterministic tests. */
+  now?(): number;
+  /** Residual intents without a live writer stop reserving their path after this TTL. */
+  intentTtlMs?: number;
 }
 
-const KNOWN_TASK_STATUSES = new Set([
-  'draft',
-  'queued',
-  'preparing',
-  'ready_for_agent',
-  'distilled',
-  'failed',
-  'cancelled'
-]);
-const BUSY_TASK_STATUSES = new Set(['queued', 'preparing']);
+const ACTIVE_WRITE_MESSAGE = '后台正在写入该笔记，请稍候片刻再操作';
+const DEFAULT_INTENT_TTL_MS = 5 * 60 * 1000;
+const ACTIVE_WRITING_STATUSES = new Set(['queued', 'preparing']);
+const TERMINAL_STALE_STATUSES = new Set(['distilled', 'cancelled']);
+
+interface IntentRecord {
+  name: string;
+  path: string;
+  raw: string;
+  stat: fs.BigIntStats;
+  intent: VaultPublishIntent;
+}
+
+interface CorruptIntentRecord {
+  name: string;
+  path: string;
+  stat: fs.BigIntStats;
+}
+
+interface IntentWriteState {
+  active: boolean;
+  liveProbeDecided: boolean;
+  status: string | null;
+  statusUnknown: boolean;
+}
 
 function normalizeAliasPath(relPath: string): string {
   return relPath
@@ -37,11 +60,11 @@ function normalizeAliasPath(relPath: string): string {
     .join('/');
 }
 
-function sameIdentity(left: VaultFileIdentity, right: VaultFileIdentity): boolean {
-  return left.dev === right.dev && left.ino === right.ino && left.birthtimeNs === right.birthtimeNs;
-}
-
-/** Re-read the journal on every inspection so a newly reserved target is protected. */
+/**
+ * Vault 成品笔记归用户所有：只有当关联任务此刻确实处于活跃发布/写入中时
+ * 才短暂锁定路径；任务缺失、已终态、或残留过期 intent/journal 一律放行并
+ * 自动归档清理，绝不锁死用户文件。
+ */
 export class VaultPublishLock implements VaultProtectionPort {
   constructor(private readonly options: VaultPublishLockOptions) {}
 
@@ -49,45 +72,12 @@ export class VaultPublishLock implements VaultProtectionPort {
     return this.inspectPathProtection(relPath, subtree, true);
   }
 
-  /** All currently reserved publish targets; corrupt journals fail closed by throwing. */
+  /** Only paths with a genuinely live writer reserve their names. */
   listReservedTargets(): string[] {
-    return this.readIntentRecords().map((record) => record.intent.relPath);
-  }
-
-  private readIntentRecords(): Array<{ name: string; intent: VaultPublishIntent }> {
-    const dir = path.join(this.options.draftsDir, 'publish-intents');
-    let entries: string[];
-    try {
-      entries = fs.readdirSync(dir);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-      throw error;
-    }
-    const records: Array<{ name: string; intent: VaultPublishIntent }> = [];
-    for (const name of entries.filter((entry) => entry.endsWith('.json'))) {
-      const raw = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')) as {
-        taskId?: unknown;
-        proof?: unknown;
-        receipt?: unknown;
-      };
-      if (
-        typeof raw?.taskId !== 'string' ||
-        !raw.taskId ||
-        path.basename(vaultPublishIntentPath(this.options.draftsDir, raw.taskId)) !== name
-      )
-        throw new Error('发布意图文件名校验失败');
-      const intent = readVaultPublishIntent(this.options.draftsDir, raw.taskId);
-      if (
-        !intent ||
-        intent.relPath.includes('\\') ||
-        intent.relPath.split('/').some((part) => !part || part.startsWith('.'))
-      )
-        throw new Error('发布意图内容校验失败');
-      if (raw.proof !== undefined && !intent.proof) throw new Error('发布凭证损坏');
-      if (raw.receipt !== undefined && !intent.receipt) throw new Error('发布回执损坏');
-      records.push({ name, intent });
-    }
-    return records;
+    const { records } = this.readIntentRecords();
+    return records
+      .filter((record) => this.isActivelyWriting(record.intent.taskId, record.intent))
+      .map((record) => record.intent.relPath);
   }
 
   inspectPathProtection(
@@ -106,301 +96,303 @@ export class VaultPublishLock implements VaultProtectionPort {
     }
     if (relPath !== 'notes' && !relPath.startsWith('notes/'))
       return { locked: false, state: 'none' };
-    let records: Array<{ name: string; intent: VaultPublishIntent }>;
-    try {
-      records = this.readIntentRecords();
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT')
-        return { locked: false, state: 'none' };
-      return { locked: true, state: 'corrupt_intent', reason: '发布意图损坏，需先恢复或检查' };
-    }
+
+    const { records, corrupt } = this.readIntentRecords();
+    if (corrupt.length > 0) this.archiveExpiredCorruptRecords(corrupt);
+
     let boundTask: string | null = null;
     if (!exactTarget) {
       try {
         boundTask = this.options.getBoundTaskId?.(relPath) ?? null;
       } catch {
-        return { locked: true, state: 'pending_run', reason: '无法确认笔记任务绑定' };
+        // 无法读取绑定信息不代表正在写入，绝不因此锁死用户文件。
+        boundTask = null;
       }
     }
+
     const relKey = normalizeAliasPath(relPath);
-    for (const { intent } of records) {
-      const taskId = intent.taskId as string;
-      const target = intent.relPath as string;
-      const targetKey = normalizeAliasPath(target);
-      const exactMatch = target === relPath || targetKey === relKey;
+    const staleMatches: IntentRecord[] = [];
+    const activeByTask = new Map<string, boolean>();
+    for (const record of records) {
+      const { intent } = record;
+      const targetKey = normalizeAliasPath(intent.relPath);
+      const exactMatch = intent.relPath === relPath || targetKey === relKey;
       const subtreeMatch = isDirectory && targetKey.startsWith(`${relKey}/`);
-      if (!exactMatch && !subtreeMatch && boundTask !== taskId) continue;
-      try {
-        const taskStatus = this.options.getTaskStatus(taskId);
-        if (taskStatus == null || !KNOWN_TASK_STATUSES.has(String(taskStatus))) {
-          return {
-            locked: true,
-            state: 'pending_run',
-            lockSource: 'unknown',
-            canClearStaleLock: false,
-            lockingTaskId: taskId,
-            taskId,
-            reason: '无法确认关联任务状态，已按 fail-closed 保留锁定'
-          };
-        }
-        const pending = this.options.hasPendingRun(taskId, intent);
-        const active = this.options.hasActiveRun
-          ? this.options.hasActiveRun(taskId, intent)
-          : pending;
-        if (String(taskStatus) === 'distilled' && !pending && !active) continue;
-        const busyTask = BUSY_TASK_STATUSES.has(String(taskStatus));
-        const blocking = Boolean(pending || active || busyTask);
-        const hasCredential = Boolean(intent.receipt?.fileHash || intent.proof?.fileHash);
+      if (!exactMatch && !subtreeMatch && boundTask !== intent.taskId) continue;
+
+      let active = activeByTask.get(intent.taskId);
+      if (active === undefined) {
+        active = this.evaluateWriteState(intent.taskId, intent).active;
+        activeByTask.set(intent.taskId, active);
+      }
+      if (active) {
         return {
           locked: true,
-          state: pending ? 'pending_run' : 'active_intent',
-          lockSource: blocking ? 'unknown' : 'stale_intent',
-          canClearStaleLock: !blocking && hasCredential,
-          lockingTaskId: taskId,
-          remediationHint: blocking
-            ? '请先检查关联任务的运行或恢复状态，也可另存副本。'
-            : intent.receipt?.fileHash || intent.proof?.fileHash
-              ? '可另存副本，或在核对笔记后解除过期锁定。'
-              : '可另存副本；原记录缺少完整性凭证，请检查发布恢复状态。',
-          taskId,
-          reason: pending ? '关联任务正在运行或仍有待恢复的流水线' : '存在未清理的发布意图'
-        };
-      } catch {
-        return {
-          locked: true,
-          state: 'pending_run',
-          lockSource: 'unknown',
+          state: 'active_intent',
+          lockSource: 'active_run',
           canClearStaleLock: false,
-          lockingTaskId: taskId,
-          taskId,
-          reason: '无法确认发布任务状态'
+          lockingTaskId: intent.taskId,
+          taskId: intent.taskId,
+          reason: ACTIVE_WRITE_MESSAGE
         };
       }
+      if (this.shouldArchiveStaleIntent(intent)) staleMatches.push(record);
     }
+
+    for (const record of staleMatches) this.archiveIntentRecord(record);
     return { locked: false, state: 'none' };
   }
 
   /**
-   * Archive only an unchanged, identity-verified target; never alter the
-   * Markdown file. All checks and the archive rename run inside the task mutex.
+   * Explicit maintenance entry point. Stale journals are normally archived
+   * automatically during inspection; this simply archives matching non-active
+   * records without touching the user's note.
    */
   clearStalePublishLock(
     relPath: string,
-    bytes: Buffer,
-    identity?: VaultFileIdentity,
-    absPath?: string
+    _bytes?: Buffer,
+    _identity?: VaultFileIdentity,
+    _absPath?: string
   ): void {
-    const initial = this.inspectPathProtection(relPath);
-    if (
-      !initial.locked ||
-      initial.lockSource !== 'stale_intent' ||
-      !initial.taskId ||
-      !initial.canClearStaleLock
-    )
-      throw new Error('无法确认锁定已过期，不能解除');
-    const taskId = initial.taskId;
-    const execute = (): void => {
-      const state = this.inspectPathProtection(relPath);
-      if (
-        !state.locked ||
-        state.lockSource !== 'stale_intent' ||
-        state.taskId !== taskId ||
-        !state.canClearStaleLock
-      )
-        throw new Error('锁定状态已变化，无法确认可以解除');
-      const taskStatus = this.options.getTaskStatus(taskId);
-      if (taskStatus == null || !KNOWN_TASK_STATUSES.has(String(taskStatus)))
-        throw new Error('关联任务状态未知，拒绝解除锁定');
-      const source = vaultPublishIntentPath(this.options.draftsDir, taskId);
-      const rawBefore = fs.readFileSync(source, 'utf8');
-      const statBefore = fs.lstatSync(source, { bigint: true });
-      let rawParsed: Record<string, unknown>;
-      try {
-        const parsed = JSON.parse(rawBefore) as unknown;
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
-          throw new Error('invalid');
-        rawParsed = parsed as Record<string, unknown>;
-      } catch {
-        throw new Error('发布意图 JSON 损坏，拒绝解除锁定');
-      }
-      const intent = readVaultPublishIntent(this.options.draftsDir, taskId);
-      if (!intent || intent.taskId !== taskId || intent.relPath !== relPath)
-        throw new Error('发布意图与目标不一致，拒绝解除锁定');
-      if (rawParsed.proof !== undefined && !intent.proof)
-        throw new Error('发布凭证损坏，拒绝解除锁定');
-      if (rawParsed.receipt !== undefined && !intent.receipt)
-        throw new Error('发布回执损坏，拒绝解除锁定');
-      if (this.options.getBoundTaskId) {
-        const bound = this.options.getBoundTaskId(relPath);
-        if (bound && bound !== taskId)
-          throw new Error('笔记绑定的任务与发布意图不一致，拒绝解除锁定');
-      }
-      let currentBytes = bytes;
-      let currentIdentity = identity;
-      if (absPath) {
-        const pathStat = fs.lstatSync(absPath, { bigint: true });
-        if (pathStat.isSymbolicLink() || !pathStat.isFile())
-          throw new Error('目标笔记不是普通文件，拒绝解除锁定');
-        const liveIdentity: VaultFileIdentity = {
-          dev: pathStat.dev.toString(),
-          ino: pathStat.ino.toString(),
-          birthtimeNs: pathStat.birthtimeNs.toString()
-        };
-        if (identity && !sameIdentity(identity, liveIdentity))
-          throw new Error('目标笔记文件身份在解锁前发生变化');
-        const fd = fs.openSync(absPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
-        try {
-          const fdStat = fs.fstatSync(fd, { bigint: true });
-          if (!fdStat.isFile()) throw new Error('目标笔记不是普通文件');
-          if (
-            fdStat.dev !== pathStat.dev ||
-            fdStat.ino !== pathStat.ino ||
-            fdStat.birthtimeNs !== pathStat.birthtimeNs
-          )
-            throw new Error('目标笔记文件身份在解锁前发生变化');
-          currentBytes = fs.readFileSync(fd);
-        } finally {
-          fs.closeSync(fd);
-        }
-        currentIdentity = liveIdentity;
-      }
-      const actualHash = crypto.createHash('sha256').update(currentBytes).digest('hex');
-      const { proof, receipt } = intent;
-      if (!proof && !receipt) throw new Error('缺少可核验的发布凭证或回执，拒绝解除锁定');
-      if (proof) {
-        if (!currentIdentity) throw new Error('缺少目标文件身份，无法核验独占写入凭证');
-        if (!sameIdentity(currentIdentity, proof))
-          throw new Error('目标笔记文件身份与发布凭证不一致，拒绝解除锁定');
-        if (proof.fileHash !== actualHash)
-          throw new Error('目标笔记内容与发布凭证不一致，拒绝解除锁定');
-      }
-      if (receipt) {
-        if (receipt.relPath !== relPath) throw new Error('发布回执目标不一致，拒绝解除锁定');
-        if (receipt.draftHash !== intent.draftHash)
-          throw new Error('发布回执与意图草稿版本不一致，拒绝解除锁定');
-        if (receipt.fileHash !== actualHash)
-          throw new Error('目标笔记内容与发布回执不一致，拒绝解除锁定');
-        if (proof && proof.fileHash !== receipt.fileHash)
-          throw new Error('发布凭证与回执哈希不一致，拒绝解除锁定');
-      }
-      const rawAfter = fs.readFileSync(source, 'utf8');
-      const statAfter = fs.lstatSync(source, { bigint: true });
-      if (
-        rawAfter !== rawBefore ||
-        statAfter.dev !== statBefore.dev ||
-        statAfter.ino !== statBefore.ino ||
-        statAfter.size !== statBefore.size ||
-        statAfter.mtimeNs !== statBefore.mtimeNs
-      )
-        throw new Error('发布意图在解锁校验期间发生变化');
-      if (absPath && currentIdentity) {
-        const finalStat = fs.lstatSync(absPath, { bigint: true });
-        if (
-          finalStat.isSymbolicLink() ||
-          !finalStat.isFile() ||
-          !sameIdentity(currentIdentity, {
-            dev: finalStat.dev.toString(),
-            ino: finalStat.ino.toString(),
-            birthtimeNs: finalStat.birthtimeNs.toString()
-          })
-        )
-          throw new Error('目标笔记在归档前发生变化');
-      }
-      if (
-        (this.options.hasActiveRun ? this.options.hasActiveRun(taskId, intent) : false) ||
-        this.options.hasPendingRun(taskId, intent)
-      )
-        throw new Error('任务正在运行或等待恢复，拒绝解除锁定');
-
-      // Astra #06 P1-08: re-verify target content hash and intent identity
-      // immediately before archiving so a same-inode rewrite (or a changed
-      // intent/proof/receipt during the checks above) can never slip through.
-      const recheckedRaw = fs.readFileSync(source, 'utf8');
-      const recheckedStat = fs.lstatSync(source, { bigint: true });
-      if (
-        recheckedRaw !== rawBefore ||
-        recheckedStat.dev !== statBefore.dev ||
-        recheckedStat.ino !== statBefore.ino ||
-        recheckedStat.size !== statBefore.size ||
-        recheckedStat.mtimeNs !== statBefore.mtimeNs
-      )
-        throw new Error('发布意图在归档前发生变化');
-      const recheckedIntent = readVaultPublishIntent(this.options.draftsDir, taskId);
-      if (
-        !recheckedIntent ||
-        recheckedIntent.taskId !== taskId ||
-        recheckedIntent.relPath !== relPath
-      )
-        throw new Error('发布意图身份在归档前发生变化，拒绝解除锁定');
-      const recheckedProof = recheckedIntent.proof;
-      const recheckedReceipt = recheckedIntent.receipt;
-      if (!recheckedProof && !recheckedReceipt)
-        throw new Error('缺少可核验的发布凭证或回执，拒绝解除锁定');
-      if (recheckedProof) {
-        if (!currentIdentity || !sameIdentity(currentIdentity, recheckedProof))
-          throw new Error('目标笔记文件身份与发布凭证不一致，拒绝解除锁定');
-        if (recheckedProof.fileHash !== actualHash)
-          throw new Error('目标笔记内容与发布凭证不一致，拒绝解除锁定');
-      }
-      if (recheckedReceipt) {
-        if (recheckedReceipt.relPath !== relPath)
-          throw new Error('发布回执目标不一致，拒绝解除锁定');
-        if (recheckedReceipt.draftHash !== recheckedIntent.draftHash)
-          throw new Error('发布回执与意图草稿版本不一致，拒绝解除锁定');
-        if (recheckedReceipt.fileHash !== actualHash)
-          throw new Error('目标笔记内容与发布回执不一致，拒绝解除锁定');
-        if (recheckedProof && recheckedProof.fileHash !== recheckedReceipt.fileHash)
-          throw new Error('发布凭证与回执哈希不一致，拒绝解除锁定');
-      }
-      if (absPath) {
-        const liveStat = fs.lstatSync(absPath, { bigint: true });
-        if (liveStat.isSymbolicLink() || !liveStat.isFile())
-          throw new Error('目标笔记不是普通文件，拒绝解除锁定');
-        const liveIdentity: VaultFileIdentity = {
-          dev: liveStat.dev.toString(),
-          ino: liveStat.ino.toString(),
-          birthtimeNs: liveStat.birthtimeNs.toString()
-        };
-        if (!currentIdentity || !sameIdentity(currentIdentity, liveIdentity))
-          throw new Error('目标笔记在归档前发生变化');
-        const fd = fs.openSync(absPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
-        let finalHash = '';
-        try {
-          const fdStat = fs.fstatSync(fd, { bigint: true });
-          if (!fdStat.isFile()) throw new Error('目标笔记不是普通文件，拒绝解除锁定');
-          if (
-            !sameIdentity(currentIdentity, {
-              dev: fdStat.dev.toString(),
-              ino: fdStat.ino.toString(),
-              birthtimeNs: fdStat.birthtimeNs.toString()
-            })
-          )
-            throw new Error('目标笔记在归档前发生变化');
-          finalHash = crypto.createHash('sha256').update(fs.readFileSync(fd)).digest('hex');
-        } finally {
-          fs.closeSync(fd);
-        }
-        if (finalHash !== actualHash) throw new Error('目标笔记内容在归档前发生变化，拒绝解除锁定');
-        const postStat = fs.lstatSync(absPath, { bigint: true });
-        if (
-          postStat.isSymbolicLink() ||
-          !postStat.isFile() ||
-          !sameIdentity(currentIdentity, {
-            dev: postStat.dev.toString(),
-            ino: postStat.ino.toString(),
-            birthtimeNs: postStat.birthtimeNs.toString()
-          })
-        )
-          throw new Error('目标笔记在归档前发生变化');
-      }
-      const archive = path.join(this.options.draftsDir, 'publish-intents-archive');
-      fs.mkdirSync(archive, { recursive: true, mode: 0o700 });
-      fs.renameSync(
-        source,
-        path.join(archive, `${path.basename(source)}-${crypto.randomBytes(12).toString('hex')}`)
+    relPath = relPath.replace(/\/+$/, '');
+    if (relPath !== 'notes' && !relPath.startsWith('notes/')) return;
+    let boundTask: string | null = null;
+    try {
+      boundTask = this.options.getBoundTaskId?.(relPath) ?? null;
+    } catch {
+      boundTask = null;
+    }
+    const relKey = normalizeAliasPath(relPath);
+    const matching = this.readIntentRecords().records.filter((record) => {
+      const targetKey = normalizeAliasPath(record.intent.relPath);
+      return (
+        record.intent.relPath === relPath ||
+        targetKey === relKey ||
+        boundTask === record.intent.taskId
       );
+    });
+    for (const record of matching) {
+      const taskId = record.intent.taskId;
+      const execute = (): void => {
+        const fresh = this.readIntentRecords().records.find((entry) => entry.name === record.name);
+        if (!fresh) return;
+        if (this.isActivelyWriting(taskId, fresh.intent)) throw new Error(ACTIVE_WRITE_MESSAGE);
+        this.archiveIntentRecord(fresh);
+      };
+      if (this.options.withTaskLock) this.options.withTaskLock(taskId, execute);
+      else execute();
+    }
+  }
+
+  private readTaskStatus(taskId: string): { status: string | null; unknown: boolean } {
+    try {
+      const raw = this.options.getTaskStatus(taskId);
+      if (typeof raw !== 'string' || !raw) return { status: null, unknown: false };
+      return { status: raw, unknown: false };
+    } catch {
+      return { status: null, unknown: true };
+    }
+  }
+
+  private isActivelyWriting(taskId: string, intent: VaultPublishIntent): boolean {
+    return this.evaluateWriteState(taskId, intent).active;
+  }
+
+  private evaluateWriteState(taskId: string, intent: VaultPublishIntent): IntentWriteState {
+    const task = this.readTaskStatus(taskId);
+    // 任务不存在 / 已删除：绝不锁定用户文件（即使外部状态回调异常）。
+    if (!task.unknown && task.status === null) {
+      return {
+        active: false,
+        liveProbeDecided: false,
+        status: task.status,
+        statusUnknown: task.unknown
+      };
+    }
+
+    const liveRunProbe = this.options.hasActiveRun;
+    let activeRun = false;
+    let liveRunDecided = false;
+    if (typeof liveRunProbe === 'function') {
+      try {
+        const result = liveRunProbe.call(this.options, taskId, intent);
+        if (result === false) {
+          activeRun = false;
+          liveRunDecided = true;
+        } else if (result === true) {
+          activeRun = true;
+          liveRunDecided = true;
+        }
+      } catch {
+        liveRunDecided = false;
+      }
+    }
+    if (activeRun) {
+      return {
+        active: true,
+        liveProbeDecided: true,
+        status: task.status,
+        statusUnknown: task.unknown
+      };
+    }
+    // A live probe that explicitly says "not writing" is authoritative: a
+    // fresh residual intent plus a queued/preparing task label must not lock
+    // the note for five minutes. Status TTL remains only for callers without
+    // an injected live probe.
+    if (liveRunDecided) {
+      return {
+        active: false,
+        liveProbeDecided: true,
+        status: task.status,
+        statusUnknown: task.unknown
+      };
+    }
+
+    return {
+      active: Boolean(
+        task.status && ACTIVE_WRITING_STATUSES.has(task.status) && !this.isIntentExpired(intent)
+      ),
+      liveProbeDecided: false,
+      status: task.status,
+      statusUnknown: task.unknown
     };
-    if (this.options.withTaskLock) this.options.withTaskLock(taskId, execute);
-    else execute();
+  }
+
+  private isIntentExpired(intent: VaultPublishIntent): boolean {
+    const stamp = intent.updatedAt || intent.createdAt;
+    const parsed = stamp ? Date.parse(stamp) : Number.NaN;
+    if (!Number.isFinite(parsed)) return true;
+    return this.nowMs() - parsed > this.intentTtlMs();
+  }
+
+  private shouldArchiveStaleIntent(intent: VaultPublishIntent): boolean {
+    const state = this.evaluateWriteState(intent.taskId, intent);
+    if (state.statusUnknown) return this.isIntentExpired(intent);
+    if (state.status === null) return true;
+    if (TERMINAL_STALE_STATUSES.has(state.status)) return true;
+    // The exact five-minute false lock: a live probe says no writer, yet the
+    // task label still says queued/preparing. Archive it now.
+    if (state.liveProbeDecided && ACTIVE_WRITING_STATUSES.has(state.status)) return true;
+    return this.isIntentExpired(intent);
+  }
+
+  private nowMs(): number {
+    return this.options.now ? this.options.now() : Date.now();
+  }
+
+  private intentTtlMs(): number {
+    return this.options.intentTtlMs ?? DEFAULT_INTENT_TTL_MS;
+  }
+
+  private archiveIntentRecord(record: IntentRecord): void {
+    try {
+      const currentStat = fs.lstatSync(record.path, { bigint: true });
+      if (
+        !currentStat.isFile() ||
+        currentStat.dev !== record.stat.dev ||
+        currentStat.ino !== record.stat.ino ||
+        currentStat.size !== record.stat.size ||
+        currentStat.mtimeNs !== record.stat.mtimeNs
+      )
+        return;
+      if (fs.readFileSync(record.path, 'utf8') !== record.raw) return;
+      this.moveToArchive(record.path);
+    } catch {
+      // Best effort: a vanished or concurrently rewritten journal must never block the user.
+    }
+  }
+
+  private archiveExpiredCorruptRecords(records: CorruptIntentRecord[]): void {
+    const cutoff = this.nowMs() - this.intentTtlMs();
+    for (const record of records) {
+      try {
+        if (Number(record.stat.mtimeMs) > cutoff) continue;
+        const current = fs.lstatSync(record.path, { bigint: true });
+        if (
+          current.dev !== record.stat.dev ||
+          current.ino !== record.stat.ino ||
+          current.size !== record.stat.size ||
+          current.mtimeNs !== record.stat.mtimeNs
+        )
+          continue;
+        this.moveToArchive(record.path);
+      } catch {
+        // ignore unreadable/vanished corrupt journal
+      }
+    }
+  }
+
+  private moveToArchive(filePath: string): void {
+    const archive = path.join(this.options.draftsDir, 'publish-intents-archive');
+    fs.mkdirSync(archive, { recursive: true, mode: 0o700 });
+    fs.renameSync(
+      filePath,
+      path.join(archive, `${path.basename(filePath)}-${crypto.randomBytes(12).toString('hex')}`)
+    );
+  }
+
+  private readIntentRecords(): {
+    records: IntentRecord[];
+    corrupt: CorruptIntentRecord[];
+  } {
+    const dir = path.join(this.options.draftsDir, 'publish-intents');
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(dir);
+    } catch {
+      return { records: [], corrupt: [] };
+    }
+    const records: IntentRecord[] = [];
+    const corrupt: CorruptIntentRecord[] = [];
+    for (const name of entries.filter((entry) => entry.endsWith('.json'))) {
+      const filePath = path.join(dir, name);
+      try {
+        const stat = fs.lstatSync(filePath, { bigint: true });
+        if (!stat.isFile() || stat.isSymbolicLink()) {
+          corrupt.push({ name, path: filePath, stat });
+          continue;
+        }
+        const raw = fs.readFileSync(filePath, 'utf8');
+        const parsed = JSON.parse(raw) as {
+          taskId?: unknown;
+          proof?: unknown;
+          receipt?: unknown;
+        };
+        if (
+          typeof parsed?.taskId !== 'string' ||
+          !parsed.taskId ||
+          path.basename(vaultPublishIntentPath(this.options.draftsDir, parsed.taskId)) !== name
+        ) {
+          corrupt.push({ name, path: filePath, stat });
+          continue;
+        }
+        const intent = readVaultPublishIntent(this.options.draftsDir, parsed.taskId);
+        if (
+          !intent ||
+          intent.relPath.includes('\\') ||
+          intent.relPath.split('/').some((part) => !part || part.startsWith('.'))
+        ) {
+          corrupt.push({ name, path: filePath, stat });
+          continue;
+        }
+        if (parsed.proof !== undefined && !intent.proof) {
+          corrupt.push({ name, path: filePath, stat });
+          continue;
+        }
+        if (parsed.receipt !== undefined && !intent.receipt) {
+          corrupt.push({ name, path: filePath, stat });
+          continue;
+        }
+        records.push({ name, path: filePath, raw, stat, intent });
+      } catch {
+        try {
+          const stat = fs.lstatSync(filePath, { bigint: true });
+          corrupt.push({ name, path: filePath, stat });
+        } catch {
+          // vanished or unreadable; ignore
+        }
+      }
+    }
+    return { records, corrupt };
   }
 }
