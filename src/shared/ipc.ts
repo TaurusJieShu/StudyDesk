@@ -193,6 +193,13 @@ export interface CardsPayload {
   currentCardId: string | null;
 }
 
+export interface FocusNotePayload {
+  cardId: string;
+  autoInsertNote?: boolean;
+  courseUrl?: string;
+  anchor?: string;
+}
+
 export interface ToastPayload {
   tone: 'info' | 'success' | 'error';
   text: string;
@@ -762,6 +769,7 @@ export const IPC = {
   NotesRead: 'notes:read',
   Snapshot: 'app:snapshot',
   SelectionStart: 'selection:start',
+  CaptureVideoFrame: 'capture:video-frame',
   AudioRequestGrab: 'audio:request-grab',
   CardSaveNote: 'card:save-note',
   CardDelete: 'card:delete',
@@ -869,6 +877,7 @@ export const IPC = {
   PdfListExcerpts: 'pdf:list-excerpts',
   PdfDeleteExcerpt: 'pdf:delete-excerpt',
   PdfPromoteTask: 'pdf:promote-task',
+  PdfPromoteExcerptV3: 'pdf:promote-excerpt-v3',
   // Practice module channels — must stay byte-identical to PRACTICE_IPC_CHANNELS.
   PracticeSummary: 'practice:summary',
   PracticeListQuestions: 'practice:list-questions',

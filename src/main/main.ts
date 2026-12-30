@@ -1,9 +1,11 @@
 import { desktopShortcutLabels, desktopSystemLabels } from '../shared/shortcutLabels';
 import {
   SHORTCUT_CAPTURE_MAX_MS,
+  formatShortcutLabel,
   resolveEffectiveShortcuts,
   toElectronAccelerator,
-  type ShortcutCommandId
+  type ShortcutCommandId,
+  type ShortcutOverrides
 } from '../shared/shortcutRegistry';
 import {
   checkShortcutCommandGate,
@@ -96,6 +98,15 @@ import {
 import { registerStudyDeskHomeIpc } from '../entities/desk/ipcHandlers';
 import { StudyDeskHomeService } from '../entities/desk/service';
 import { createReceiverDeskAdapter } from '../entities/desk/receiverDeskAdapter';
+import {
+  createVideoMcpContext,
+  createVideoMcpDeskAdapter,
+  getPluginHealth
+} from './videoMcpContext';
+import type { VideoMcpContext } from './videoMcpRoutes';
+import { probeMediaBinary } from '../plugins/video-distill/commands';
+import { resolveAsrEffectiveDiagnostic } from './transcriber';
+import { resolveDispatchAsrProvider } from '../shared/asrProvider';
 import type {
   DeskActionEvent,
   DeskChangedEvent,
@@ -138,7 +149,7 @@ import { createLocalOcrProvider } from '../entities/vpm/localOcr';
 import { packIdFor } from '../entities/vpm/pack';
 import { resolveAuthoritativeDurationSeconds } from '../shared/duration';
 import { electronImageProcessor } from './imageProcessor';
-import { CrashGuard } from '../core/crashGuard';
+import { CrashGuard, redactDiagnosticValue } from '../core/crashGuard';
 import { EventBus } from '../core/eventBus';
 import { PluginKernel } from '../core/kernel';
 import { TaskStore } from '../core/taskStore';
@@ -175,6 +186,9 @@ import { draftHashForMarkdown, generateAiDraftForTask } from '../plugins/video-d
 import {
   computeAudioFileVersion,
   enforceLocalTaskAsrPrivacy,
+  isSameDistillVideoIdentity,
+  normalizeDistillVideoIdentity,
+  probeYtDlp,
   type CardAudioRetryBinding,
   type CardAsrOwnership
 } from '../plugins/video-distill/service';
@@ -253,6 +267,7 @@ import {
   type DistillAudioFlushPayload,
   type DistillAudioSplitReason,
   type EnsureVideoGitignoreResult,
+  type FocusNotePayload,
   type GapBackfillStartInput,
   type KbReindexResult,
   type KbSearchResult,
@@ -841,6 +856,9 @@ export const VIDEO_FRAME_PROBE = `(() => {
 })()`;
 
 let runtime: Runtime | null = null;
+let startupReadyForWindow = false;
+let pendingSecondInstanceFocus = false;
+let creatingMainWindow = false;
 let userDataDir = '';
 let config: AppConfig = {};
 let settings: StudyDeskSettings = {
@@ -1097,6 +1115,13 @@ export const LESSON_DRAIN_TIMEOUT_MS = 1800;
 export const RENDERER_AUDIO_FLUSH_TIMEOUT_MS = 600;
 /** W07: bounded wait for plugin disposal before closing SQLite stores. */
 export const QUIT_DISPOSE_TIMEOUT_MS = 6000;
+/** P0-1: graceful window-close / quit tail-flush budget (flush + drain + seal). */
+export const WINDOW_CLOSE_TAIL_FLUSH_TIMEOUT_MS = 4500;
+/** P1-02: a newer start request invalidates every older open→probe→start chain. */
+let startWebDistillRequestSeq = 0;
+let activeStartRequest: { seq: number; resumeTaskId: string | null } | null = null;
+/** P0-1: true while the close/quit tail flush or shutdown owns the session. */
+let distillTailFlushInProgress = false;
 
 export interface AudioGrabContext {
   cardId: string;
@@ -1236,6 +1261,76 @@ export function isSelectionSnapshotStale(
   if (meta.viewGeneration !== current.viewGeneration) return true;
   if (meta.courseUrl && current.url !== meta.courseUrl) return true;
   return false;
+}
+
+export const COURSE_HIDDEN_CAPTURE_HINT = '请先切回分栏显示视频画面后再截帧';
+
+/** R4 #3: platform-aware hint when direct video frame capture finds no usable video frame. */
+export function formatDirectFrameMissingToast(
+  platform: string = process.platform,
+  shortcuts?: ShortcutOverrides
+): string {
+  const effective = resolveEffectiveShortcuts(shortcuts);
+  const selectBinding = effective['notes.selectCaptureFrame'] || 'Mod+Alt+S';
+  const label = formatShortcutLabel(selectBinding, platform);
+  return `当前页未检测到视频画面，请改用自由框选 (${label})`;
+}
+
+/** R4 #3: reject a direct frame capture if navigation or canonical lesson identity moved mid-probe. */
+export function isDirectFrameCaptureStale(
+  snapshot: { url: string; viewGeneration: number },
+  current: { url: string; viewGeneration: number }
+): boolean {
+  if (snapshot.viewGeneration !== current.viewGeneration) return true;
+  const startCanonical = canonicalizeLessonUrl(snapshot.url);
+  const currentCanonical = canonicalizeLessonUrl(current.url);
+  if (startCanonical !== currentCanonical) return true;
+  if (snapshot.url && current.url && snapshot.url !== current.url) return true;
+  return false;
+}
+
+export interface DirectFrameCaptureDeps {
+  getSnapshot: () => { url: string; viewGeneration: number } | null;
+  captureFrame: (options: CaptureCourseFrameOptions) => Promise<CapturedCourseFrame | null>;
+  saveCard: (frame: CapturedCourseFrame, snapshotUrl: string) => void;
+  toast: (tone: 'info' | 'success' | 'error', text: string) => void;
+  platform: string;
+  shortcuts?: ShortcutOverrides;
+}
+
+/**
+ * R4 #3: direct frame capture disables viewport fallback by default and
+ * re-validates page generation + URL/canonical lesson identity before saving.
+ */
+export async function runDirectVideoFrameCapture(
+  deps: DirectFrameCaptureDeps
+): Promise<'saved' | 'missing' | 'stale'> {
+  const start = deps.getSnapshot();
+  if (!start || !start.url || start.url.startsWith('file:')) {
+    deps.toast('info', '请先打开一个视频或课程页面后再插帧');
+    return 'missing';
+  }
+  const frame = await deps.captureFrame({
+    allowViewportFallback: false,
+    ignoreDistillPause: true
+  });
+  const after = deps.getSnapshot();
+  if (
+    !after ||
+    isDirectFrameCaptureStale(start, after) ||
+    (frame?.url
+      ? isDirectFrameCaptureStale(start, { url: frame.url, viewGeneration: after.viewGeneration })
+      : false)
+  ) {
+    deps.toast('info', '页面已切换来源，本次插帧已取消，请重试');
+    return 'stale';
+  }
+  if (!frame || frame.png.length === 0 || frame.captureSource === 'viewport') {
+    deps.toast('info', formatDirectFrameMissingToast(deps.platform, deps.shortcuts));
+    return 'missing';
+  }
+  deps.saveCard(frame, start.url);
+  return 'saved';
 }
 
 /** W08: two course-view rectangles describe the same geometry. */
@@ -2788,7 +2883,17 @@ export async function deleteSingleTaskFrameGuarded(
     const result = deleteTaskFrame(inspectorDeps, taskId, cardId, {
       activeNoteRefs: activeNoteRefs
     });
-    if (result.ok) deps.emitCardsChanged(taskDay);
+    if (result.ok) {
+      // P1-10: keep the live capture session's pool/counts aligned with a human
+      // deletion before any later progress patch can write stale numbers back.
+      try {
+        const service = videoDistill?.service as VideoDistillSourceService | undefined;
+        service?.syncManualFrameDeletion?.(taskId, cardId);
+      } catch {
+        // best effort; the DB deletion already committed
+      }
+      deps.emitCardsChanged(taskDay);
+    }
     return result;
   } catch (error) {
     return {
@@ -3126,8 +3231,11 @@ export function executeShortcutDispatchForMain(
     isOutputMuted?: () => boolean;
     adjustZoom?: (target: 'auto' | 'ui' | 'course', action: 'in' | 'out' | 'reset') => void;
     beginSelection?: () => unknown;
+    captureVideoFrame?: () => unknown;
     requestAudioGrab?: () => unknown;
     sendToMainUi?: (channel: string, payload?: unknown) => void;
+    toast?: (tone: 'info' | 'success' | 'error', text: string) => void;
+    isCourseVisible?: () => boolean;
     modalOpen?: boolean;
     activeModule?: string | null;
     courseFocused?: boolean;
@@ -3139,8 +3247,14 @@ export function executeShortcutDispatchForMain(
   const getMuted = deps?.isOutputMuted ?? (() => outputMuted);
   const zoom = deps?.adjustZoom ?? adjustZoom;
   const startSelect = deps?.beginSelection ?? (() => void beginSelection());
+  const captureFrameDirect = deps?.captureVideoFrame ?? (() => void captureVideoFrameToNote());
   const audioGrab = deps?.requestAudioGrab ?? (() => requestAudioGrab());
   const sendMain = deps?.sendToMainUi ?? ((channel: string, payload?: unknown) => sendToUi(channel, payload));
+  const notifyToast =
+    deps?.toast ??
+    (deps?.sendToMainUi
+      ? (tone: 'info' | 'success' | 'error', text: string) => sendMain(IPC.Toast, { tone, text })
+      : toast);
   const targetModuleId =
     targetWc && targetWc !== runtime?.win.webContents
       ? moduleRoleByWebContentsId.get(targetWc.id) ?? null
@@ -3184,7 +3298,29 @@ export function executeShortcutDispatchForMain(
     }
     return;
   }
+  if (action.kind === 'capture-frame') {
+    const courseVisible = deps?.isCourseVisible
+      ? deps.isCourseVisible()
+      : windowManager
+        ? windowManager.isCourseVisible()
+        : true;
+    if (!courseVisible) {
+      notifyToast('info', COURSE_HIDDEN_CAPTURE_HINT);
+      return;
+    }
+    captureFrameDirect();
+    return;
+  }
   if (action.kind === 'capture-selection') {
+    const courseVisible = deps?.isCourseVisible
+      ? deps.isCourseVisible()
+      : windowManager
+        ? windowManager.isCourseVisible()
+        : true;
+    if (!courseVisible) {
+      notifyToast('info', COURSE_HIDDEN_CAPTURE_HINT);
+      return;
+    }
     startSelect();
     return;
   }
@@ -3272,10 +3408,34 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   });
 }
 
+export function initializeStartupKbStore(input: {
+  dbPath: string;
+  vaultRoot: string;
+  scheduleLegacyReindex?: (kb: KbStore) => void;
+}): { kbStore: KbStore; legacyUpgradeReindexScheduled: boolean } {
+  const kb = new KbStore(input.dbPath);
+  kb.init();
+  kb.setActiveVaultRoot(input.vaultRoot);
+  const legacyUpgradeReindexScheduled = kb.hasLegacyUnscopedVaultNotes();
+  if (legacyUpgradeReindexScheduled) {
+    input.scheduleLegacyReindex?.(kb);
+  }
+  return { kbStore: kb, legacyUpgradeReindexScheduled };
+}
+
+export function sanitizeLogData(data: object): Record<string, unknown> {
+  const redacted = redactDiagnosticValue(data);
+  if (redacted && typeof redacted === 'object' && !Array.isArray(redacted)) {
+    return redacted as Record<string, unknown>;
+  }
+  return { detail: redacted };
+}
+
 function appendLog(type: string, data: object = {}): void {
   try {
-    const line = `${JSON.stringify({ at: new Date().toISOString(), type, ...data })}\n`;
-    fs.appendFileSync(path.join(userDataDir, 'studydesk.log'), line);
+    const safeData = sanitizeLogData(data);
+    const line = `${JSON.stringify({ at: new Date().toISOString(), type, ...safeData })}\n`;
+    crashGuard.appendLogLine(line);
   } catch {
     // Logging is diagnostics only.
   }
@@ -5157,6 +5317,9 @@ async function handleCanonicalLessonChange(
   if (!canonical) return;
   const sameUrl = canonical === lastCanonicalCourseUrl;
   if (sameUrl && options.forceMediaSwitch !== true) return;
+  // P1-02: navigating to another lesson invalidates any in-flight start chain
+  // that was prepared against the previous page.
+  if (!sameUrl) startWebDistillRequestSeq += 1;
   const previous = lastCanonicalCourseUrl;
   lastCanonicalCourseUrl = canonical;
   const realMediaTitle = normalizeMediaTitle(options.mediaTitle);
@@ -5618,7 +5781,10 @@ async function beginSelection(): Promise<boolean> {
   if (isSelectionOrphaned()) resetSelectionState('orphan-before-start', { focusMain: false });
   if (!runtime || selection.active || captureBusy) return false;
   if (!runtime.win.isVisible() && !E2E) return false;
-  if (windowManager && !windowManager.isCourseVisible()) return false;
+  if (windowManager && !windowManager.isCourseVisible()) {
+    toast('info', COURSE_HIDDEN_CAPTURE_HINT);
+    return false;
+  }
   const view = runtime.courseView.webContents;
   const wcUrl = view.getURL();
   const isStart = wcUrl.startsWith('file:');
@@ -5826,17 +5992,145 @@ async function completeSelection(raw: Rect): Promise<void> {
       followingToday = writeDay === captureDay;
     }
     currentCardId = id;
+    const anchor = formatAnchor(resolvedMeta.anchorSeconds);
     reloadCards();
     broadcastCards();
     broadcastState();
     runtime.win.webContents.focus();
-    sendToUi(IPC.FocusNote, { cardId: id });
-    toast('success', `已落卡 · ${formatAnchor(resolvedMeta.anchorSeconds)}`);
+    sendToUi(IPC.FocusNote, {
+      cardId: id,
+      autoInsertNote: true,
+      courseUrl: resolvedMeta.courseUrl,
+      anchor
+    } satisfies FocusNotePayload);
+    if (
+      shellActiveModuleHint !== null &&
+      shellActiveModuleHint !== 'workbench' &&
+      shellActiveModuleHint !== 'notes'
+    ) {
+      toast('success', `已落卡 · ${anchor}`);
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     appendLog('card-persist-error', { message });
     toast('error', `落卡失败：${message}`);
     if (!runtime.win.isDestroyed()) runtime.win.webContents.focus();
+  } finally {
+    captureBusy = false;
+  }
+}
+
+async function captureVideoFrameToNote(): Promise<boolean> {
+  if (!runtime || captureBusy || selection.active) return false;
+  if (windowManager && !windowManager.isCourseVisible()) {
+    toast('info', COURSE_HIDDEN_CAPTURE_HINT);
+    return false;
+  }
+  const wc = runtime.courseView.webContents;
+  if (wc.isDestroyed()) return false;
+  const readCourseSnapshot = (): { url: string; viewGeneration: number } | null => {
+    if (!runtime || runtime.courseView.webContents.isDestroyed()) return null;
+    try {
+      return {
+        url: runtime.courseView.webContents.getURL(),
+        viewGeneration: courseViewGeneration
+      };
+    } catch {
+      return null;
+    }
+  };
+  captureBusy = true;
+  const started = performance.now();
+  try {
+    const outcome = await runDirectVideoFrameCapture({
+      getSnapshot: readCourseSnapshot,
+      captureFrame: (options) => captureCourseFrame(options),
+      platform: process.platform,
+      shortcuts: settings.shortcuts,
+      toast,
+      saveCard: (frame, snapshotUrl) => {
+        const png = frame.png;
+        const pixels = pngPixelSize(png) ?? {
+          width: frame.videoWidth || 0,
+          height: frame.videoHeight || 0
+        };
+        const now = nowDate();
+        refreshDayIfNeeded();
+        const resolvedUrl = frame.url || snapshotUrl;
+        const resolvedTitle = cleanTitle(frame.title) || '未命名媒体';
+        const writeDay = currentWriteDay(resolvedUrl);
+        const id = cardIdFor(now, crypto.randomBytes(2).toString('hex'));
+        const saved = store.saveCard({
+          id,
+          day: writeDay,
+          created: formatLocalIso(now),
+          course: resolvedTitle,
+          courseUrl: resolvedUrl,
+          anchorSeconds: frame.anchorSeconds,
+          source: 'webview',
+          track: 'manual',
+          captureSource: 'manual-frame',
+          durationSeconds: frame.durationSeconds,
+          width: pixels.width,
+          height: pixels.height,
+          png
+        });
+        frameFeedback?.recordManualCapture(saved, id, () => ({
+          durationSeconds: frame.durationSeconds,
+          mediaKey: frame.mediaKey
+        }));
+        const totalMs = Math.round((performance.now() - started) * 10) / 10;
+        lastPersist = {
+          cardId: id,
+          rect: { x: 0, y: 0, width: pixels.width, height: pixels.height },
+          captureMs: totalMs,
+          writeMs: saved.writeMs,
+          pngBytes: png.length,
+          pixelWidth: pixels.width,
+          pixelHeight: pixels.height,
+          scaleX: 1,
+          scaleY: 1,
+          scaleMismatch: false,
+          clippedByViewport: false,
+          totalMs,
+          at: formatLocalIso(now)
+        };
+        appendLog('card-persisted', {
+          ...lastPersist,
+          day: writeDay,
+          captureSource: 'manual-frame',
+          sourceTier: frame.captureSource
+        });
+        if (selectedDay !== writeDay) {
+          selectedDay = writeDay;
+          followingToday = writeDay === captureDay;
+        }
+        currentCardId = id;
+        const anchor = formatAnchor(frame.anchorSeconds);
+        reloadCards();
+        broadcastCards();
+        broadcastState();
+        sendToUi(IPC.FocusNote, {
+          cardId: id,
+          autoInsertNote: true,
+          courseUrl: resolvedUrl,
+          anchor
+        } satisfies FocusNotePayload);
+        if (
+          shellActiveModuleHint !== null &&
+          shellActiveModuleHint !== 'workbench' &&
+          shellActiveModuleHint !== 'notes'
+        ) {
+          toast('success', `已落卡 · ${anchor}`);
+        }
+      }
+    });
+    return outcome === 'saved';
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    appendLog('card-frame-persist-error', { message });
+    toast('error', `直接插帧失败：${message}`);
+    return false;
   } finally {
     captureBusy = false;
   }
@@ -7205,13 +7499,42 @@ function courseStateUrlSafe(): string {
   }
 }
 
-async function handleExtensionCapture(capture: DecodedCapture): Promise<CaptureOutcome> {
+export interface ExtensionCaptureDeps {
+  store: StudyStore;
+  taskStore: Pick<TaskStore, 'getTask'>;
+  frameFeedback: Pick<FrameFeedbackStore, 'recordManualCapture'> | null;
+  now: () => Date;
+  refreshDayIfNeeded: () => void;
+  getCaptureDay: () => string;
+  getSelectedDay: () => string;
+  activeDistillTask: () => { taskId: string; day?: string; sourceUrl?: string } | null;
+  storeCapabilities: () => Partial<CardStoreLike>;
+  reloadCards: () => void;
+  broadcastCards: () => void;
+  broadcastCardsForDay: (day: string) => void;
+  broadcastState: () => void;
+  setCurrentCardId: (cardId: string) => void;
+  toast: (tone: 'info' | 'success' | 'error', text: string) => void;
+  appendLog: (type: string, data?: object) => void;
+  onCaptureRecorded?: (report: ExtensionCaptureReport) => void;
+  syncAudioChunk: typeof syncExtensionAudioChunkAfterTranscribe;
+  enforceAsrPrivacy: (input: {
+    cardId: string;
+    taskIdHint?: string | null;
+  }) => ExtensionCaptureTranscriptionAuth;
+  transcribeAudio: (params: Parameters<typeof transcribeExtensionAudio>[0]) => Promise<void> | void;
+}
+
+export async function executeExtensionCapture(
+  capture: DecodedCapture,
+  deps: ExtensionCaptureDeps
+): Promise<CaptureOutcome> {
   if (!capture.image || capture.image.buffer.length < 64) {
     return { error: '缺少截图图片（image data URL）' };
   }
   const payload = capture.payload;
-  const now = nowDate();
-  refreshDayIfNeeded();
+  const now = deps.now();
+  deps.refreshDayIfNeeded();
   const operationId =
     typeof payload.operationId === 'string' && payload.operationId.trim()
       ? payload.operationId.trim().slice(0, 200)
@@ -7221,12 +7544,12 @@ async function handleExtensionCapture(capture: DecodedCapture): Promise<CaptureO
     // original card instead of writing a duplicate image/audio/card.
     let existingOperation: { cardId: string; anchor: string } | null = null;
     try {
-      existingOperation = store.findCardByOperationId(operationId);
+      existingOperation = deps.store.findCardByOperationId(operationId);
     } catch {
       existingOperation = null;
     }
     if (existingOperation) {
-      appendLog('extension-capture-idempotent-replay', {
+      deps.appendLog('extension-capture-idempotent-replay', {
         operationId,
         cardId: existingOperation.cardId
       });
@@ -7261,8 +7584,8 @@ async function handleExtensionCapture(capture: DecodedCapture): Promise<CaptureO
   // its own day. Unparseable / missing timestamps fall back to the receive day.
   const captured = parseCapturedAtStudyDay(payload.capturedAt, now.getTime());
   const writeDay = resolveActiveSessionDay({
-    captureDay: captured?.day ?? captureDay,
-    activeTask: activeDistillTask(),
+    captureDay: captured?.day ?? deps.getCaptureDay(),
+    activeTask: deps.activeDistillTask(),
     currentCourseUrl: url
   });
   const id = cardIdFor(now, crypto.randomBytes(2).toString('hex'));
@@ -7276,7 +7599,7 @@ async function handleExtensionCapture(capture: DecodedCapture): Promise<CaptureO
   let audioExt = '';
   if (capture.audio && capture.audio.buffer.length > 0) {
     audioExt = extensionForMime(capture.audio.mime, 'webm');
-    audioRelative = store.writeAudio(writeDay, id, capture.audio.buffer, audioExt);
+    audioRelative = deps.store.writeAudio(writeDay, id, capture.audio.buffer, audioExt);
   }
   const captionCues = normalizeCaptionCues(payload.captions);
   const captions = captionCues.map((cue) => {
@@ -7297,7 +7620,7 @@ async function handleExtensionCapture(capture: DecodedCapture): Promise<CaptureO
   );
   if (videoDurationSeconds === null) {
     try {
-      const peers = store
+      const peers = deps.store
         .listAllWithMeta()
         .filter(
           (card) =>
@@ -7378,7 +7701,7 @@ async function handleExtensionCapture(capture: DecodedCapture): Promise<CaptureO
     }
     return 1;
   })();
-  const saved = store.saveCard({
+  const saved = deps.store.saveCard({
     id,
     day: writeDay,
     created: formatLocalIso(now),
@@ -7398,6 +7721,7 @@ async function handleExtensionCapture(capture: DecodedCapture): Promise<CaptureO
         ? 'extension-auto'
         : 'extension-capture',
     captions,
+    note: typeof payload.note === 'string' ? payload.note.trim().slice(0, 200) : '',
     transcript,
     transcriptSource:
       transcript.length > 0 ? (captionsTruncated ? 'captions-truncated' : 'captions') : null,
@@ -7409,18 +7733,20 @@ async function handleExtensionCapture(capture: DecodedCapture): Promise<CaptureO
     height,
     png: capture.image.buffer
   });
-  frameFeedback?.recordManualCapture(saved, id, () => ({
-    durationSeconds: videoDurationSeconds,
-    mediaKey: typeof payload.mediaKey === 'string' ? payload.mediaKey : undefined,
-    task: extensionTaskId ? taskStore.getTask(extensionTaskId) : null
-  }));
+  if (payload.action === 'manual-crop') {
+    deps.frameFeedback?.recordManualCapture(saved, id, () => ({
+      durationSeconds: videoDurationSeconds,
+      mediaKey: typeof payload.mediaKey === 'string' ? payload.mediaKey : undefined,
+      task: extensionTaskId ? deps.taskStore.getTask(extensionTaskId) : null
+    }));
+  }
   // Astra R1 P1-2 / P0-1: persist extension audio sidecar metadata (wall-clock
   // duration, video [start, end], playbackRate, rateSegments, sessionId) so
   // promote, coverage and offline retry keep wall-clock and video span cleanly
   // separated and remap 2x/3x transcripts accurately.
   if (audioRelative) {
     try {
-      const audioAbs = store.resolveAsset(audioRelative);
+      const audioAbs = deps.store.resolveAsset(audioRelative);
       const videoStart = audioWindow.audioWindowStart ?? startedAtSeconds ?? t;
       const videoEnd =
         endedAtSeconds !== undefined
@@ -7443,13 +7769,13 @@ async function handleExtensionCapture(capture: DecodedCapture): Promise<CaptureO
       };
       fs.writeFileSync(`${audioAbs}.meta.json`, JSON.stringify(sidecar), 'utf8');
     } catch (sidecarError) {
-      appendLog('extension-audio-sidecar-error', {
+      deps.appendLog('extension-audio-sidecar-error', {
         cardId: saved.card.id,
         message: sidecarError instanceof Error ? sidecarError.message : String(sidecarError)
       });
     }
   }
-  lastExtensionCapture = {
+  const report: ExtensionCaptureReport = {
     cardId: saved.card.id,
     transport: capture.transport,
     rawSource: capture.rawSource,
@@ -7468,29 +7794,30 @@ async function handleExtensionCapture(capture: DecodedCapture): Promise<CaptureO
     },
     at: formatLocalIso(now)
   };
-  appendLog(isDistillTrack ? 'extension-distill-capture' : 'extension-capture', {
-    ...lastExtensionCapture,
+  deps.onCaptureRecorded?.(report);
+  deps.appendLog(isDistillTrack ? 'extension-distill-capture' : 'extension-capture', {
+    ...report,
     day: writeDay,
     track: isDistillTrack ? 'distill' : 'manual',
     sessionId: typeof payload.sessionId === 'string' ? payload.sessionId : null
   });
-  const storeCap = storeCapabilities();
+  const storeCap = deps.storeCapabilities();
   // E01: auto-distill captures stay in the background — never steal the
   // foreground card/focus and never spam a success toast.
-  if (!isDistillTrack) currentCardId = saved.card.id;
-  if (selectedDay === writeDay) reloadCards();
-  broadcastCards();
-  broadcastState();
-  if (!isDistillTrack) toast('success', `已从扩展收到速记 · ${saved.card.anchor}`);
+  if (!isDistillTrack) deps.setCurrentCardId(saved.card.id);
+  if (deps.getSelectedDay() === writeDay) deps.reloadCards();
+  deps.broadcastCards();
+  deps.broadcastState();
+  if (!isDistillTrack) deps.toast('success', `已从扩展收到速记 · ${saved.card.anchor}`);
   if (transcript.length > 0) {
     storeCap.setTranscriptStatus?.(writeDay, saved.card.id, 'ok', null);
-    syncExtensionAudioChunkAfterTranscribe({
+    deps.syncAudioChunk({
       cardId: saved.card.id,
       status: 'ok',
       segments: transcript,
       durationSeconds: wallClockAudioSeconds
     });
-    broadcastCardsForDay(writeDay);
+    deps.broadcastCardsForDay(writeDay);
   }
   // E07: partial / truncated captions must not block audio ASR for the rest.
   const shouldTranscribe =
@@ -7504,35 +7831,39 @@ async function handleExtensionCapture(capture: DecodedCapture): Promise<CaptureO
       captionCoverageRatio
     });
   if (shouldTranscribe && audioRelative) {
-    const captureTaskIdHint =
-      extensionTaskId ?? (isDistillTrack ? (activeDistillTask()?.taskId ?? null) : null);
-    const auth = enforceExtensionCaptureAsrPrivacy({
+    if (isDistillTrack && !extensionTaskId) {
+      storeCap.setTranscriptStatus?.(writeDay, saved.card.id, 'pending', null);
+      deps.broadcastCardsForDay(writeDay);
+      return { cardId: saved.card.id, anchor: saved.card.anchor };
+    }
+    const captureTaskIdHint = extensionTaskId;
+    const auth = deps.enforceAsrPrivacy({
       cardId: saved.card.id,
       taskIdHint: captureTaskIdHint
     });
     if (!auth.ok) {
       const error = auth.error ?? '无法确认任务的本地 ASR 锁';
       storeCap.setTranscriptStatus?.(writeDay, saved.card.id, 'failed', error);
-      syncExtensionAudioChunkAfterTranscribe({
+      deps.syncAudioChunk({
         cardId: saved.card.id,
         status: 'failed',
         error
       });
-      appendLog('extension-audio-transcribe-privacy-blocked', {
+      deps.appendLog('extension-audio-transcribe-privacy-blocked', {
         cardId: saved.card.id,
         taskId: captureTaskIdHint,
         reason: auth.reason ?? null
       });
-      toast('error', `扩展录音转写已拒绝：${error}`);
-      broadcastCardsForDay(writeDay);
+      deps.toast('error', `扩展录音转写已拒绝：${error}`);
+      deps.broadcastCardsForDay(writeDay);
     } else {
       storeCap.setTranscriptStatus?.(writeDay, saved.card.id, 'pending', null);
-      broadcastCardsForDay(writeDay);
-      void transcribeExtensionAudio({
+      deps.broadcastCardsForDay(writeDay);
+      void deps.transcribeAudio({
         day: writeDay,
         cardId: saved.card.id,
         audioRel: audioRelative,
-        audioAbs: store.resolveAsset(audioRelative),
+        audioAbs: deps.store.resolveAsset(audioRelative),
         audioExt,
         title,
         url,
@@ -7548,6 +7879,35 @@ async function handleExtensionCapture(capture: DecodedCapture): Promise<CaptureO
     }
   }
   return { cardId: saved.card.id, anchor: saved.card.anchor };
+}
+
+async function handleExtensionCapture(capture: DecodedCapture): Promise<CaptureOutcome> {
+  return executeExtensionCapture(capture, {
+    store,
+    taskStore,
+    frameFeedback,
+    now: nowDate,
+    refreshDayIfNeeded,
+    getCaptureDay: () => captureDay,
+    getSelectedDay: () => selectedDay,
+    activeDistillTask,
+    storeCapabilities,
+    reloadCards,
+    broadcastCards,
+    broadcastCardsForDay,
+    broadcastState,
+    setCurrentCardId: (cardId) => {
+      currentCardId = cardId;
+    },
+    toast,
+    appendLog,
+    onCaptureRecorded: (report) => {
+      lastExtensionCapture = report;
+    },
+    syncAudioChunk: syncExtensionAudioChunkAfterTranscribe,
+    enforceAsrPrivacy: enforceExtensionCaptureAsrPrivacy,
+    transcribeAudio: transcribeExtensionAudio
+  });
 }
 
 function runExportPack(payload: NotesExportPayload): NotesExportResponse {
@@ -7760,6 +8120,7 @@ async function startReceiver(): Promise<void> {
     vpm: vpmService ?? undefined,
     routes: routeRegistry,
     tasks: taskStore,
+    videoMcp: buildVideoMcpReceiverContext(),
     logger: appendLog
   };
   try {
@@ -9021,8 +9382,161 @@ async function revealPracticeV2Export(raw: unknown): Promise<RevealExportV2Resul
   return { ok: true, path: real };
 }
 
-let vaultQuitApproved = false;
-let vaultQuitPending = false;
+export interface AppQuitCoordinatorDeps {
+  silent: boolean;
+  getIsQuitting: () => boolean;
+  setIsQuitting: (value: boolean) => void;
+  flushWindows: () => Promise<boolean>;
+  releaseWindows: () => void;
+  flushDistillTail: () => Promise<void>;
+  relaunch: () => void;
+  quit: () => void;
+  beginShutdown: () => void;
+}
+
+export interface AppQuitCoordinator {
+  requestRelaunch: () => void;
+  approveQuit: () => void;
+  isQuitApproved: () => boolean;
+  isRelaunchRequested: () => boolean;
+  handleBeforeQuit: (event: { preventDefault(): void }) => void;
+}
+
+/**
+ * Coordinates relaunch requests with Vault save-confirmation gating so a
+ * cancelled quit aborts the relaunch and an approved quit schedules relaunch
+ * at most once.
+ */
+export function createAppQuitCoordinator(deps: AppQuitCoordinatorDeps): AppQuitCoordinator {
+  let vaultQuitApproved = false;
+  let vaultQuitPending = false;
+  let relaunchRequested = false;
+  return {
+    requestRelaunch() {
+      relaunchRequested = true;
+      deps.quit();
+    },
+    approveQuit() {
+      vaultQuitApproved = true;
+    },
+    isQuitApproved() {
+      return vaultQuitApproved;
+    },
+    isRelaunchRequested() {
+      return relaunchRequested;
+    },
+    handleBeforeQuit(event) {
+      if (!deps.silent && !vaultQuitApproved) {
+        event.preventDefault();
+        if (vaultQuitPending) return;
+        vaultQuitPending = true;
+        void (async () => {
+          let approved = false;
+          try {
+            approved = await deps.flushWindows();
+          } catch {
+            approved = false;
+          }
+          if (!approved) {
+            vaultQuitPending = false;
+            relaunchRequested = false;
+            deps.releaseWindows();
+            return;
+          }
+          await deps.flushDistillTail();
+          vaultQuitPending = false;
+          vaultQuitApproved = true;
+          deps.quit();
+        })();
+        return;
+      }
+      // W07: stop intake first, wait (bounded 6s) for active distill sessions /
+      // tasks to persist via kernel.disposeAll(), and only then close SQLite.
+      event.preventDefault();
+      if (deps.getIsQuitting()) return;
+      deps.setIsQuitting(true);
+      if (relaunchRequested) {
+        relaunchRequested = false;
+        deps.relaunch();
+      }
+      deps.beginShutdown();
+    }
+  };
+}
+
+export interface StartupFailureDeps {
+  crashGuard: Pick<CrashGuard, 'record'>;
+  showErrorBox: (title: string, content: string) => void;
+  approveQuit: () => void;
+  quit: () => void;
+}
+
+export function handleStartupFailure(error: unknown, deps: StartupFailureDeps): void {
+  deps.crashGuard.record('startup-failed', error);
+  try {
+    deps.showErrorBox('StudyDesk 启动失败', '初始化失败，请检查资料目录后重试。');
+  } catch {
+    /* Headless startup. */
+  }
+  deps.approveQuit();
+  try {
+    deps.quit();
+  } catch (quitError) {
+    deps.crashGuard.record('startup-quit-failed', quitError);
+  }
+}
+
+let pendingQuitWindows: BrowserWindow[] = [];
+const appQuitCoordinator = createAppQuitCoordinator({
+  silent: SILENT_E2E,
+  getIsQuitting: () => isQuitting,
+  setIsQuitting: (value) => {
+    isQuitting = value;
+  },
+  flushWindows: async () => {
+    pendingQuitWindows = [...(runtime ? [runtime.win] : []), ...vaultModuleWindows];
+    const results = await Promise.all(pendingQuitWindows.map(flushVaultWindow));
+    return results.every(Boolean);
+  },
+  releaseWindows: () => {
+    const windows = pendingQuitWindows;
+    pendingQuitWindows = [];
+    windows.forEach(releaseVaultWindow);
+  },
+  flushDistillTail: async () => {
+    // P0-1: the same confirmed tail flush as a window close, BEFORE the
+    // quit sets `isQuitting` (later chunks would be rejected). Rejecting new
+    // starts is implicit: this path owns the single stop.
+    let tail = null as DistillCloseFlushResult | null;
+    distillTailFlushInProgress = true;
+    startWebDistillRequestSeq += 1;
+    const service = videoDistill?.service as VideoDistillSourceService | undefined;
+    if (service) {
+      try {
+        tail = await flushActiveDistillTailForClose({
+          service,
+          timeoutMs: WINDOW_CLOSE_TAIL_FLUSH_TIMEOUT_MS
+        });
+      } catch (error) {
+        appendLog('distill-quit-tail-flush-error', {
+          message: error instanceof Error ? error.message : String(error)
+        });
+      }
+    }
+    if (tail?.timedOut) {
+      appendLog('distill-quit-tail-incomplete', {
+        taskId: tail.taskId,
+        flushConfirmed: tail.flushConfirmed,
+        drained: tail.drained,
+        pendingChunks: tail.pendingChunks
+      });
+    }
+    pendingQuitWindows = [];
+  },
+  relaunch: () => app.relaunch(),
+  quit: () => app.quit(),
+  beginShutdown: () => beginGracefulShutdown()
+});
 async function flushVaultWindow(win: BrowserWindow): Promise<boolean> {
   if (win.isDestroyed() || win.webContents.isDestroyed()) return false;
   try {
@@ -9038,30 +9552,216 @@ async function flushVaultWindow(win: BrowserWindow): Promise<boolean> {
     return false;
   }
 }
+
+export interface DistillCloseFlushDeps {
+  service: VideoDistillSourceService;
+  sendFlush?: (payload: RendererAudioFlushSendPayload) => void;
+  timeoutMs?: number;
+  log?: (type: string, data?: object) => void;
+}
+
+export interface DistillCloseFlushResult {
+  /** True when no session needed a flush. */
+  idle: boolean;
+  taskId: string | null;
+  flushConfirmed: boolean;
+  drained: boolean;
+  pendingChunks: number;
+  timedOut: boolean;
+}
+
+/**
+ * P0-1: the ONE graceful tail flush shared by window close and app quit.
+ *
+ * Once the main window is alive and the Vault approved the close:
+ *  1. take an exact (task, captureSession) snapshot,
+ *  2. reject new starts,
+ *  3. ask the renderer for its final ring-buffer chunk and wait for the
+ *     session-bound ACK,
+ *  4. bounded-wait for that same session to persist every earlier queued
+ *     chunk, then pause (not stop) the session so `interruptedAt` is kept and
+ *     the task stays resumable on next launch.
+ *
+ * A timeout is reported as an unconfirmed tail (pending chunks kept on disk,
+ * interrupted state retained) — never as a clean stop.
+ */
+export async function flushActiveDistillTailForClose(
+  deps: DistillCloseFlushDeps
+): Promise<DistillCloseFlushResult> {
+  const timeoutMs =
+    typeof deps.timeoutMs === 'number' && Number.isFinite(deps.timeoutMs) && deps.timeoutMs >= 0
+      ? deps.timeoutMs
+      : WINDOW_CLOSE_TAIL_FLUSH_TIMEOUT_MS;
+  const log = deps.log ?? appendLog;
+  const deadline = Date.now() + timeoutMs;
+  const state = safeAutoCaptureState(deps.service);
+  if (!state.active || !state.taskId) {
+    return {
+      idle: true,
+      taskId: null,
+      flushConfirmed: false,
+      drained: true,
+      pendingChunks: 0,
+      timedOut: false
+    };
+  }
+  const taskId = state.taskId;
+  const captureSessionId = autoCaptureSessionIdOf(state);
+  (
+    deps.service as unknown as { setShutdownTailFlush?: (active: boolean) => void }
+  ).setShutdownTailFlush?.(true);
+  let flushConfirmed = false;
+  if (state.captureAudio !== false) {
+    const flush = await requestRendererAudioFlush(taskId, 'stop', {
+      captureSessionId,
+      timeoutMs: Math.min(RENDERER_AUDIO_FLUSH_TIMEOUT_MS, Math.max(0, deadline - Date.now())),
+      ...(deps.sendFlush ? { send: deps.sendFlush } : {}),
+      log
+    });
+    flushConfirmed = flush.ok;
+  } else {
+    flushConfirmed = true;
+  }
+  let drain = { drained: true, timedOut: false, pendingChunks: 0 };
+  if (state.captureAudio !== false) {
+    drain = await waitForDistillSessionDrain(
+      deps.service,
+      taskId,
+      Math.max(0, deadline - Date.now()),
+      log
+    );
+  }
+  const timedOut = !flushConfirmed || !drain.drained;
+  // Keep the interrupted/resumable marker: a shutdown is not an explicit
+  // stop, so the task must stay continueable after restart.
+  try {
+    const pause = (
+      deps.service as unknown as {
+        pauseActiveSessionForWindowClose?: (input?: { tailConfirmed?: boolean }) => void;
+      }
+    ).pauseActiveSessionForWindowClose;
+    if (typeof pause === 'function') {
+      pause.call(deps.service, { tailConfirmed: !timedOut });
+    } else {
+      await deps.service.stopWebDistill();
+    }
+  } catch (error) {
+    log('distill-close-pause-error', {
+      taskId,
+      message: error instanceof Error ? error.message : String(error)
+    });
+  } finally {
+    // Window-close on macOS leaves the app running; a re-opened workbench must
+    // be able to start a fresh capture session afterwards.
+    (
+      deps.service as unknown as { setShutdownTailFlush?: (active: boolean) => void }
+    ).setShutdownTailFlush?.(false);
+  }
+  return {
+    idle: false,
+    taskId,
+    flushConfirmed,
+    drained: drain.drained,
+    pendingChunks: drain.pendingChunks,
+    timedOut
+  };
+}
+
+function safeAutoCaptureState(service: VideoDistillSourceService): {
+  active: boolean;
+  taskId: string | null;
+  captureAudio?: boolean;
+  captureSessionId?: string;
+  sourceUrl?: string;
+  mediaKey?: string | null;
+} {
+  try {
+    return service.getAutoCaptureState() as {
+      active: boolean;
+      taskId: string | null;
+      captureAudio?: boolean;
+      captureSessionId?: string;
+    };
+  } catch {
+    return { active: false, taskId: null };
+  }
+}
+
+/**
+ * P1-02: replacing a different live distill session must first run the
+ * confirmed tail flush (bound to task/session/requestId), then stop it.
+ */
+async function stopActiveDistillForReplacement(
+  service: VideoDistillSourceService
+): Promise<void> {
+  const state = safeAutoCaptureState(service);
+  if (!state.active || !state.taskId) return;
+  const taskId = state.taskId;
+  if (state.captureAudio !== false) {
+    const flush = await requestRendererAudioFlush(taskId, 'stop', {
+      captureSessionId: autoCaptureSessionIdOf(state),
+      timeoutMs: RENDERER_AUDIO_FLUSH_TIMEOUT_MS
+    });
+    await waitForDistillSessionDrain(service, taskId, LESSON_DRAIN_TIMEOUT_MS);
+    if (!flush.ok) toast('info', DISTILL_TAIL_CONFIRM_TIMEOUT_TEXT);
+  }
+  try {
+    await service.stopWebDistill();
+  } catch (error) {
+    appendLog('distill-replace-stop-error', {
+      taskId,
+      message: error instanceof Error ? error.message : String(error)
+    });
+  }
+}
 function releaseVaultWindow(win: BrowserWindow): void {
   if (!win.isDestroyed() && !win.webContents.isDestroyed())
     void win.webContents
       .executeJavaScript('window.__studyDeskReleaseVault?.()', true)
       .catch(() => undefined);
 }
-function guardVaultWindowClose(win: BrowserWindow): void {
+export function guardVaultWindowClose(
+  win: BrowserWindow,
+  options: { beforeClose?: () => Promise<boolean> } = {}
+): void {
   win.webContents.on('will-prevent-unload', () => releaseVaultWindow(win));
   let approved = false;
   let pending = false;
   win.on('close', (event) => {
-    if (SILENT_E2E || vaultQuitApproved || approved) return;
+    if (SILENT_E2E || appQuitCoordinator.isQuitApproved() || approved) return;
     event.preventDefault();
     if (pending) return;
     pending = true;
-    void flushVaultWindow(win).then((ok) => {
+    void (async () => {
+      const result = await flushVaultWindow(win);
       pending = false;
-      if (!ok) releaseVaultWindow(win);
-      if (ok && !win.isDestroyed()) {
+      if (!result) {
+        releaseVaultWindow(win);
+        return;
+      }
+      // Only after the Vault consented does the pre-close tail flush run, so a
+      // denied close never stops the still-active recording session.
+      if (options.beforeClose) {
+        let proceed = false;
+        try {
+          proceed = (await options.beforeClose()) !== false;
+        } catch (error) {
+          appendLog('window-close-before-close-error', {
+            message: error instanceof Error ? error.message : String(error)
+          });
+          proceed = true;
+        }
+        if (!proceed) {
+          releaseVaultWindow(win);
+          return;
+        }
+      }
+      if (!win.isDestroyed()) {
         approved = true;
         win.close();
         approved = false;
       }
-    });
+    })();
   });
 }
 
@@ -9190,7 +9890,24 @@ function createModuleBrowserWindow(moduleId: ModuleId): BrowserWindow {
   return moduleWindow;
 }
 
+function focusMainWindow(win: BrowserWindow): void {
+  if (win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+}
+
 function createWindow(): void {
+  if (runtime && !runtime.win.isDestroyed()) {
+    if (pendingSecondInstanceFocus && !SILENT_E2E) {
+      pendingSecondInstanceFocus = false;
+      focusMainWindow(runtime.win);
+    }
+    return;
+  }
+  if (creatingMainWindow) return;
+  creatingMainWindow = true;
+  try {
   beginWorkspaceDocument('main-window-created');
   const workArea =
     process.platform === 'win32' && !E2E ? screen.getPrimaryDisplay().workArea : null;
@@ -9268,7 +9985,7 @@ function createWindow(): void {
   } catch {
     // Initial mute is best-effort; capture state is reconciled on audio reports.
   }
-  windowManager = new WindowManager({
+  const localWindowManager = new WindowManager({
     window: win,
     courseView,
     selectorView,
@@ -9279,6 +9996,7 @@ function createWindow(): void {
     moduleWindows: moduleWindowRegistry,
     silent: SILENT_E2E
   });
+  windowManager = localWindowManager;
 
   const initialUiZoom = clampUiZoom(config.uiZoomFactor ?? 1);
   const initialCourseZoom = clampCourseZoom(config.courseZoomFactor ?? 1);
@@ -9328,7 +10046,25 @@ function createWindow(): void {
     adjustZoom('course', direction === 'out' ? 'out' : 'in');
   });
 
-  guardVaultWindowClose(win);
+  guardVaultWindowClose(win, {
+    beforeClose: async () => {
+      const service = videoDistill?.service as VideoDistillSourceService | undefined;
+      if (!service || service.getAutoCaptureState().active !== true) return true;
+      // P0-1: with the main window alive and Vault consent granted, flush the
+      // exact session's tail BEFORE unload removes the renderer's ring buffer.
+      distillTailFlushInProgress = true;
+      startWebDistillRequestSeq += 1;
+      try {
+        const result = await flushActiveDistillTailForClose({ service });
+        if (result.timedOut) toast('info', DISTILL_TAIL_CONFIRM_TIMEOUT_TEXT);
+      } finally {
+        // macOS keeps the app alive after the last window closes; a re-opened
+        // workbench must be able to start a NEW distillation.
+        distillTailFlushInProgress = false;
+      }
+      return true;
+    }
+  });
   wireWorkbenchLinkOpening(win.webContents);
   // Audit #06 P1-02: the main workbench is the bare entry only; it can never
   // navigate itself into a detached module role.
@@ -9414,9 +10150,19 @@ function createWindow(): void {
       });
     }
     // P1-03: a rebuilt shell must re-report its intent before media is served.
-    clearLiveCaptureIntent('main-window-closed');
-    windowManager = null;
-    runtime = null;
+    const isCurrentWindow = runtime?.win === win;
+    if (isCurrentWindow) {
+      clearLiveCaptureIntent('main-window-closed');
+      webCapture?.detach();
+    }
+    localWindowManager.dispose({ keepModuleWindows: true });
+    for (const view of [courseView, selectorView]) {
+      try {
+        if (!view.webContents.isDestroyed()) view.webContents.close();
+      } catch { /* The host window may already have destroyed its views. */ }
+    }
+    if (windowManager === localWindowManager) windowManager = null;
+    if (isCurrentWindow) runtime = null;
   });
   win.once('ready-to-show', () => {
     if (!SILENT_E2E) win.show();
@@ -9451,6 +10197,13 @@ function createWindow(): void {
     broadcastState();
     broadcastCards();
   });
+  if (pendingSecondInstanceFocus && !SILENT_E2E) {
+    pendingSecondInstanceFocus = false;
+    focusMainWindow(win);
+  }
+  } finally {
+    creatingMainWindow = false;
+  }
 }
 
 const DISTILL_AUDIO_SPLIT_REASONS: ReadonlyArray<DistillAudioSplitReason> = [
@@ -9575,6 +10328,34 @@ export const DISTILL_TAIL_CONFIRM_TIMEOUT_TEXT =
 export function autoCaptureSessionIdOf(state: unknown): string | undefined {
   const raw = (state as { captureSessionId?: unknown } | null | undefined)?.captureSessionId;
   return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+}
+
+/**
+ * P1-02: pure validation of an explicit resume request against a live page
+ * identity. Returns an error string only when the two provably conflict (or
+ * the task is gone); a missing live identity defers to the service.
+ */
+export function validateExplicitResumeIdentity(input: {
+  resumeTaskId?: string | null;
+  task: { sourceUrl?: string | null; mediaKey?: string | null } | null;
+  live: { url?: string | null; mediaKey?: string | null; videoId?: string | null } | null;
+}): string | null {
+  const resumeTaskId = typeof input.resumeTaskId === 'string' ? input.resumeTaskId.trim() : '';
+  if (!resumeTaskId) return null;
+  if (!input.task) return `指定的续蒸任务不存在：${resumeTaskId}`;
+  const requested = normalizeDistillVideoIdentity({
+    url: input.task.sourceUrl ?? '',
+    mediaKey: input.task.mediaKey ?? null
+  });
+  const live = normalizeDistillVideoIdentity({
+    url: input.live?.url ?? '',
+    mediaKey: input.live?.mediaKey ?? null,
+    videoId: input.live?.videoId ?? null
+  });
+  if (!live.url && !live.mediaKey && !live.videoId) return null;
+  return isSameDistillVideoIdentity(requested, live)
+    ? null
+    : '指定的续蒸任务与当前页面视频身份不一致，已拒绝启动';
 }
 
 export function buildRendererAudioFlushPayload(
@@ -9869,6 +10650,8 @@ function normalizeTaskIdList(raw: unknown): string[] | null {
 }
 
 type VideoDistillSourceService = VideoDistillServiceApi & {
+  /** P1-10: mirror a human frame deletion into the live pool/counters. */
+  syncManualFrameDeletion?: (taskId: string, cardId: string) => boolean;
   /**
    * Astra #02-07: resolve the ASR provider locked by the card's owning task so
    * a single-card retry never silently routes a local task to a remote engine.
@@ -10022,6 +10805,7 @@ function wireIpc(): void {
     return adjustZoom(target, action);
   });
   trustedIpc.handle(IPC.SelectionStart, () => beginSelection());
+  trustedIpc.handle(IPC.CaptureVideoFrame, () => captureVideoFrameToNote());
   trustedIpc.handle(IPC.AudioRequestGrab, (event) => {
     if (!isMainWindowSender(event.sender, runtime?.win.webContents)) {
       appendLog('audio-grab-rejected', { reason: 'sender-not-main-window' });
@@ -11064,7 +11848,9 @@ function wireIpc(): void {
   trustedIpc.handle(
     IPC.TasksStartBackfill,
     async (_event, raw: unknown): Promise<GapBackfillStartResult> => {
-      if (isQuitting) return { ok: false, state: 'failed', error: '应用正在退出，暂不接受新任务' };
+      if (isQuitting || distillTailFlushInProgress) {
+        return { ok: false, state: 'failed', error: '应用正在退出，暂不接受新任务' };
+      }
       const record =
         raw && typeof raw === 'object' && !Array.isArray(raw)
           ? (raw as Partial<GapBackfillStartInput>)
@@ -11139,7 +11925,9 @@ function wireIpc(): void {
     IPC.TasksSubmitLocalVideo,
     async (event, input: unknown): Promise<DistillTaskActionResult> => {
       if (!isTrustedWorkbenchFrameSender(event)) return { ok: false, error: '不可信的请求来源' };
-      if (isQuitting) return { ok: false, error: '应用正在退出，暂不接受新任务' };
+      if (isQuitting || distillTailFlushInProgress) {
+        return { ok: false, error: '应用正在退出，暂不接受新任务' };
+      }
       const service = videoDistill?.service;
       if (!service) return { ok: false, error: 'video-distill 插件尚未就绪' };
       try {
@@ -11155,10 +11943,25 @@ function wireIpc(): void {
   trustedIpc.handle(
     IPC.TasksStartWebDistill,
     async (_event, input: unknown): Promise<DistillTaskActionResult> => {
-      if (isQuitting) return { ok: false, error: '应用正在退出，暂不接受新任务' };
+      if (isQuitting || distillTailFlushInProgress) {
+        return { ok: false, error: '应用正在退出，暂不接受新任务' };
+      }
       const service = videoDistill?.service;
       if (!service) return { ok: false, error: 'video-distill 插件尚未就绪' };
       const rawInput = (input && typeof input === 'object' ? input : {}) as StartWebDistillInput;
+      // P1-02: stamp each request BEFORE any probe await. A superseded request
+      // may never observe a later page and start/target a task for its own ID.
+      const incomingResumeId =
+        typeof rawInput.resumeTaskId === 'string' ? rawInput.resumeTaskId.trim() : '';
+      if (startWebDistillInFlight && activeStartRequest?.resumeTaskId && !incomingResumeId) {
+        // A background auto-start must never replace an explicit resume chain.
+        return { ok: false, error: '正在续接指定任务，请稍候' };
+      }
+      const requestSeq = ++startWebDistillRequestSeq;
+      activeStartRequest = { seq: requestSeq, resumeTaskId: incomingResumeId || null };
+      const isSupersededStart = (): boolean =>
+        requestSeq !== startWebDistillRequestSeq ||
+        (activeStartRequest !== null && activeStartRequest.seq !== requestSeq);
       const run = async (): Promise<DistillTaskActionResult> => {
         try {
           let latestPlayback: PlaybackState | null = null;
@@ -11170,8 +11973,35 @@ function wireIpc(): void {
           if (latestPlayback) {
             await observeMediaProbe(latestPlayback.media, latestPlayback, 'start');
           }
+          if (isSupersededStart()) {
+            return { ok: false, error: '启动请求已被更新的请求取代，本次未启动' };
+          }
           const mergedInput: StartWebDistillInput = mergeAutoCaptureStartInput(rawInput, settings);
           const latestMedia = latestPlayback?.media ?? null;
+          const explicitResumeId = mergedInput.resumeTaskId?.trim() ?? '';
+          if (explicitResumeId) {
+            // An explicit resume must never be enriched with another page's
+            // identity: verify the task identity against the live probe first.
+            const requestedTask = taskStore?.getTask(explicitResumeId) ?? null;
+            const resumeConflict = validateExplicitResumeIdentity({
+              resumeTaskId: explicitResumeId,
+              task: requestedTask
+                ? { sourceUrl: requestedTask.sourceUrl, mediaKey: requestedTask.mediaKey ?? null }
+                : null,
+              live: {
+                url: latestMedia?.pageUrl || courseState.url || mergedInput.url || '',
+                mediaKey: latestMedia?.mediaKey ?? mergedInput.mediaKey ?? null,
+                videoId: latestMedia?.videoId ?? mergedInput.videoId ?? null
+              }
+            });
+            if (resumeConflict) {
+              return {
+                ok: false,
+                ...(requestedTask ? { task: requestedTask } : {}),
+                error: resumeConflict
+              };
+            }
+          }
           const latestMediaTitle =
             normalizeMediaTitle(latestMedia?.title) ??
             normalizeMediaTitle(latestPlayback?.mediaTitle);
@@ -11191,6 +12021,7 @@ function wireIpc(): void {
             '';
           const enrichedInput: StartWebDistillInput = {
             ...mergedInput,
+            ...(explicitResumeId ? { resumeTaskId: explicitResumeId } : {}),
             ...(resolvedTitle ? { title: resolvedTitle } : {}),
             ...(resolvedCourse ? { course: resolvedCourse } : {}),
             ...(mergedInput.lesson && !isGenericPlatformTitle(mergedInput.lesson)
@@ -11232,6 +12063,35 @@ function wireIpc(): void {
             ...(resolvedPageUrl ? { pageUrl: resolvedPageUrl } : {})
           };
           const allowViewportFallback = mergedInput.allowViewportFallback === true;
+          if (isSupersededStart()) {
+            return { ok: false, error: '启动请求已被更新的请求取代，本次未启动' };
+          }
+          // P1-02: an explicit resume of a different task (or a start on a
+          // different media) must first finish the live session's confirmed
+          // tail flush instead of letting the service silently replace it.
+          const activeNow = safeAutoCaptureState(service);
+          if (activeNow.active && activeNow.taskId) {
+            const activeUrl = activeNow.sourceUrl ?? '';
+            const incomingUrl = enrichedInput.url || '';
+            const activeMediaKey = activeNow.mediaKey ?? '';
+            const incomingMediaKey = enrichedInput.mediaKey ?? '';
+            const replaceRequested = explicitResumeId
+              ? explicitResumeId !== activeNow.taskId
+              : Boolean(
+                  (activeUrl &&
+                    incomingUrl &&
+                    !isSameLessonUrl(activeUrl, incomingUrl)) ||
+                    (activeMediaKey &&
+                      incomingMediaKey &&
+                      activeMediaKey !== incomingMediaKey)
+                );
+            if (replaceRequested) {
+              await stopActiveDistillForReplacement(service);
+              if (isSupersededStart()) {
+                return { ok: false, error: '启动请求已被更新的请求取代，本次未启动' };
+              }
+            }
+          }
           distillFramesPausedForLesson = false;
           distillAudioPausedTaskId = null;
           const result = await service.startWebDistill(
@@ -11250,9 +12110,18 @@ function wireIpc(): void {
         }
       };
       if (rawInput.mode !== 'auto_capture') return run();
-      if (startWebDistillInFlight) return startWebDistillInFlight;
+      if (startWebDistillInFlight) {
+        // P1-02: a new request supersedes the previous chain (its seq bumped
+        // above). Let it settle, then start the newest request instead of
+        // returning the stale promise as if it were this request's result.
+        await startWebDistillInFlight.catch(() => undefined);
+        if (isSupersededStart()) {
+          return { ok: false, error: '启动请求已被更新的请求取代，本次未启动' };
+        }
+      }
       const flight = run().finally(() => {
-        startWebDistillInFlight = null;
+        if (startWebDistillInFlight === flight) startWebDistillInFlight = null;
+        if (activeStartRequest?.seq === requestSeq) activeStartRequest = null;
       });
       startWebDistillInFlight = flight;
       return flight;
@@ -11350,6 +12219,8 @@ function wireIpc(): void {
   trustedIpc.handle(
     IPC.TasksStopWebDistill,
     async (): Promise<{ ok: boolean; stoppedTaskId: string | null }> => {
+      // P1-02: a user stop supersedes any pending resume request chain.
+      startWebDistillRequestSeq += 1;
       if (stopWebDistillInFlight) return stopWebDistillInFlight;
       const service = videoDistill?.service;
       if (!service) return { ok: false, stoppedTaskId: null };
@@ -11780,8 +12651,7 @@ function wireIpc(): void {
     }
   });
   trustedIpc.handle(IPC.AppRelaunch, () => {
-    app.relaunch();
-    app.exit(0);
+    appQuitCoordinator.requestRelaunch();
   });
   trustedIpc.handle(IPC.FrameFeedbackGetStats, () => frameFeedback.getStats());
   trustedIpc.handle(IPC.FrameFeedbackOpenDir, async () => {
@@ -12451,8 +13321,9 @@ function wireIpc(): void {
               sensitivity: settings.distill.defaultSensitivity,
               intervalSeconds: settings.distill.defaultIntervalSeconds,
               captureAudio: settings.distill.captureAudio,
-              asrMode: settings.asr.mode
-            });
+              asrMode: settings.asr.mode,
+              asrProvider: settings.asr.provider
+            } as Parameters<typeof service.startWebDistill>[0]);
             if (!started.ok || !started.task) {
               return {
                 ok: false,
@@ -12582,17 +13453,32 @@ function courseFrameTitle(
  */
 export interface CaptureCourseFrameOptions {
   allowViewportFallback?: boolean;
+  ignoreDistillPause?: boolean;
 }
 
 async function captureCourseFrame(
   options: CaptureCourseFrameOptions = {}
 ): Promise<CapturedCourseFrame | null> {
   // B03: auto-finalize off + lesson switch → pause feeding the old session.
-  if (distillFramesPausedForLesson) return null;
+  if (distillFramesPausedForLesson && !options.ignoreDistillPause) return null;
   if (!runtime) return null;
   const wc = runtime.courseView.webContents;
   if (wc.isDestroyed()) return null;
   const url = wc.getURL();
+  const startGeneration = courseViewGeneration;
+  const isCaptureStale = (): boolean => {
+    if (wc.isDestroyed()) return true;
+    let currentUrl = '';
+    try {
+      currentUrl = wc.getURL();
+    } catch {
+      return true;
+    }
+    return isDirectFrameCaptureStale(
+      { url, viewGeneration: startGeneration },
+      { url: currentUrl, viewGeneration: courseViewGeneration }
+    );
+  };
   try {
     let probe: VideoFrameProbeResult | null = null;
     let probeError: string | null = null;
@@ -12609,6 +13495,7 @@ async function captureCourseFrame(
         message: probeError
       });
     }
+    if (isCaptureStale()) return null;
 
     let anchorSeconds = 0;
     let durationSeconds: number | null = null;
@@ -12667,6 +13554,7 @@ async function captureCourseFrame(
       };
     } else {
       const playback = await readPlaybackNow(800);
+      if (isCaptureStale()) return null;
       playbackState = playback;
       anchorSeconds = playback.found ? playback.currentTime : 0;
       durationSeconds = playback.duration;
@@ -12709,6 +13597,7 @@ async function captureCourseFrame(
       if (markerAt >= 0) {
         const png = Buffer.from(probe.dataUrl.slice(markerAt + marker.length), 'base64');
         if (png.length > 0) {
+          if (isCaptureStale()) return null;
           return {
             png,
             anchorSeconds,
@@ -12751,6 +13640,7 @@ async function captureCourseFrame(
       if (isUsableRect(rect, 1)) {
         try {
           const image = await withTimeout(wc.capturePage(rect), 5000, '媒体视频区域截图');
+          if (isCaptureStale()) return null;
           if (!image.isEmpty()) {
             return {
               png: image.toPNG(),
@@ -12790,6 +13680,7 @@ async function captureCourseFrame(
     }
 
     const image = await withTimeout(wc.capturePage(), 5000, '媒体画面截图');
+    if (isCaptureStale()) return null;
     if (image.isEmpty()) return null;
     return {
       png: image.toPNG(),
@@ -13053,10 +13944,17 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (SILENT_E2E) return;
-    if (runtime) {
-      if (runtime.win.isMinimized()) runtime.win.restore();
-      runtime.win.focus();
+    if (SILENT_E2E || isQuitting) return;
+    if (runtime && !runtime.win.isDestroyed()) {
+      focusMainWindow(runtime.win);
+      return;
+    }
+    if (!startupReadyForWindow || creatingMainWindow) {
+      pendingSecondInstanceFocus = true;
+      return;
+    }
+    if (app.isReady()) {
+      createWindow();
     }
   });
 }
@@ -13073,6 +13971,140 @@ function buildTranscriberLike(instance: Transcriber): TranscriberLike {
       return instance.transcribe(wavPath, context);
     }
   };
+}
+
+function buildVideoMcpReceiverContext(): VideoMcpContext {
+  const deskAdapter = studyDeskHomeService ? createVideoMcpDeskAdapter(studyDeskHomeService) : null;
+  const modelDirs = () => [
+    path.join(userDataDir, 'models'),
+    path.join(app.getPath('appData'), 'StudyDesk', 'models'),
+    path.join(RESOURCES_DIR, 'models')
+  ];
+  return createVideoMcpContext({
+    appVersion: app.getVersion(),
+    platform: process.platform,
+    resourcesDir: RESOURCES_DIR,
+    getKernelHealth: (id) => getPluginHealth(kernel, id),
+    context: {
+      probes: {
+        ytDlp: async () => {
+          const probe = await probeYtDlp();
+          const hint =
+            probe.state === 'missing'
+              ? `运行 ${desktopSystemLabels(process.platform).ytDlp} 后重启 StudyDesk`
+              : probe.state === 'error' && probe.detail
+                ? probe.detail
+                : undefined;
+          return { state: probe.state, ...(hint ? { hint } : {}) };
+        },
+        ffmpeg: async () => {
+          const probe = await probeMediaBinary('ffmpeg');
+          return {
+            state: probe.state,
+            hint:
+              probe.state === 'missing'
+                ? `未找到 ffmpeg：请运行 ${desktopSystemLabels(process.platform).ffmpeg} 后重启 StudyDesk`
+                : probe.state === 'error'
+                  ? (probe.detail ?? 'ffmpeg 探测失败')
+                  : undefined
+          };
+        },
+        ffprobe: async () => {
+          const probe = await probeMediaBinary('ffprobe');
+          return {
+            state: probe.state,
+            hint:
+              probe.state === 'missing'
+                ? `未找到 ffprobe：ffmpeg 安装包通常含 ffprobe；请运行 ${desktopSystemLabels(process.platform).ffmpeg} 后重启 StudyDesk`
+                : probe.state === 'error'
+                  ? (probe.detail ?? 'ffprobe 探测失败')
+                  : undefined
+          };
+        },
+        asr: (targetProvider) => {
+          const resolvedProvider =
+            targetProvider ??
+            resolveDispatchAsrProvider({
+              settingsProvider: settings.asr.provider,
+              envPreference: process.env.STUDYDESK_TRANSCRIBER
+            });
+          const diagnostic = resolveAsrEffectiveDiagnostic({
+            helperPath: HELPER_PATH,
+            env: process.env,
+            config: {
+              transcriber: config.transcriber,
+              whisperCliPath: config.whisperCliPath,
+              whisperModelPath: config.whisperModelPath
+            },
+            modelDirs: modelDirs(),
+            resourcesDir: RESOURCES_DIR,
+            extraCliPaths: extraWhisperCliPaths(),
+            getSettings: () => settings
+          }, resolvedProvider);
+          return {
+            state: diagnostic.state,
+            provider: diagnostic.provider,
+            effective_provider: diagnostic.effectiveProvider,
+            mode: settings.asr.mode,
+            ...(diagnostic.hint ? { hint: diagnostic.hint } : {})
+          };
+        }
+      },
+      taskStore: taskStore as unknown as VideoMcpContext['taskStore'],
+      service: (videoDistill?.service ?? null) as unknown as VideoMcpContext['service'],
+      desk: deskAdapter,
+      notesVault,
+      notes: buildNotesApi(),
+      hasMaterial: (task) => {
+        try {
+          if (store.listCardsByTaskId(task.id).length > 0) return true;
+        } catch {
+          /* fall through to audio rows */
+        }
+        try {
+          return taskStore.listAudioChunks(task.id).length > 0;
+        } catch {
+          return false;
+        }
+      },
+      notifyDeskChanged: () => sendToUi(IPC.StudyDeskChanged, { reason: 'desk' }),
+      onTasksChanged: (taskId) => {
+        try {
+          events.emit('tasks:changed', { taskId });
+        } catch {
+          /* UI refresh is best-effort after the DB write */
+        }
+      }
+    },
+    getSettings: () => settings,
+    hasVpmPack: Boolean(vpmService),
+    isPluginActive: (id) => {
+      const health = getPluginHealth(kernel, id);
+      return Boolean(health && (health.state === 'active' || health.state === 'registered'));
+    }
+  });
+}
+
+function extraWhisperCliPaths(): string[] {
+  return process.platform === 'win32'
+    ? [
+        path.join(RESOURCES_DIR, 'bin', 'whisper-cli.exe'),
+        path.join(userDataDir, 'tools', 'whisper-cli.exe'),
+        ...(process.env.LOCALAPPDATA
+          ? [path.join(process.env.LOCALAPPDATA, 'StudyDesk', 'tools', 'whisper-cli.exe')]
+          : []),
+        ...(process.env.USERPROFILE
+          ? [path.join(process.env.USERPROFILE, 'scoop', 'shims', 'whisper-cli.exe')]
+          : []),
+        ...(process.env.NVM_SYMLINK
+          ? [path.join(process.env.NVM_SYMLINK, 'whisper-cli.exe')]
+          : [])
+      ]
+    : [
+        '/opt/homebrew/bin/whisper-cli',
+        '/usr/local/bin/whisper-cli',
+        path.join(RESOURCES_DIR, 'bin', 'whisper-cli')
+      ];
 }
 
 app.whenReady().then(async () => {
@@ -13115,8 +14147,12 @@ app.whenReady().then(async () => {
   studyDeskHomeService.init();
   annotationStore = new AnnotationStore(store.dbPath);
   annotationStore.init();
-  kbStore = new KbStore(store.dbPath);
-  kbStore.init();
+  const kbInit = initializeStartupKbStore({
+    dbPath: store.dbPath,
+    vaultRoot
+  });
+  kbStore = kbInit.kbStore;
+  const kbNeedsLegacyUpgradeReindex = kbInit.legacyUpgradeReindexScheduled;
   vpmStore = new VpmStore(store.dbPath);
   vpmStore.init();
   const localOcrProvider = createLocalOcrProvider({
@@ -13179,6 +14215,29 @@ app.whenReady().then(async () => {
   }
   watchNotesVault();
   refreshNotesCache();
+  if (kbNeedsLegacyUpgradeReindex && kbStore) {
+    const activeKb = kbStore;
+    const activeVault = vaultRoot;
+    setImmediate(() => {
+      if (isQuitting || kbStore !== activeKb) return;
+      void activeKb
+        .reindex({
+          store,
+          vaultRoot: activeVault,
+          embeddingConfig: settings.embedding,
+          vaultOnly: true
+        })
+        .then(() => {
+          refreshSettingsSummary();
+          broadcastState();
+        })
+        .catch((error: unknown) => {
+          appendLog('kb-legacy-upgrade-reindex-error', {
+            message: error instanceof Error ? error.message : String(error)
+          });
+        });
+    });
+  }
   refreshSettingsSummary();
   captureDay = dayKey(nowDate());
   selectedDay = captureDay;
@@ -13197,26 +14256,7 @@ app.whenReady().then(async () => {
       path.join(RESOURCES_DIR, 'models')
     ],
     resourcesDir: RESOURCES_DIR,
-    extraCliPaths:
-      process.platform === 'win32'
-        ? [
-            path.join(RESOURCES_DIR, 'bin', 'whisper-cli.exe'),
-            path.join(userDataDir, 'tools', 'whisper-cli.exe'),
-            ...(process.env.LOCALAPPDATA
-              ? [path.join(process.env.LOCALAPPDATA, 'StudyDesk', 'tools', 'whisper-cli.exe')]
-              : []),
-            ...(process.env.USERPROFILE
-              ? [path.join(process.env.USERPROFILE, 'scoop', 'shims', 'whisper-cli.exe')]
-              : []),
-            ...(process.env.NVM_SYMLINK
-              ? [path.join(process.env.NVM_SYMLINK, 'whisper-cli.exe')]
-              : [])
-          ]
-        : [
-            '/opt/homebrew/bin/whisper-cli',
-            '/usr/local/bin/whisper-cli',
-            path.join(RESOURCES_DIR, 'bin', 'whisper-cli')
-          ],
+    extraCliPaths: extraWhisperCliPaths(),
     getSettings: () => settings
   });
   audioState = {
@@ -13283,6 +14323,7 @@ app.whenReady().then(async () => {
   videoDistill = createVideoDistillPlugin({
     getDefaultAsrMode: () => settings.asr.mode,
     getDefaultAsrProvider: () => settings.asr.provider,
+    getDefaultCaptureAudio: () => settings.distill.captureAudio !== false,
     getAutoFinalizeOnLessonSwitch: () => settings.distill.autoFinalizeOnLessonSwitch,
     getDefaultIntervalSeconds: () => settings.distill.defaultIntervalSeconds,
     getDefaultDetectionMode: () => settings.distill.defaultDetectionMode,
@@ -13433,6 +14474,7 @@ app.whenReady().then(async () => {
   wireIpc();
   buildMenu();
   await kernel.initAll();
+  startupReadyForWindow = true;
   createWindow();
   await kernel.startAll();
   installTestHooks();
@@ -13449,7 +14491,14 @@ app.whenReady().then(async () => {
   }, 500);
 
   app.on('activate', () => {
-    if (!runtime && !isQuitting) createWindow();
+    if (!runtime && !isQuitting && startupReadyForWindow && !creatingMainWindow) createWindow();
+  });
+}).catch((error: unknown) => {
+  handleStartupFailure(error, {
+    crashGuard,
+    showErrorBox: (title, content) => dialog.showErrorBox(title, content),
+    approveQuit: () => appQuitCoordinator.approveQuit(),
+    quit: () => app.quit()
   });
 });
 
@@ -13459,29 +14508,7 @@ app.on('window-all-closed', () => {
   }
 });
 
-app.on('before-quit', (event) => {
-  if (!SILENT_E2E && !vaultQuitApproved) {
-    event.preventDefault();
-    if (!vaultQuitPending) {
-      vaultQuitPending = true;
-      const windows = [...(runtime ? [runtime.win] : []), ...vaultModuleWindows];
-      void Promise.all(windows.map(flushVaultWindow)).then((results) => {
-        vaultQuitPending = false;
-        if (results.every(Boolean)) {
-          vaultQuitApproved = true;
-          app.quit();
-        } else {
-          windows.forEach(releaseVaultWindow);
-        }
-      });
-    }
-    return;
-  }
-  // W07: stop intake first, wait (bounded 6s) for active distill sessions /
-  // tasks to persist via kernel.disposeAll(), and only then close SQLite.
-  event.preventDefault();
-  if (isQuitting) return;
-  isQuitting = true;
+function beginGracefulShutdown(): void {
   const activeReceiver = receiver;
   receiver = null;
   audioGrabGate.dispose();
@@ -13547,4 +14574,8 @@ app.on('before-quit', (event) => {
       // ignore
     }
   });
+}
+
+app.on('before-quit', (event) => {
+  appQuitCoordinator.handleBeforeQuit(event);
 });

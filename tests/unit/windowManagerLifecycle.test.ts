@@ -104,7 +104,10 @@ describe('WindowManager app-lifetime module registry (P1-05)', () => {
     });
     expect(createModuleWindow).toHaveBeenCalledTimes(1);
 
-    // Main window closes (manager1 is dropped, not disposed) and is rebuilt
+    // Main window closes while detached module windows remain available.
+    manager1.dispose({ keepModuleWindows: true });
+    expect(createModuleWindow.mock.results[0]?.value.closed()).toBe(false);
+    // The shell is rebuilt
     // with a fresh manager over the SAME app-lifetime registry.
     const manager2 = new WindowManager({
       window: makeMainWindow({

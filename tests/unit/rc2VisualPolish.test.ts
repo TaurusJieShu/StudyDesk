@@ -47,7 +47,9 @@ describe('RC2 visual polish', () => {
 
   it('keeps compact toolbar actions accessible and styles settings controls', () => {
     const notes = read('src/renderer/src/ui/NotesPanel.tsx');
-    expect(notes).toContain('aria-label="打开素材整理"');
+    expect(notes).toContain('aria-label="自由框选插帧"');
+    expect(notes).toContain('aria-label="语音转写"');
+    expect(notes).toContain('aria-label="更多"');
     expect(read('src/renderer/src/styles/workbench-polish.css')).toContain('padding-inline: 5px');
     const settings = read('src/renderer/src/styles/settings-polish.css');
     expect(settings).toContain('button.settings-gitignore-button');

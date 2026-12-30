@@ -2,6 +2,7 @@ import type {
   VaultSaveDocumentRequest,
   VaultSaveDocumentResult
 } from '../../../../shared/vaultWorkspace';
+import { resolveMissingRestoreOutcome } from './vaultTabsState';
 
 type Failure = Extract<VaultSaveDocumentResult, { ok: false }>;
 export type SaveCommit = {
@@ -14,6 +15,13 @@ export type SaveCommit = {
   relPath: string;
   forceOverwrite?: boolean;
 };
+export type SaveFailureKind = 'transient' | 'locked' | 'conflict';
+
+export function classifySaveFailure(failure: Failure): SaveFailureKind {
+  if (failure.code === 'conflict') return 'conflict';
+  if (failure.code === 'locked') return 'locked';
+  return 'transient';
+}
 type Entry = {
   vaultId: string;
   tabId: string;
@@ -25,6 +33,7 @@ type Entry = {
   editSeq: number;
   composing: boolean;
   paused: Failure | null;
+  failureGeneration: number;
   timer: ReturnType<typeof setTimeout> | null;
   flight: Promise<void> | null;
   force: boolean;
@@ -55,6 +64,7 @@ export class VaultSaveQueue {
       editSeq: 0,
       composing: false,
       paused: null,
+      failureGeneration: 0,
       timer: null,
       flight: null,
       force: false
@@ -74,10 +84,18 @@ export class VaultSaveQueue {
     const e = this.entries.get(tabId);
     if (e?.flight) await e.flight;
   }
+  async settle(tabId: string): Promise<void> {
+    await this.flushTab(tabId);
+    await this.waitForFlight(tabId);
+  }
   hasPending(): boolean {
     return [...this.entries.values()].some(
       (e) => e.flight || e.composing || e.paused || e.force || e.body !== e.savedBody
     );
+  }
+  hasPendingTab(tabId: string): boolean {
+    const e = this.entries.get(tabId);
+    return Boolean(e && (e.flight || e.composing || e.paused || e.force || e.body !== e.savedBody));
   }
   move(tabId: string, relPath: string): void {
     const e = this.entries.get(tabId);
@@ -121,7 +139,8 @@ export class VaultSaveQueue {
         await e.flight;
         continue;
       }
-      if (e.paused || e.composing) return false;
+      if (e.paused) return false;
+      if (e.composing) return false;
       if (e.body === e.savedBody && !e.force) return true;
       const commit: SaveCommit = {
         vaultId: e.vaultId,
@@ -154,9 +173,11 @@ export class VaultSaveQueue {
         if (result.ok) {
           e.sha256 = result.sha256;
           e.savedBody = commit.body;
+          e.paused = null;
           this.options.onSaved?.(commit, result);
         } else {
           e.paused = result;
+          e.failureGeneration += 1;
           this.options.onPaused?.(commit, result);
         }
       })();
@@ -190,9 +211,23 @@ export class VaultSaveQueue {
     e.editSeq++;
     e.paused = null;
   }
+  acceptDiskRevision(tabId: string, body: string, sha256: string): void {
+    const e = this.entries.get(tabId);
+    if (!e || e.flight) return;
+    e.body = body;
+    e.savedBody = body;
+    e.sha256 = sha256;
+    e.editSeq += 1;
+    e.paused = null;
+    if (e.timer) {
+      clearTimeout(e.timer);
+      e.timer = null;
+    }
+  }
   overwrite(tabId: string, diskSha256: string): Promise<boolean> {
     const e = this.entries.get(tabId);
     if (!e || e.flight) return Promise.resolve(false);
+    if (e.paused?.code === 'missing') return Promise.resolve(false);
     e.sha256 = diskSha256;
     e.paused = null;
     e.force = true;
@@ -203,5 +238,70 @@ export class VaultSaveQueue {
     if (!e || e.flight) return;
     e.paused = null;
     this.schedule(e);
+  }
+  failure(tabId: string): Failure | null {
+    return this.entries.get(tabId)?.paused ?? null;
+  }
+  failureGeneration(tabId: string): number {
+    return this.entries.get(tabId)?.failureGeneration ?? 0;
+  }
+  /**
+   * V03: a deleted file/directory pauses the dirty entry but must never unregister it.
+   * The original CAS summary stays in `sha256`, so `hasPending()` remains true and the
+   * window can block exit until the user retries, restores, or explicitly copies.
+   */
+  pauseMissing(tabId: string, error = '笔记文件已移除或移动'): void {
+    const e = this.entries.get(tabId);
+    if (!e) return;
+    if (e.timer) {
+      clearTimeout(e.timer);
+      e.timer = null;
+    }
+    e.force = false;
+    e.paused = { ok: false, code: 'missing', error };
+    e.failureGeneration += 1;
+  }
+  /** The restored disk revision is still the one this draft was based on. */
+  resumeMissingIfSame(tabId: string, diskSha256: string): 'same' | 'conflict' | 'none' {
+    const e = this.entries.get(tabId);
+    if (!e || e.paused?.code !== 'missing') return 'none';
+    if (resolveMissingRestoreOutcome(e.sha256, diskSha256) === 'same') {
+      e.paused = null;
+      this.schedule(e);
+      return 'same';
+    }
+    return 'conflict';
+  }
+  /** A restored file with a different summary becomes an explicit conflict. */
+  conflictMissing(
+    tabId: string,
+    disk: { sha256: string; mtimeMs: number; body: string }
+  ): void {
+    const e = this.entries.get(tabId);
+    if (!e || e.paused?.code !== 'missing') return;
+    e.paused = {
+      ok: false,
+      code: 'conflict',
+      error: '文件恢复后的内容与本地草稿所基于的版本不一致',
+      diskSha256: disk.sha256,
+      diskMtimeMs: disk.mtimeMs,
+      diskBody: disk.body
+    };
+    e.failureGeneration += 1;
+  }
+  expectedSha256(tabId: string): string | null {
+    return this.entries.get(tabId)?.sha256 ?? null;
+  }
+  entrySnapshot(tabId: string): { body: string; sha256: string; paused: Failure | null } | null {
+    const e = this.entries.get(tabId);
+    return e ? { body: e.body, sha256: e.sha256, paused: e.paused } : null;
+  }
+  retry(tabId: string): Promise<boolean> {
+    const e = this.entries.get(tabId);
+    if (!e || e.flight) return Promise.resolve(false);
+    // V02: a conflict may only proceed after an explicit overwrite with the disk hash.
+    if (e.paused?.code === 'conflict' || e.paused?.code === 'missing') return Promise.resolve(false);
+    e.paused = null;
+    return this.flushTab(tabId);
   }
 }

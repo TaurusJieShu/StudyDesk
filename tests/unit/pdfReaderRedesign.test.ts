@@ -343,8 +343,8 @@ describe('PdfPptModule — Phase 4 two-state document workspace', () => {
     expect(source).toContain('requestExcerptDelete');
     expect(source).toContain('isDocDeletePending');
     expect(source).toContain('isExcerptDeletePending');
-    expect(source).toContain('确认移除？');
-    expect(source).toContain('仅从文档库移除记录，不删除原文件');
+    expect(source).toContain('describePdfDeleteConfirm');
+    expect(source).toContain('confirm={deleteConfirmCopy}');
     expect(source).toContain('data-testid="pdf-confirm-remove"');
     expect(source).toContain('data-testid="pdf-confirm-cancel"');
     expect(source.match(/data-testid="pdf-inline-confirm"/g)?.length ?? 0).toBeGreaterThanOrEqual(

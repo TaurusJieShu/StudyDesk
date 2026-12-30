@@ -5,7 +5,11 @@ import {
   saveSettings,
   validateReceiverUrl
 } from './lib/settings.js';
-import { apiRequest, describeApiError, probeConnection } from './lib/api.js';
+import { apiRequest, checkHealth, describeApiError, probeConnection } from './lib/api.js';
+import {
+  monitorPlaybackStatus,
+  recordingActivityStatus
+} from './lib/recorderStatus.js';
 import {
   normalizePendingAudioSnapshot,
   pendingAudioDetailText,
@@ -168,6 +172,7 @@ function renderHealth() {
   const labels = {
     ready: '已连接',
     unauthorized: '令牌无效',
+    forbidden: '来源被拒',
     'no-token': '待填令牌',
     offline: '未连接',
     version_mismatch: '版本不匹配',
@@ -176,13 +181,24 @@ function renderHealth() {
   };
   setText('connBadgeText', labels[state.health.state] || '探测中');
   setText('retryConnLabel', state.busy.health ? '正在检测…' : '重试连接');
+  if (offlineGuide) {
+    const guideText = offlineGuide.querySelector('.offline-guide-text');
+    if (guideText) {
+      const target = (state.settings && state.settings.receiverUrl) || '';
+      guideText.textContent = target
+        ? `请先启动 StudyDesk（当前目标：${target}），再到「设置 → 外部连接」复制当前地址和令牌后保存并重试`
+        : '请启动 StudyDesk → 设置 → 外部连接，复制当前地址和令牌后保存并重试';
+    }
+  }
   const detail = $('connDetail');
   if (detail) {
     detail.textContent = state.health.detail || '';
     detail.dataset.tone =
       state.health.state === 'ready'
         ? 'ok'
-        : state.health.state === 'offline' || state.health.state === 'unauthorized'
+        : state.health.state === 'offline' ||
+            state.health.state === 'unauthorized' ||
+            state.health.state === 'forbidden'
           ? 'error'
           : 'warn';
   }
@@ -196,10 +212,16 @@ function renderPendingAudio() {
   const snapshot = normalizePendingAudioSnapshot(state.pendingAudioSegments);
   if (snapshot.count <= 0) {
     bar.hidden = true;
+    delete bar.dataset.severity;
     return;
   }
   bar.hidden = false;
-  setText('pendingAudioTitle', pendingAudioSummaryText(snapshot.count));
+  if (Number(snapshot.memoryOnlyPendingCount) > 0) {
+    bar.dataset.severity = 'danger';
+  } else {
+    delete bar.dataset.severity;
+  }
+  setText('pendingAudioTitle', pendingAudioSummaryText(snapshot.count, snapshot));
   setText('pendingAudioDetail', pendingAudioDetailText(snapshot));
   button.disabled = !!state.busy.retryPending;
   setText('retryPendingLabel', state.busy.retryPending ? '正在重传…' : '立即重传');
@@ -335,10 +357,21 @@ function renderRecording() {
     button.dataset.active = 'true';
     const elapsed = recordingElapsedMs(active);
     setText('recordTitle', state.busy.record ? '正在停止…' : `停止录音 ${formatClock(elapsed)}`);
+    const activity = recordingActivityStatus({
+      recorderState: active.recorderState,
+      trackReadyState: active.trackReadyState,
+      interruptedAt: active.interruptedAt,
+      restartError: active.restartError,
+      finishing: active.uploading === true
+    });
+    const playback =
+      active.playback && typeof active.playback === 'object'
+        ? active.playback
+        : monitorPlaybackStatus(active.monitor);
     showStatus(
       'recordStatus',
-      `录音中 ${formatClock(elapsed)} · ${formatBytes(active.bytesSoFar || 0)} · 本地回放已恢复`,
-      'rec'
+      `${activity.label} ${formatClock(elapsed)} · ${formatBytes(active.bytesSoFar || 0)} · ${playback.label}`,
+      activity.recording ? 'rec' : 'warn'
     );
     return;
   }
@@ -700,11 +733,39 @@ async function persistDistillSettings(patch = {}, options = {}) {
   }
 }
 
-async function refreshHealth() {
+async function refreshHealth(options = {}) {
   if (state.busy.health) return;
   state.busy.health = true;
   try {
-    state.health = await probeConnection(state.settings);
+    if (options.light === true) {
+      // P2-3: periodic polling is a lightweight public health probe. Business
+      // permission (/api/tasks) is only verified on pairing or manual retry.
+      const health = await checkHealth(state.settings, 3000);
+      if (!health.ok) {
+        state.health = {
+          state: 'offline',
+          detail: `${health.timedOut ? '未连接（探针超时）' : '未连接'}：${health.error}`
+        };
+      } else if (!state.settings.token) {
+        state.health = {
+          state: 'no-token',
+          detail:
+            '已连接 StudyDesk · 尚未填写本地令牌：请打开 StudyDesk → 设置 → 外部连接 复制令牌'
+        };
+      } else if (
+        state.health.state === 'offline' ||
+        state.health.state === 'unknown' ||
+        state.health.state === 'degraded' ||
+        state.health.state === 'version_mismatch'
+      ) {
+        state.health = {
+          state: 'degraded',
+          detail: '已连接 · 健康检查通过（业务权限待点击「重试连接」验证）'
+        };
+      }
+    } else {
+      state.health = await probeConnection(state.settings);
+    }
   } catch (error) {
     state.health = {
       state: 'offline',
@@ -754,7 +815,13 @@ async function refreshPendingAudio() {
   const res = await sendBg({ type: 'SD_GET_STATUS' });
   if (res && res.ok) {
     state.pendingAudioSegments = normalizePendingAudioSnapshot(
-      res.pendingAudioSegments || { count: res.pendingUploads, lastError: res.pendingError }
+      res.pendingAudioSegments || {
+        count: res.pendingUploads,
+        lastError: res.pendingError,
+        durableAudioCount: res.durableAudioCount,
+        memoryOnlyPendingCount: res.memoryOnlyPendingCount,
+        storageError: res.storageError
+      }
     );
     renderPendingAudio();
   }
@@ -853,6 +920,9 @@ async function onRetryPendingAudio() {
       res.pendingAudioSegments || {
         count: res.pendingUploads,
         lastError: res.pendingError,
+        durableAudioCount: res.durableAudioCount,
+        memoryOnlyPendingCount: res.memoryOnlyPendingCount,
+        storageError: res.storageError,
         updatedAt: new Date().toISOString()
       }
     );
@@ -860,6 +930,11 @@ async function onRetryPendingAudio() {
     renderPendingAudio();
     if (pending.count === 0) {
       setLastAction(`重传完成：已补传 ${res.succeeded || 0} 段录音`, 'ok');
+    } else if (Number(pending.memoryOnlyPendingCount) > 0) {
+      setLastAction(
+        `离线存储已满/写入失败，仍有 ${pending.memoryOnlyPendingCount} 段仅在内存中，请勿关闭浏览器并点击重试`,
+        'error'
+      );
     } else if (res.succeeded > 0) {
       setLastAction(`已补传 ${res.succeeded} 段，仍有 ${pending.count} 段待重传`, 'warn');
     } else {
@@ -933,31 +1008,28 @@ async function onRecordToggle() {
   }
   state.busy.record = true;
   renderRecording();
-  let streamId = '';
-  try {
-    streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });
-  } catch (error) {
-    state.busy.record = false;
-    renderRecording();
-    setLastAction(`无法开始录音：${captureErrorHint(error)}`, 'error');
-    return;
-  }
+  // P1-8: never prefetch the one-shot tabCapture streamId in the Popup; the
+  // service worker obtains it right before handing off to the offscreen doc.
   const res = await sendBg({
     type: 'SD_BG_RECORD_START',
     tabId: tab.id,
-    streamId,
     label: `audio-${Date.now()}`
   });
   state.busy.record = false;
   if (res && res.ok) {
+    const playback =
+      res.monitor && res.monitor.playback
+        ? res.monitor.playback
+        : monitorPlaybackStatus(res.monitor);
     state.recording.active = {
       label: res.label,
       startedAt: res.startedAt,
       elapsedMs: 0,
-      bytesSoFar: 0
+      bytesSoFar: 0,
+      playback
     };
     state.recording.last = null;
-    setLastAction('录音中：本地回放已恢复，可关闭 Popup 继续观看', 'ok');
+    setLastAction(`录音中：${playback.label}，可关闭 Popup 继续观看`, playback.restored ? 'ok' : 'warn');
   } else {
     setLastAction(`录音启动失败：${(res && res.error) || '未知错误'}`, 'error');
   }
@@ -1012,15 +1084,7 @@ async function onAutoToggle() {
   const withAudio = state.settings.syncAudioWithDistill !== false;
   state.busy.auto = true;
   renderAuto();
-  let streamId = '';
-  let audioWarning = '';
-  if (withAudio) {
-    try {
-      streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: state.tab.id });
-    } catch (error) {
-      audioWarning = captureErrorHint(error);
-    }
-  }
+  // P1-8: background fetches the one-shot streamId immediately before handoff.
   const res = await sendBg({
     type: 'SD_BG_AUTO_START',
     tabId: state.tab.id,
@@ -1028,14 +1092,13 @@ async function onAutoToggle() {
     withAudio,
     smartDedup: state.settings.smartFrameDedup !== false,
     sensitivity: state.settings.dedupSensitivity,
-    autoPromote: state.settings.autoPromoteOnStop !== false,
-    streamId
+    autoPromote: state.settings.autoPromoteOnStop !== false
   });
   state.busy.auto = false;
   if (res && res.ok) {
     state.auto = res.state;
     await refreshRecordingState().catch(() => undefined);
-    const audioError = (res.state && res.state.audioError) || audioWarning;
+    const audioError = res.state && res.state.audioError;
     setLastAction(
       audioError
         ? `一键蒸馏已开启（${audioError}）：仅画面自动截帧`
@@ -1329,12 +1392,12 @@ async function init() {
   renderAuto();
   renderPreview();
   await Promise.all([
-    refreshHealth(),
     refreshPage(),
     refreshRecordingState(),
     refreshPendingAudio(),
     refreshAutoState()
   ]);
+  void refreshHealth().catch(() => undefined);
   if (state.auto && state.auto.intervalSeconds) {
     $('autoInterval').value = String(state.auto.intervalSeconds);
   }
@@ -1349,7 +1412,7 @@ async function init() {
       void refreshPage().catch(() => undefined);
       void refreshPendingAudio().catch(() => undefined);
     }
-    if (tick % 4 === 0) void refreshHealth().catch(() => undefined);
+    if (tick % 4 === 0) void refreshHealth({ light: true }).catch(() => undefined);
   }, 1000);
 }
 

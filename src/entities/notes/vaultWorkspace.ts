@@ -2108,11 +2108,12 @@ export class VaultWorkspace implements Omit<VaultWorkspaceApi, 'onChanged'> {
   async trash(req: Parameters<VaultWorkspaceApi['trash']>[0]) {
     try {
       this.allowed(req.relPath);
-      const abs = this.resolve(req.relPath),
-        lock = this.locked(req.relPath, fs.lstatSync(abs).isDirectory());
+      const abs = this.resolve(req.relPath);
+      const isDirectory = fs.lstatSync(abs).isDirectory();
+      const lock = this.locked(req.relPath, isDirectory);
       if (lock.locked)
         return { ok: false as const, code: 'locked' as const, error: lock.reason ?? '路径已锁定' };
-      if (fs.lstatSync(abs).isDirectory()) {
+      if (isDirectory) {
         const reasons: string[] = [];
         const scan = (dir: string): void => {
           for (const entry of fs.readdirSync(this.resolve(dir), { withFileTypes: true })) {
@@ -2139,7 +2140,7 @@ export class VaultWorkspace implements Omit<VaultWorkspaceApi, 'onChanged'> {
           return { ok: false as const, code: 'locked' as const, error: reasons.join('; ') };
       }
       await this.deps.systemActions.trashItem(abs);
-      return { ok: true as const, relPath: req.relPath, trashed: true };
+      return { ok: true as const, relPath: req.relPath, trashed: true, isDirectory };
     } catch (e) {
       return {
         ok: false as const,

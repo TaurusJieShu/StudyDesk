@@ -84,7 +84,7 @@ import { matchesShortcutEvent } from '../../../../shared/shortcutRegistry';
 import type { MediaIdentity } from '../../../../shared/mediaIdentity';
 import { desktopShortcutLabels } from '../../../../shared/shortcutLabels';
 import { getEffectiveShortcuts, setShortcutOverrides } from '../shortcuts/effectiveShortcuts';
-import { normalizeCourseUrl } from '../../../../shared/url';
+import { canonicalizeLessonUrl, normalizeCourseUrl } from '../../../../shared/url';
 import { CourseBoundsDeduper, type CourseBoundsEnvelope } from './courseBoundsDeduper';
 import { publishPlaybackTick, syncPlaybackClockFromState } from './playbackClockStore';
 import type { FlashcardsClientApi } from '../../ui/FlashcardsReviewDrawer';
@@ -426,17 +426,71 @@ export function createCourseOpenFlow(deps: CourseOpenFlowDeps): CourseOpenFlow {
   };
 }
 
+export interface NotesFocusRequest {
+  cardId: string;
+  nonce: number;
+  autoInsertNote?: boolean;
+  courseUrl?: string;
+  anchor?: string;
+}
+
+export interface PendingNoteInsertEntry {
+  cardId: string;
+  lessonKey: string;
+  nonce: number;
+  courseUrl?: string;
+  anchor?: string;
+}
+
+/**
+ * Enqueue a deterministic auto-insert request in the persistent workbench
+ * controller, deduplicated by `(lessonKey, cardId)` while preserving arrival order.
+ */
+export function enqueuePendingNoteInsert(
+  queue: ReadonlyArray<PendingNoteInsertEntry>,
+  entry: PendingNoteInsertEntry
+): PendingNoteInsertEntry[] {
+  if (!entry.cardId) return queue as PendingNoteInsertEntry[];
+  if (queue.some((item) => item.lessonKey === entry.lessonKey && item.cardId === entry.cardId)) {
+    return queue as PendingNoteInsertEntry[];
+  }
+  return [...queue, entry];
+}
+
+/**
+ * Consume a pending auto-insert request by `{ lessonKey, cardId }` (or bare
+ * `cardId`). Entries belonging to other lessons are preserved untouched.
+ */
+export function consumePendingNoteInsertEntry(
+  queue: ReadonlyArray<PendingNoteInsertEntry>,
+  target: string | { lessonKey?: string; cardId: string }
+): PendingNoteInsertEntry[] {
+  const cardId = typeof target === 'string' ? target : target.cardId;
+  const lessonKey = typeof target === 'string' ? undefined : target.lessonKey;
+  let changed = false;
+  const next = queue.filter((item) => {
+    const match =
+      item.cardId === cardId && (lessonKey === undefined || item.lessonKey === lessonKey);
+    if (match) changed = true;
+    return !match;
+  });
+  return changed ? next : (queue as PendingNoteInsertEntry[]);
+}
+
 export interface StudyDeskController {
   state: AppState | null;
   playbackRef: RefObject<PlaybackState | null>;
   getCurrentPlayback: () => PlaybackState | null;
   cardsState: CardsUiState;
   toasts: ToastItem[];
-  focusRequest: { cardId: string; nonce: number } | null;
+  focusRequest: NotesFocusRequest | null;
+  pendingNoteInserts: PendingNoteInsertEntry[];
+  consumePendingNoteInsert: (target: string | { lessonKey?: string; cardId: string }) => void;
   urlEditorOpen: boolean;
   distillTransition: 'starting' | 'stopping' | null;
   setUrlEditorOpen: (open: boolean) => void;
   startSelection: () => void;
+  captureVideoFrame: () => Promise<boolean>;
   requestAudioGrab: () => Promise<boolean>;
   setDraft: (cardId: string, value: string) => void;
   clearDraft: (cardId: string) => void;
@@ -672,7 +726,9 @@ export function useStudyDesk(options?: { courseShortcutsEnabled?: boolean }): St
   }
   const [cardsState, dispatch] = useReducer(cardsReducer, initialCardsState);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const [focusRequest, setFocusRequest] = useState<{ cardId: string; nonce: number } | null>(null);
+  const [focusRequest, setFocusRequest] = useState<NotesFocusRequest | null>(null);
+  const [pendingNoteInserts, setPendingNoteInserts] = useState<PendingNoteInsertEntry[]>([]);
+  const focusSeqRef = useRef(0);
   const [urlEditorOpen, setUrlEditorOpen] = useState(false);
   const [distillTransition, setDistillTransition] = useState<'starting' | 'stopping' | null>(null);
   const distillTransitionRef = useRef<'starting' | 'stopping' | null>(null);
@@ -741,7 +797,30 @@ export function useStudyDesk(options?: { courseShortcutsEnabled?: boolean }): St
         playbackRef.current = updated?.playback ?? null;
       }) ?? (() => undefined),
       api.onCards((payload) => dispatch({ type: 'cards/loaded', payload })),
-      api.onFocusNote(({ cardId }) => setFocusRequest({ cardId, nonce: Date.now() })),
+      api.onFocusNote((payload) => {
+        focusSeqRef.current += 1;
+        const nonce = Date.now() * 1000 + focusSeqRef.current;
+        setFocusRequest({
+          cardId: payload.cardId,
+          nonce,
+          ...(payload.courseUrl !== undefined ? { courseUrl: payload.courseUrl } : {}),
+          ...(payload.anchor !== undefined ? { anchor: payload.anchor } : {})
+        });
+        if (payload.autoInsertNote === true && payload.cardId) {
+          const lessonKey =
+            canonicalizeLessonUrl(payload.courseUrl ?? '') ||
+            canonicalizeLessonUrl(stateRef.current?.course.url ?? '');
+          setPendingNoteInserts((prev) =>
+            enqueuePendingNoteInsert(prev, {
+              cardId: payload.cardId,
+              lessonKey,
+              nonce,
+              ...(payload.courseUrl !== undefined ? { courseUrl: payload.courseUrl } : {}),
+              ...(payload.anchor !== undefined ? { anchor: payload.anchor } : {})
+            })
+          );
+        }
+      }),
       api.onToast((toast) => pushToast(toast.tone, toast.text)),
       api.onOpenUrlEditor(() => setUrlEditorOpen(true))
     ];
@@ -858,6 +937,16 @@ export function useStudyDesk(options?: { courseShortcutsEnabled?: boolean }): St
 
   const startSelection = useCallback(() => {
     void window.studydesk?.startSelection();
+  }, []);
+
+  const captureVideoFrame = useCallback(async (): Promise<boolean> => {
+    if (!window.studydesk?.captureVideoFrame) return false;
+    try {
+      const raw: unknown = await window.studydesk.captureVideoFrame();
+      return raw === true;
+    } catch {
+      return false;
+    }
   }, []);
 
   const requestAudioGrab = useCallback(async (): Promise<boolean> => {
@@ -1613,7 +1702,7 @@ export function useStudyDesk(options?: { courseShortcutsEnabled?: boolean }): St
     () =>
       hasFlashcardsBridge && window.studydesk?.flashcards
         ? {
-            sync: () => window.studydesk.flashcards.sync(),
+            sync: (input) => window.studydesk.flashcards.sync(input),
             summary: () => window.studydesk.flashcards.summary(),
             listDue: (opts) => window.studydesk.flashcards.listDue(opts),
             review: (input) => window.studydesk.flashcards.review(input),
@@ -1623,6 +1712,13 @@ export function useStudyDesk(options?: { courseShortcutsEnabled?: boolean }): St
     [hasFlashcardsBridge]
   );
 
+  const consumePendingNoteInsert = useCallback(
+    (target: string | { lessonKey?: string; cardId: string }) => {
+      setPendingNoteInserts((prev) => consumePendingNoteInsertEntry(prev, target));
+    },
+    []
+  );
+
   return {
     state,
     playbackRef,
@@ -1630,10 +1726,13 @@ export function useStudyDesk(options?: { courseShortcutsEnabled?: boolean }): St
     cardsState,
     toasts,
     focusRequest,
+    pendingNoteInserts,
+    consumePendingNoteInsert,
     urlEditorOpen,
     distillTransition,
     setUrlEditorOpen,
     startSelection,
+    captureVideoFrame,
     requestAudioGrab,
     setDraft,
     clearDraft,

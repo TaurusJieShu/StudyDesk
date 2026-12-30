@@ -337,9 +337,9 @@ export class WindowManager {
     }
   }
 
-  dispose(): void {
+  dispose(options?: { keepModuleWindows?: boolean }): void {
     this.disposed = true;
-    this.closeModuleWindows();
+    if (!options?.keepModuleWindows) this.closeModuleWindows();
   }
 
   private contentSize(): { width: number; height: number } {

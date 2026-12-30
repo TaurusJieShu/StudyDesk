@@ -1,6 +1,6 @@
 # 连接 Agent（Codex / Claude Code / Cursor）
 
-StudyDesk v0.7.5 把已捕获素材、覆盖缺口、知识检索与 Obsidian 闪卡以 **26 个 MCP 工具**暴露出来，外部 Agent 加载 StudyDesk 随附的 `video-notes` 技能，每讲写一篇可直接学习的 Markdown。应用**不需要**用户手填 token：`scripts/mcp.mjs` 会从本机应用配置自动读取 `receiverUrl` 与 `receiverToken`。
+StudyDesk v0.7.10 把已捕获素材、覆盖缺口、知识检索、单视频蒸馏与 Obsidian 闪卡以 **52 个核心 MCP 工具**（开启本机样本收集后 54 个）暴露出来，外部 Agent 加载 StudyDesk 随附的 `video-notes` 技能，每讲写一篇可直接学习的 Markdown。应用**不需要**用户填 token：`scripts/mcp.mjs` 会从本机应用配置自动读取 `receiverUrl` 与 `receiverToken`。
 
 > 安全约定：`receiverToken` 是 StudyDesk 自己生成的本地令牌。它只存在于本机用户数据目录的 `config.json`，由 `scripts/mcp.mjs` 读入并传给子进程的环境变量；**不会打印到终端、不会写进 MCP 配置、也不会出现在日志/报告里**。不要把它填进 URL、客户端配置或提交到仓库。模型密钥等设置项另存于 `config.yaml`（默认 `~/.studydesk/config.yaml`，0600）。
 
@@ -23,13 +23,13 @@ npm run mcp:check
 
 等价于 `node scripts/mcp.mjs --check`。自检会通过真实 MCP stdio 子进程执行：
 
-1. `initialize` + `tools/list`（默认应看到 **46 个核心工具**：14 个 VPM 兼容 + 7 个 StudyDesk 写回/任务工具 + 4 个学习工具 + 1 个本地知识库检索 `search_knowledge_base` + 14 个错题练习工具 + 6 个工作台工具；开启「设置 → 本机有用帧样本库 → 收集有用帧样本」后动态增加 `mark_frame_feedback` / `get_frame_feedback` 共 **48 个**；不含 `prepare_video` 等）；
+1. `initialize` + `tools/list`（默认应看到 **52 个核心工具**：14 个 VPM 兼容 + 7 个 StudyDesk 写回/任务工具 + 4 个学习工具 + 1 个本地知识库检索 `search_knowledge_base` + 6 个 Issue #23 单视频工具 + 14 个错题练习工具 + 6 个工作台工具，合计 52 个；开启「设置 → 本机有用帧样本库 → 收集有用帧样本」后动态增加 `mark_frame_feedback` / `get_frame_feedback` 共 **54 个**；不含 `prepare_video` 等）；
 2. `list_packs`（目录摘要，含 `has_foreground_note`，不含随堂稿正文）+ `get_manifest`（单个 pack 完整清单，含该课 `foreground_note`）；
 3. `get_transcript` 以 `limit=5` 分页到 `next_offset=null`（返回 `transcript_version` / `cursor` / `segment_id`）；
 4. `get_frame_at` 拿到**原生图片内容**并校验 sha256 与 artifact 一致；
 5. `list_notes` 验证 vault 写回链路可用，`list_distill_tasks` 验证 `/api/tasks` 待蒸馏任务队列可用。
 
-`--check` 会校验预期的 46 个核心工具（开启本机样本库后 48 个）全部出现。新工具对应的 `/api/tasks/:id/coverage` 与 `/api/flashcards/*` 路由若未挂载（精简 `--demo` server 或早于 v0.7.5 的后端），调用时返回结构化错误 `{ ok:false, status:404, code:"FEATURE_ROUTE_UNAVAILABLE", error }`，MCP stdio 进程不会崩溃。
+`--check` 会校验预期的 52 个核心工具（开启本机样本库后 54 个）全部出现，并在真实模式只读调用 `get_app_status` 核对后端闭环能力；`compatible=false` 时自检失败并列出缺失能力。`--demo` 只验证工具注册，输出会明确标注「离线演示模式仅验证工具注册（52 工具），未连接桌面端」。新工具对应的 `/api/tasks/:id/coverage`、`/api/flashcards/*` 与 Issue #23 六路由若未挂载（精简 `--demo` server 或旧版后端），调用时返回结构化错误 `{ ok:false, status:404, code:"FEATURE_ROUTE_UNAVAILABLE", error }`，MCP stdio 进程不会崩溃。
 
 输出示例（token 不显示）：
 
@@ -38,7 +38,9 @@ StudyDesk MCP 自检
 模式：本机 StudyDesk 应用（配置自动读取，不显示 token）
 接收端：http://127.0.0.1:47821 ✓
 本地令牌：已配置（不显示）
-MCP 工具：46 个（read_session_material, ..., get_task_coverage, ..., export_anki_tsv, ..., search_knowledge_base）✓
+MCP 工具：52 个（read_session_material, ..., get_task_coverage, ..., export_anki_tsv, ..., search_knowledge_base, get_app_status, ..., read_note）✓
+单视频后端：compatible=true · video_api=1 · capabilities=9 个 · missing=无
+单视频闭环工具：get_app_status, start_video_distill, get_task, retry_task, cancel_task, read_note ✓（6 个 Issue #23 工具契约齐备）
 Packs：1 个
 list_notes：0 篇成品笔记（vault 写回链路可用）✓
 list_distill_tasks：1 条待蒸馏任务（首个 packId 6466dc8f9dc9…）✓

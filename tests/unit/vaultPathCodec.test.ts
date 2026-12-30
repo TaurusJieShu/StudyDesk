@@ -22,6 +22,9 @@ describe('vault paths', () => {
     expect(validateVaultRelPath('notes/../a')).toBe(false);
     expect(validateVaultRelPath('notes/.tmp-a', { allowHidden: true })).toBe(false);
     expect(isManagedNotesRelPath('notes2/a')).toBe(false);
+    for (const name of ['assets', 'ASSETS', 'Assets']) {
+      expect(validateVaultRelPath(`notes/course/${name}/secret.md`)).toBe(false);
+    }
   });
   it('resolves relative destinations and suffixes safely', () => {
     expect(

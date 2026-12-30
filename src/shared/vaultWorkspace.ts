@@ -177,7 +177,7 @@ export type VaultMoveResult =
     };
 export type VaultTrashRequest = { relPath: string };
 export type VaultTrashResult =
-  | { ok: true; relPath: string; trashed: boolean }
+  | { ok: true; relPath: string; trashed: boolean; isDirectory: boolean }
   | { ok: false; code: 'locked' | 'missing' | 'invalid_path' | 'error'; error: string };
 export type VaultRevealRequest = { relPath: string };
 export type VaultRevealResult =

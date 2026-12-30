@@ -1069,6 +1069,7 @@ describe('P1-4 PDF per-window render queue isolation', () => {
         state: { renderer: DocumentRenderer };
       };
       internals.state.renderer = {
+        sourceFingerprintFor: () => fixture.doc.sourceFingerprint ?? 'fp-stub',
         renderPage: async (_doc: DocumentRecord, page: number, options?: { windowId?: string }) => {
           seen.push(options?.windowId);
           return {
@@ -1348,9 +1349,9 @@ describe('P0-2 cross-window active editor citation guard', () => {
 // ---------------------------------------------------------------------------
 
 describe('P2-1 package metadata', () => {
-  it('package.json version is 0.7.9', () => {
+  it('package.json version is 0.7.10', () => {
     const pkgPath = path.resolve(__dirname, '..', '..', 'package.json');
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
-    expect(pkg.version).toBe('0.7.9');
+    expect(pkg.version).toBe('0.7.10');
   });
 });

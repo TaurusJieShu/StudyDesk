@@ -17,11 +17,15 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   buildRedlineRules,
   exportPublicSource,
-  parseExtraRedlineTerms
+  isWhitelistedPublicPath,
+  parseExtraRedlineTerms,
+  resolveExtraRedlineTerms,
+  scanExportedTree
 } from './export-public-source.mjs';
 
 export const DEFAULT_NEUTRAL_IDENTITY = Object.freeze({
@@ -34,24 +38,55 @@ export const SMOKE_PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
 export const REQUIRED_CORE_MCP_TOOLS = Object.freeze([
   'read_session_material',
   'write_note',
+  'write_note_asset',
   'list_notes',
   'export_material_pack',
   'list_distill_tasks',
   'mark_task_distilled',
+  'get_task_coverage',
+  'get_flashcards_summary',
+  'list_due_flashcards',
+  'export_anki_tsv',
   'list_packs',
   'get_manifest',
   'list_scenes',
   'get_transcript',
   'get_frame_at',
+  'get_frames',
+  'get_frame_region',
+  'ocr_frame',
   'record_evidence',
+  'list_evidence',
+  'report_issue',
+  'list_issues',
+  'update_issue',
   'export_review_bundle',
   'search_knowledge_base',
   'practice_overview',
+  'practice_upload_image',
+  'practice_save_questions',
+  'practice_find_questions',
+  'practice_get_question_context',
+  'practice_get_paper',
+  'practice_get_grading_queue',
+  'practice_record_results',
+  'practice_correct_attempt',
+  'practice_list_issues',
+  'practice_manage_issue',
   'practice_get_blackboard',
+  'practice_manage_blackboard',
+  'practice_manage_organization',
   'desk_list_projects',
+  'desk_upsert_project',
+  'desk_list_items',
+  'desk_upsert_items',
+  'desk_reorder_items',
   'desk_update_item'
 ]);
-export const MIN_MCP_TOOL_COUNT = 46;
+// Kept as a compatibility alias for older callers; smoke checks derive the
+// expected counts from the packaged shared catalog instead of this value.
+export const MIN_MCP_TOOL_COUNT = REQUIRED_CORE_MCP_TOOLS.length;
+export const OPTIONAL_MCP_TOOL_NAMES = Object.freeze(['mark_frame_feedback', 'get_frame_feedback']);
 export const RELEASE_STAGE_DIR = '.release-stage';
 
 const RELEASE_VERSION_RE = /^\d+\.\d+\.\d+$/;
@@ -228,7 +263,7 @@ export function parseReleasePublicArgs(argv = [], { platform = process.platform 
     version: '',
     dryRun: false,
     execute: false,
-    draft: false,
+    draft: true,
     winMode: platform === 'win32' ? 'local' : 'ci',
     closeIssues: [],
     notesFile: '',
@@ -239,6 +274,7 @@ export function parseReleasePublicArgs(argv = [], { platform = process.platform 
   let sawDryRun = false;
   let sawExecute = false;
   let sawWinMode = false;
+  let sawDraft = false;
   let rawCloseIssues = '';
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -249,8 +285,13 @@ export function parseReleasePublicArgs(argv = [], { platform = process.platform 
     } else if (arg === '--execute') {
       opts.execute = true;
       sawExecute = true;
-    } else if (arg === '--draft') opts.draft = true;
-    else if (arg === '--version') {
+    } else if (arg === '--draft') {
+      opts.draft = true;
+      sawDraft = true;
+    } else if (arg === '--no-draft' || arg === '--public') {
+      opts.draft = false;
+      sawDraft = true;
+    } else if (arg === '--version') {
       opts.version = readOptionValue(argv, i, '--version');
       i += 1;
     } else if (arg.startsWith('--version=')) {
@@ -289,11 +330,22 @@ export function parseReleasePublicArgs(argv = [], { platform = process.platform 
     }
   }
   if (opts.help) return opts;
+  if (platform === 'win32') {
+    throw new ReleaseError(
+      `release:public 需要 macOS 主机构建 macOS 产物（当前平台：win32）；Windows 主机的 --win-mode local 暂不可达，请改用 macOS 主机并按 --win-mode ci 派发 Windows CI`
+    );
+  }
+  if (platform !== 'darwin') {
+    throw new ReleaseError(
+      `release:public 仅支持 macOS 主机（当前平台：${platform}）；公开双端发布必须构建并验收 macOS 产物`
+    );
+  }
   if (sawDryRun && sawExecute) {
     throw new ReleaseError('--dry-run 与 --execute 不能同时使用（默认即 dry-run）');
   }
   opts.dryRun = !opts.execute;
   if (!sawWinMode && platform !== 'win32') opts.winMode = 'ci';
+  if (!sawDraft) opts.draft = true;
   if (!['ci', 'local', 'skip'].includes(opts.winMode)) {
     throw new ReleaseError(
       `--win-mode 仅支持 ci | local | skip，收到：${JSON.stringify(opts.winMode)}`
@@ -306,10 +358,12 @@ export function parseReleasePublicArgs(argv = [], { platform = process.platform 
   if (!opts.branch || /\s/.test(opts.branch) || opts.branch.startsWith('-')) {
     throw new ReleaseError(`--branch 非法：${JSON.stringify(opts.branch)}`);
   }
-  opts.closeIssues = parseCloseIssues(rawCloseIssues);
-  if (opts.draft && opts.execute && opts.winMode === 'skip') {
-    // Valid combination: Draft Release with no Windows assets.
+  if (opts.winMode === 'local') {
+    throw new ReleaseError(
+      `--win-mode local 暂不支持（当前平台：${platform}）；公开发布请使用 macOS 主机 --win-mode ci 或 --win-mode skip`
+    );
   }
+  opts.closeIssues = parseCloseIssues(rawCloseIssues);
   return opts;
 }
 
@@ -467,6 +521,29 @@ function textPatternTarget(file, patterns, { required = true } = {}) {
   };
 }
 
+function optionalTextPatternTarget(file, patterns) {
+  return {
+    file,
+    required: false,
+    allowNoChange: true,
+    apply(content, nextVersion, currentVersion) {
+      let after = content;
+      let occurrences = 0;
+      for (const { regex } of patterns) {
+        after = after.replace(regex, (match, old) => {
+          occurrences += 1;
+          return match.replace(old, nextVersion);
+        });
+      }
+      return {
+        after,
+        oldVersion: currentVersion,
+        occurrences: occurrences || 0
+      };
+    }
+  };
+}
+
 const TEST_VERSION_PIN_FILES = [
   'tests/unit/v075ChromeExt.test.ts',
   'tests/unit/v075AstraR5DistillShell.test.ts',
@@ -482,10 +559,12 @@ export const VERSION_SYNC_TARGETS = [
   textPatternTarget('scripts/mcp-guide.mjs', [
     { regex: /export const STUDYDESK_SERVER_VERSION = '(\d+\.\d+\.\d+)';/ }
   ]),
-  textPatternTarget('scripts/notes-mcp-server.mjs', [
+  // Optional compatibility only: after #23 Lane B both files import the shared
+  // constant, so an absent literal is healthy rather than a sync failure.
+  optionalTextPatternTarget('scripts/notes-mcp-server.mjs', [
     { regex: /serverInfo: \{ name: 'studydesk-notes', version: '(\d+\.\d+\.\d+)' \}/ }
   ]),
-  textPatternTarget('scripts/mcp.mjs', [
+  optionalTextPatternTarget('scripts/mcp.mjs', [
     { regex: /clientInfo: \{ name: 'studydesk-mcp-check', version: '(\d+\.\d+\.\d+)' \}/ }
   ]),
   textPatternTarget('README.md', [{ regex: /Current release: \*\*(\d+\.\d+\.\d+)\*\*\./ }]),
@@ -502,6 +581,7 @@ export const VERSION_SYNC_TARGETS = [
     file,
     relative: true,
     required: true,
+    allowNoChange: true,
     apply(content, nextVersion, currentVersion) {
       const regex = new RegExp(`(?<![0-9.])${escapeRegExp(currentVersion)}(?![0-9.])`, 'g');
       let hits = 0;
@@ -509,9 +589,8 @@ export const VERSION_SYNC_TARGETS = [
         hits += 1;
         return nextVersion;
       });
-      if (hits === 0) {
-        throw new ReleaseError(`${file} 未找到当前版本 ${currentVersion} 的测试断言`);
-      }
+      // A merged Lane B may legitimately move a pinned version assertion to a
+      // shared import. Never fail the release for an already-centralised pin.
       return { after, oldVersion: currentVersion, occurrences: hits };
     }
   }))
@@ -566,6 +645,7 @@ export function planVersionSync({
     try {
       const result = target.apply(before, nextVersion, current);
       if (!result || result.after === before) {
+        if (target.allowNoChange) continue;
         problems.push(`${target.file}：未找到可同步的版本号`);
         continue;
       }
@@ -759,6 +839,352 @@ export function redactUrlCredentials(rawUrl) {
   return text.replace(/^(https?:\/\/)([^/@\s]+)@/i, '$1').replace(/^(ssh:\/\/)([^/@\s]+)@/i, '$1');
 }
 
+/**
+ * Parse `git ls-remote` output for a branch and a tag. Only exact refs are
+ * accepted so output ordering cannot accidentally bind a tag to a branch.
+ */
+export function parseRemoteRefs(raw, { branch = 'main', tag = '' } = {}) {
+  const refs = new Map();
+  for (const line of String(raw ?? '').split(/\r?\n/)) {
+    const match = /^([0-9a-f]{40}|[0-9a-f]{64})\s+(.+)$/.exec(line.trim());
+    if (!match) continue;
+    refs.set(match[2], match[1]);
+  }
+  return {
+    branchSha: refs.get(`refs/heads/${branch}`) ?? null,
+    tagSha: tag ? (refs.get(`refs/tags/${tag}^{}`) ?? refs.get(`refs/tags/${tag}`) ?? null) : null,
+    refs
+  };
+}
+
+export function formatTimedOutCommand(command, args = [], timeoutMs, signal = 'SIGTERM') {
+  return new ReleaseError(
+    `命令超时（预算 ${timeoutMs}ms，信号 ${signal ?? 'SIGTERM'}）：${[command, ...args].join(' ')}`
+  );
+}
+
+export function createNeutralCommitEnv(baseEnv, identity) {
+  return {
+    ...baseEnv,
+    GIT_AUTHOR_NAME: identity.name,
+    GIT_AUTHOR_EMAIL: identity.email,
+    GIT_COMMITTER_NAME: identity.name,
+    GIT_COMMITTER_EMAIL: identity.email
+  };
+}
+
+/**
+ * Create one commit whose tree is exactly the exported snapshot and whose
+ * single parent is the fetched public main SHA. The developer worktree and
+ * local branches/tags are never touched.
+ */
+export function createPublicSnapshotCommit({
+  exec,
+  repoRoot,
+  snapshotDir,
+  includedFiles,
+  parentSha,
+  identity,
+  message,
+  frozenTree = null,
+  env = process.env,
+  tmpDir = os.tmpdir(),
+  fsImpl = fs
+}) {
+  if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(String(parentSha ?? ''))) {
+    throw new ReleaseError(`公开 main SHA 非法：${JSON.stringify(parentSha)}`);
+  }
+  if ((!Array.isArray(includedFiles) || includedFiles.length === 0) && !frozenTree?.treeSha) {
+    throw new ReleaseError('导出快照为空，拒绝创建公开发布提交');
+  }
+  const indexPath =
+    frozenTree?.indexPath ??
+    path.join(fsImpl.mkdtempSync(path.join(tmpDir, 'studydesk-release-index-')), 'index');
+  const gitEnv = {
+    ...createNeutralCommitEnv(env, identity),
+    GIT_INDEX_FILE: indexPath,
+    GIT_WORK_TREE: snapshotDir
+  };
+  const git = (args, options = {}) =>
+    exec('git', ['-C', repoRoot, ...args], {
+      env: { ...gitEnv, ...(options.env ?? {}) },
+      timeoutMs: options.timeoutMs ?? 60_000
+    });
+  const fail = (label, result) => {
+    const detail = `${result?.stdout ?? ''}\n${result?.stderr ?? ''}`.trim().slice(-2000);
+    throw new ReleaseError(`公开快照${label}失败`, {
+      details: detail ? [detail] : []
+    });
+  };
+
+  let treeSha = frozenTree?.treeSha ?? '';
+  const expected = new Map(frozenTree?.entries ?? []);
+  if (!treeSha) {
+    const initialized = git(['read-tree', '--empty']);
+    if (initialized.status !== 0) fail('空索引初始化', initialized);
+    for (const rel of [...includedFiles].sort()) {
+      const abs = path.join(snapshotDir, rel);
+      let stat;
+      try {
+        stat = fsImpl.lstatSync(abs);
+      } catch {
+        throw new ReleaseError(`导出清单文件不存在：${rel}`);
+      }
+      if (!stat.isFile()) {
+        throw new ReleaseError(`导出清单包含非普通文件：${rel}`);
+      }
+      const hashed = git(['hash-object', '-w', '--no-filters', '--', abs]);
+      if (hashed.status !== 0) fail(`hash-object ${rel}`, hashed);
+      const objectSha = hashed.stdout.trim();
+      const mode = stat.mode & 0o111 ? '100755' : '100644';
+      const recorded = git(['update-index', '--add', '--cacheinfo', `${mode},${objectSha},${rel}`]);
+      if (recorded.status !== 0) fail(`update-index ${rel}`, recorded);
+      expected.set(rel, { objectSha, mode });
+    }
+    const staged = git(['ls-files', '-z']);
+    if (staged.status !== 0) fail('读取暂存清单', staged);
+    const stagedFiles = staged.stdout.split('\0').filter(Boolean).sort();
+    if (JSON.stringify(stagedFiles) !== JSON.stringify([...expected.keys()])) {
+      throw new ReleaseError('公开快照索引包含非导出文件或遗漏导出文件', {
+        details: [
+          `期望 ${expected.size} 项，实际 ${stagedFiles.length} 项`,
+          ...stagedFiles.filter((file) => !expected.has(file)).slice(0, 20)
+        ]
+      });
+    }
+    const tree = git(['write-tree']);
+    if (tree.status !== 0) fail('write-tree', tree);
+    treeSha = tree.stdout.trim();
+  } else {
+    const tree = git(['cat-file', '-t', treeSha]);
+    if (tree.status !== 0 || tree.stdout.trim() !== 'tree') {
+      throw new ReleaseError(`已冻结的导出树不存在或不是 tree：${treeSha}`);
+    }
+  }
+  const storedTree = git(['ls-tree', '-r', '-z', treeSha]);
+  if (storedTree.status !== 0) fail('读取导出树', storedTree);
+  const expectedByGitPath = new Map(
+    [...expected.entries()].map(([rel, value]) => [rel.replace(/\\/g, '/'), value])
+  );
+  const storedEntries = storedTree.stdout
+    .split('\0')
+    .filter(Boolean)
+    .map((line) => {
+      const match = /^(\d{6}) (\w+) ([0-9a-f]{40,64})\t(.+)$/.exec(line);
+      if (!match) throw new ReleaseError(`无法解析导出树条目：${line.slice(0, 200)}`);
+      return { mode: match[1], type: match[2], objectSha: match[3], path: match[4] };
+    });
+  if (storedEntries.length !== expectedByGitPath.size) {
+    throw new ReleaseError('导出树条目数量与导出快照不一致（可能包含被忽略文件）');
+  }
+  for (const entry of storedEntries) {
+    const want = expectedByGitPath.get(entry.path);
+    if (
+      !want ||
+      entry.type !== 'blob' ||
+      entry.mode !== want.mode ||
+      entry.objectSha !== want.objectSha
+    ) {
+      throw new ReleaseError(`导出树条目与导出快照不一致：${entry.path}`);
+    }
+  }
+  const created = git(['commit-tree', treeSha, '-p', parentSha, '-m', message]);
+  if (created.status !== 0) fail('commit-tree', created);
+  const releaseSha = created.stdout.trim();
+
+  const parents = git(['rev-list', '--parents', '-n', '1', releaseSha]);
+  if (parents.status !== 0) fail('父提交校验', parents);
+  const parentFields = parents.stdout.trim().split(/\s+/);
+  if (
+    parentFields[0] !== releaseSha ||
+    parentFields[1] !== parentSha ||
+    parentFields.length !== 2
+  ) {
+    throw new ReleaseError('公开发布提交必须恰好只有一个父提交（公开 main）');
+  }
+  const commitTree = git(['rev-parse', `${releaseSha}^{tree}`]);
+  if (commitTree.status !== 0 || commitTree.stdout.trim() !== treeSha) {
+    throw new ReleaseError('公开发布提交树与导出快照不一致');
+  }
+  const treeListing = git(['ls-tree', '-r', '-z', treeSha]);
+  if (treeListing.status !== 0) fail('读取提交树', treeListing);
+  const treeEntries = treeListing.stdout
+    .split('\0')
+    .filter(Boolean)
+    .map((line) => {
+      const match = /^(\d{6}) (\w+) ([0-9a-f]{40,64})\t(.+)$/.exec(line);
+      if (!match) throw new ReleaseError(`无法解析提交树条目：${line.slice(0, 200)}`);
+      return { mode: match[1], type: match[2], objectSha: match[3], path: match[4] };
+    });
+  if (treeEntries.length !== expected.size) {
+    throw new ReleaseError('提交树条目数量与导出快照不一致');
+  }
+  for (const entry of treeEntries) {
+    const want = expected.get(entry.path);
+    if (!want) {
+      throw new ReleaseError(`提交树条目与导出快照不一致：${entry.path}`);
+    }
+    if (frozenTree?.treeSha) {
+      if (entry.type !== 'blob' || entry.mode !== want.mode || entry.objectSha !== want.objectSha) {
+        throw new ReleaseError(`提交树条目与已冻结快照不一致：${entry.path}`);
+      }
+      continue;
+    }
+    if (entry.type !== 'blob' || entry.mode !== want.mode) {
+      throw new ReleaseError(`提交树条目与导出快照不一致：${entry.path}`);
+    }
+    const actualHash = git([
+      'hash-object',
+      '--no-filters',
+      '--',
+      path.join(snapshotDir, entry.path)
+    ]);
+    if (actualHash.status !== 0 || actualHash.stdout.trim() !== entry.objectSha) {
+      throw new ReleaseError(`提交树文件内容与导出快照不一致：${entry.path}`);
+    }
+  }
+
+  return {
+    releaseSha,
+    treeSha,
+    parentSha,
+    files: expected.size > 0 ? [...expected.keys()] : [...(frozenTree?.files ?? [])],
+    indexPath,
+    env: gitEnv,
+    git
+  };
+}
+
+export function buildAtomicPublicPushPlan({ remote, releaseSha, branch = 'main', tag }) {
+  if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(String(releaseSha ?? ''))) {
+    throw new ReleaseError(`发布 SHA 非法：${JSON.stringify(releaseSha)}`);
+  }
+  if (!tag || !/^v\d+\.\d+\.\d+$/.test(tag)) {
+    throw new ReleaseError(`发布 tag 非法：${JSON.stringify(tag)}`);
+  }
+  return {
+    remote,
+    releaseSha,
+    branch,
+    tag,
+    args: [
+      'push',
+      '--atomic',
+      '--no-follow-tags',
+      remote,
+      `${releaseSha}:refs/heads/${branch}`,
+      `${releaseSha}:refs/tags/${tag}`
+    ]
+  };
+}
+
+/**
+ * Freeze the scanned snapshot into a standalone git tree and index. The index
+ * and tree are reused verbatim by createPublicSnapshotCommit so builds can
+ * never leak into the published bytes.
+ */
+export function freezeSnapshotTree({
+  exec,
+  repoRoot,
+  snapshotDir,
+  includedFiles,
+  env = process.env,
+  tmpDir = os.tmpdir(),
+  fsImpl = fs
+}) {
+  if (!Array.isArray(includedFiles) || includedFiles.length === 0) {
+    throw new ReleaseError('导出快照为空，拒绝冻结发布树');
+  }
+  const indexPath = path.join(
+    fsImpl.mkdtempSync(path.join(tmpDir, 'studydesk-release-tree-')),
+    'index'
+  );
+  const gitEnv = {
+    ...createNeutralCommitEnv(env, DEFAULT_NEUTRAL_IDENTITY),
+    GIT_INDEX_FILE: indexPath,
+    GIT_WORK_TREE: snapshotDir
+  };
+  const git = (args) => exec('git', ['-C', repoRoot, ...args], { env: gitEnv, timeoutMs: 60_000 });
+  const fail = (label, result) => {
+    const detail = `${result?.stdout ?? ''}\n${result?.stderr ?? ''}`.trim().slice(-2000);
+    throw new ReleaseError(`冻结发布树${label}失败`, { details: detail ? [detail] : [] });
+  };
+  const initialized = git(['read-tree', '--empty']);
+  if (initialized.status !== 0) fail('空索引初始化', initialized);
+  const entries = new Map();
+  for (const rel of [...includedFiles].sort()) {
+    const abs = path.join(snapshotDir, rel);
+    let stat;
+    try {
+      stat = fsImpl.lstatSync(abs);
+    } catch {
+      throw new ReleaseError(`导出清单文件不存在：${rel}`);
+    }
+    if (!stat.isFile()) throw new ReleaseError(`导出清单包含非普通文件：${rel}`);
+    const hashed = git(['hash-object', '-w', '--no-filters', '--', abs]);
+    if (hashed.status !== 0) fail(`hash-object ${rel}`, hashed);
+    const objectSha = hashed.stdout.trim();
+    if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(objectSha)) {
+      throw new ReleaseError(`冻结发布树 hash-object 返回非法对象 SHA：${objectSha || '(空)'}`);
+    }
+    const mode = stat.mode & 0o111 ? '100755' : '100644';
+    const recorded = git(['update-index', '--add', '--cacheinfo', `${mode},${objectSha},${rel}`]);
+    if (recorded.status !== 0) fail(`update-index ${rel}`, recorded);
+    entries.set(rel, { objectSha, mode });
+  }
+  const tree = git(['write-tree']);
+  if (tree.status !== 0) fail('write-tree', tree);
+  const treeSha = tree.stdout.trim();
+  if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(treeSha)) {
+    throw new ReleaseError(`冻结发布树 write-tree 返回非法树 SHA：${treeSha || '(空)'}`);
+  }
+  return { treeSha, entries, indexPath, env: gitEnv };
+}
+
+/**
+ * Safe preview shown by dry-run: executable refspecs use placeholders only so
+ * copying the line can never push a private development SHA.
+ */
+export function buildDryRunPushPreview({ remote, branch = 'main', tag }) {
+  if (!tag || !/^v\d+\.\d+\.\d+$/.test(tag)) {
+    throw new ReleaseError(`发布 tag 非法：${JSON.stringify(tag)}`);
+  }
+  return [
+    'push',
+    '--atomic',
+    '--no-follow-tags',
+    remote,
+    `<releaseSha>:refs/heads/${branch}`,
+    `<releaseSha>:refs/tags/${tag}`
+  ];
+}
+
+export function verifyPublicReleaseGraph({
+  exec,
+  repoRoot,
+  publicMainSha,
+  releaseSha,
+  tag,
+  env = process.env,
+  timeoutMs = 60_000
+}) {
+  const git = (args) => exec('git', ['-C', repoRoot, ...args], { env, timeoutMs });
+  const range = git(['rev-list', '--count', `${publicMainSha}..${releaseSha}`]);
+  if (range.status !== 0 || range.stdout.trim() !== '1') {
+    throw new ReleaseError(`公开发布范围应恰好 1 条提交，实际 ${range.stdout.trim() || '未知'}`);
+  }
+  const parents = git(['rev-list', '--parents', '-n', '1', releaseSha]);
+  const fields = parents.stdout.trim().split(/\s+/);
+  if (fields[0] !== releaseSha || fields[1] !== publicMainSha || fields.length !== 2) {
+    throw new ReleaseError('公开发布提交带有多个父提交或父提交不是 publicMainSha');
+  }
+  const localTag = git(['rev-parse', '--verify', '--quiet', `refs/tags/${tag}`]);
+  if (localTag.status === 0) {
+    throw new ReleaseError(`本地已存在同名标签 ${tag}；发布不得污染开发树标签`);
+  }
+  return { commitCount: 1, parentSha: publicMainSha, tag };
+}
+
 export function parseGitHubRepoSlug(rawUrl) {
   const text = String(rawUrl ?? '').trim();
   if (!text) return null;
@@ -805,19 +1231,49 @@ export function resolveRemoteInfo(exec, repoRoot, { remote = '', branch = 'main'
   };
 }
 
-export function resolveCommitScanRanges(exec, repoRoot, { previousTag, remote, branch }) {
-  const ranges = new Set();
-  ranges.add(previousTag ? `${previousTag}..HEAD` : 'HEAD');
-  if (remote) {
-    const ref = `refs/remotes/${remote}/${branch}`;
-    const exists = exec('git', ['-C', repoRoot, 'rev-parse', '--verify', '--quiet', ref], {
-      timeoutMs: 15_000
-    });
-    ranges.add(exists.status === 0 ? `${ref}..HEAD` : 'HEAD');
-  } else {
-    ranges.add('HEAD');
+/**
+ * Validate every configured push URL for the chosen remote. Git pushes to the
+ * push URL, not the fetch URL; publishing to a different repository must be
+ * rejected before any commit or push is created.
+ */
+export function resolvePushTargets(exec, repoRoot, remote) {
+  const result = exec('git', ['-C', repoRoot, 'remote', 'get-url', '--push', '--all', remote], {
+    timeoutMs: 15_000
+  });
+  if (result.status !== 0) {
+    throw new ReleaseError(
+      `无法读取远端 ${remote} 的 push URL：${(result.stderr || result.stdout || '').trim().slice(0, 400)}`
+    );
   }
-  return [...ranges];
+  const urls = String(result.stdout ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (urls.length === 0) {
+    throw new ReleaseError(`远端 ${remote} 未配置 push URL`);
+  }
+  const slugs = urls.map((url) => parseGitHubRepoSlug(url));
+  return {
+    urls: urls.map((url) => redactUrlCredentials(url)),
+    rawUrls: urls,
+    repoSlugs: slugs
+  };
+}
+
+export function assertSinglePushTarget(pushTargets, expectedSlug, remote) {
+  if (pushTargets.rawUrls.length !== 1) {
+    throw new ReleaseError(
+      `远端 ${remote} 配置了 ${pushTargets.rawUrls.length} 个 push 目标；发布必须只有一个 GitHub push URL`,
+      { details: pushTargets.urls.map((url) => `push URL：${url}`) }
+    );
+  }
+  const actualSlug = pushTargets.repoSlugs[0];
+  if (!actualSlug || actualSlug.toLowerCase() !== String(expectedSlug ?? '').toLowerCase()) {
+    throw new ReleaseError(
+      `push URL 与 gh 目标仓库不一致：push ${actualSlug ?? '(无法解析)'}，gh ${expectedSlug ?? '(空)'}`
+    );
+  }
+  return { url: pushTargets.urls[0], repoSlug: actualSlug };
 }
 
 // ---------------------------------------------------------------------------
@@ -916,18 +1372,123 @@ export function validateLicenseCompliance({ repoRoot, fsImpl = fs }) {
   return { ok: problems.length === 0, problems };
 }
 
-export function runPublicExportGate({ repoRoot, outDir, extraTerms = [] }) {
-  const result = exportPublicSource({
-    repoRoot,
-    mode: 'worktree',
-    outDir,
-    extraTerms
-  });
+export function runPublicExportGate({
+  repoRoot,
+  outDir,
+  ref = 'HEAD',
+  extraTerms = [],
+  env = undefined,
+  includedFiles = null
+}) {
+  const result = includedFiles
+    ? exportPublicSource({
+        repoRoot,
+        mode: 'worktree',
+        outDir,
+        env,
+        extraTerms
+      })
+    : exportPublicSource({
+        repoRoot,
+        mode: 'git-ref',
+        ref,
+        outDir,
+        env,
+        extraTerms
+      });
   return {
     ok: result.ok,
     fileCount: result.includedCount,
     excludedCount: result.excludedCount,
+    includedFiles: result.includedFiles,
     violations: result.violations
+  };
+}
+
+export function syncExportedSnapshotVersion({
+  snapshotDir,
+  currentVersion,
+  nextVersion,
+  targets = VERSION_SYNC_TARGETS,
+  fsImpl = fs
+}) {
+  if (currentVersion === nextVersion) {
+    return { ok: true, changed: [], currentVersion, nextVersion };
+  }
+  const plan = planVersionSync({
+    repoRoot: snapshotDir,
+    currentVersion,
+    nextVersion,
+    targets,
+    fsImpl
+  });
+  assertVersionSyncPlan(plan);
+  const changed = applyVersionSync({ repoRoot: snapshotDir, plan, fsImpl });
+  return { ok: true, changed, currentVersion, nextVersion };
+}
+
+export function assertSnapshotVersion(snapshotDir, expectedVersion, fsImpl = fs) {
+  const pkg = JSON.parse(fsImpl.readFileSync(path.join(snapshotDir, 'package.json'), 'utf8'));
+  const manifest = JSON.parse(
+    fsImpl.readFileSync(path.join(snapshotDir, 'extension', 'manifest.json'), 'utf8')
+  );
+  if (pkg.version !== expectedVersion || manifest.version !== expectedVersion) {
+    throw new ReleaseError(
+      `导出快照版本与目标不一致：package.json=${pkg.version}, manifest=${manifest.version}, 期望=${expectedVersion}`
+    );
+  }
+  if (pkg.private !== false) {
+    throw new ReleaseError('导出快照 package.json 必须为 private=false');
+  }
+  return { version: expectedVersion };
+}
+
+export function assertSnapshotLicense(snapshotDir, fsImpl = fs) {
+  const licensePath = path.join(snapshotDir, 'LICENSE');
+  if (!fsImpl.existsSync(licensePath)) {
+    throw new ReleaseError('导出快照缺少 LICENSE');
+  }
+  const text = fsImpl.readFileSync(licensePath, 'utf8');
+  if (
+    !/GNU GENERAL PUBLIC LICENSE/.test(text) ||
+    !/Version 3, 29 June 2007/.test(text) ||
+    !text.includes('END OF TERMS AND CONDITIONS')
+  ) {
+    throw new ReleaseError('导出快照 LICENSE 不是 GNU GPL-3.0 全文');
+  }
+  // Reuse the original compliance gate so package.json and package-lock.json
+  // license fields are checked again on the snapshot before publishing.
+  const compliance = validateLicenseCompliance({ repoRoot: snapshotDir, fsImpl });
+  if (!compliance.ok) {
+    throw new ReleaseError(`导出快照许可校验失败：${compliance.problems.join('；')}`, {
+      details: compliance.problems
+    });
+  }
+  return { license: 'GPL-3.0-only' };
+}
+
+export function scanFinalSnapshot({
+  snapshotDir = null,
+  extraTerms = [],
+  env = process.env,
+  username = '',
+  notesText = ''
+}) {
+  const treeScan = snapshotDir
+    ? scanExportedTree(snapshotDir, { extraTerms, env })
+    : { ok: true, fileCount: 0, violations: [] };
+  const notesViolations = scanTextForRedlines(notesText, { extraTerms, username });
+  return {
+    ok: treeScan.ok && notesViolations.length === 0,
+    fileCount: treeScan.fileCount,
+    violations: [
+      ...treeScan.violations,
+      ...notesViolations.map((item) => ({
+        file: 'RELEASE_NOTES.md',
+        line: item.line,
+        rule: item.rule
+      }))
+    ]
   };
 }
 
@@ -1166,9 +1727,12 @@ export function validateWindowsReleaseWorkflow(yamlText) {
   require(/^\s{6}release_tag:\s*$/m.test(
     code
   ), 'workflow_dispatch should expose release_tag input');
-  require(/^\s{2}push:\s*$/m.test(code), 'missing push trigger');
-  require(/^\s{4}tags:\s*$/m.test(code), 'push trigger should filter tags');
-  require(/^\s{6}-\s*['"]?v\*['"]?\s*$/m.test(code), 'push trigger should match v* tags');
+  require(/release_tag:\s*\n(?:\s+[^\n]*\n)*?\s+required:\s*true\b/.test(
+    code
+  ), 'workflow_dispatch release_tag must be required');
+  require(!/^\s{2}push:\s*$/m.test(
+    code
+  ), 'workflow should be explicit workflow_dispatch only (no tag-push double trigger)');
   require(/^permissions:\s*$/m.test(code), 'missing permissions block');
   require(/^\s{2}contents:\s*write\s*$/m.test(code), 'workflow needs contents: write');
   require(!/\bgh\s+release\s+create\b/.test(
@@ -1187,15 +1751,190 @@ export function validateWindowsReleaseWorkflow(yamlText) {
     code
   ), 'workflow_dispatch release_tag should be wired via INPUT_RELEASE_TAG');
   require(code.includes(
-    'StudyDesk-*-win-x64-portable.zip'
-  ), 'workflow should upload the portable ZIP');
-  require(code.includes('StudyDesk-Setup-*-x64.exe'), 'workflow should upload the NSIS installer');
+    'dist-app/win-x64/StudyDesk-Setup-${{ steps.verify_artifacts.outputs.version }}-x64.exe'
+  ), 'workflow artifact upload should name the exact NSIS installer path');
+  require(code.includes(
+    'dist-app/win-x64/StudyDesk-${{ steps.verify_artifacts.outputs.version }}-win-x64-portable.zip'
+  ), 'workflow artifact upload should name the exact portable ZIP path');
+  require(code.includes(
+    'dist-app/win-x64/SHA256SUMS-windows.txt'
+  ), 'workflow should upload SHA256SUMS-windows.txt');
+  require(code.includes(
+    'StudyDesk-$version-win-x64-portable.zip'
+  ), 'workflow scripts should use the exact portable ZIP name');
+  require(code.includes(
+    'StudyDesk-Setup-$version-x64.exe'
+  ), 'workflow scripts should use the exact NSIS installer name');
   require(code.includes('SHA256SUMS-windows.txt'), 'workflow should upload SHA256SUMS-windows.txt');
+  require(!/Copy-Item[^\n]*SHA256SUMS-windows\.txt/.test(
+    code
+  ), 'workflow must not copy a duplicate checksum file');
+  require(/if\s*\(\s*\$tag\s*-ne\s*"v\$version"\s*\)/.test(
+    code
+  ), 'workflow must compare tag with package.json version');
+  require(/Get-FileHash[^\n]*SHA256/.test(
+    code
+  ), 'workflow must recompute the external SHA256SUMS-windows.txt');
+  require(/StudyDesk-Setup-\$version-x64\.exe[\s\S]*StudyDesk-\$version-win-x64-portable\.zip[\s\S]*SHA256SUMS-windows\.txt/.test(
+    code
+  ), 'workflow should upload exactly the three versioned assets');
+  const artifactUploadStart = code.indexOf('- name: Upload workflow artifacts');
+  const releaseUploadStart = code.indexOf('- name: Upload release assets');
+  const artifactUploadBlock =
+    artifactUploadStart >= 0 && releaseUploadStart > artifactUploadStart
+      ? code.slice(artifactUploadStart, releaseUploadStart)
+      : '';
+  require(artifactUploadBlock.length > 0 &&
+    !artifactUploadBlock.includes(
+      'SHA256SUMS-win.txt'
+    ), 'workflow artifact upload must not include internal SHA256SUMS-win.txt');
+  require(!/\$expected\s*=\s*@\([\s\S]{0,500}?SHA256SUMS-win\.txt/.test(
+    code
+  ), 'release upload must not include internal SHA256SUMS-win.txt');
+  require(!/^\s*-\s*StudyDesk-\*-win-x64-portable\.zip\s*$/m.test(
+    code
+  ), 'workflow must not upload portable ZIPs by wildcard');
+  require(/git rev-parse HEAD/.test(code) &&
+    /git rev-parse "\$tag\^\{commit\}"/.test(
+      code
+    ), 'workflow must check the tag commit matches the checked-out commit');
+  require(/ref:\s*\$\{\{\s*inputs\.release_tag\s*\}\}/.test(
+    code
+  ), 'workflow checkout must target inputs.release_tag');
   require(/for\s*\([^)]*\$attempt/.test(code) &&
     /Start-Sleep\s+-Seconds\s+\d+/.test(
       code
     ), 'workflow should retry/wait briefly for the tag-triggered release to exist');
   return problems;
+}
+
+export function expectedWindowsReleaseAssets(version) {
+  return [
+    `StudyDesk-${version}-win-x64-portable.zip`,
+    `StudyDesk-Setup-${version}-x64.exe`,
+    'SHA256SUMS-windows.txt'
+  ];
+}
+
+export function parseGhJsonOutput(raw, label) {
+  try {
+    return JSON.parse(String(raw ?? '').trim() || 'null');
+  } catch (error) {
+    throw new ReleaseError(
+      `${label} 输出不是合法 JSON：${error instanceof Error ? error.message : String(error)}`
+    );
+  }
+}
+
+export function evaluateWindowsCiRuns(runs, releaseSha) {
+  const matching = (Array.isArray(runs) ? runs : [])
+    .filter((run) => run && run.headSha === releaseSha)
+    .sort((left, right) => {
+      const leftTime = String(left.createdAt ?? '');
+      const rightTime = String(right.createdAt ?? '');
+      if (leftTime !== rightTime) return leftTime < rightTime ? 1 : -1;
+      return Number(right.databaseId ?? 0) - Number(left.databaseId ?? 0);
+    });
+  if (matching.length === 0) return { state: 'pending', run: null };
+  const run = matching[0];
+  if (run.status !== 'completed') return { state: 'pending', run };
+  if (run.conclusion !== 'success') return { state: 'failed', run };
+  return { state: 'success', run };
+}
+
+export function assertWindowsReleaseAssets(releaseView, version) {
+  const expected = expectedWindowsReleaseAssets(version);
+  const names = (Array.isArray(releaseView?.assets) ? releaseView.assets : []).map((asset) =>
+    String(asset?.name ?? '')
+  );
+  if (names.includes('SHA256SUMS-win.txt')) {
+    throw new ReleaseError('Release 中出现重复校验文件 SHA256SUMS-win.txt，拒绝公开');
+  }
+  const missing = expected.filter((name) => !names.includes(name));
+  const duplicated = expected.filter((name) => names.filter((item) => item === name).length > 1);
+  if (missing.length > 0 || duplicated.length > 0) {
+    throw new ReleaseError('Windows Release 三件套核验失败', {
+      details: [
+        ...(missing.length ? [`缺少：${missing.join(', ')}`] : []),
+        ...(duplicated.length ? [`重复：${duplicated.join(', ')}`] : []),
+        `实际附件：${names.join(', ') || '(无)'}`
+      ]
+    });
+  }
+  return { ok: true, assets: expected };
+}
+
+export async function waitForWindowsRelease({
+  exec,
+  repoSlug,
+  tag,
+  version,
+  releaseSha,
+  timeoutMs = 30 * 60_000,
+  intervalMs = 15_000,
+  now = () => Date.now(),
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  log = () => undefined
+}) {
+  const deadline = now() + timeoutMs;
+  const repoArgs = repoSlug ? ['--repo', repoSlug] : [];
+  while (now() < deadline) {
+    const runsResult = await exec.async(
+      'gh',
+      [
+        'run',
+        'list',
+        '--workflow',
+        'build-windows.yml',
+        '--commit',
+        releaseSha,
+        '--limit',
+        '20',
+        '--json',
+        'databaseId,headSha,status,conclusion,createdAt',
+        ...repoArgs
+      ],
+      { timeoutMs: 30_000 }
+    );
+    if (runsResult.status !== 0) {
+      throw new ReleaseError(
+        `查询 Windows CI 运行失败：${(runsResult.stderr || runsResult.stdout || '').trim().slice(0, 400)}`
+      );
+    }
+    const runs = parseGhJsonOutput(runsResult.stdout, 'gh run list');
+    const evaluated = evaluateWindowsCiRuns(runs, releaseSha);
+    if (evaluated.state === 'failed') {
+      throw new ReleaseError(
+        `Windows CI 未通过（run ${evaluated.run?.databaseId ?? '?'}，conclusion=${evaluated.run?.conclusion ?? 'unknown'}）；Draft Release 保留，未公开、未关单`
+      );
+    }
+    if (evaluated.state === 'success') {
+      const viewResult = await exec.async(
+        'gh',
+        ['release', 'view', tag, '--json', 'isDraft,assets,tagName,url', ...repoArgs],
+        { timeoutMs: 30_000 }
+      );
+      if (viewResult.status !== 0) {
+        throw new ReleaseError(
+          `读取 Draft Release 附件失败：${(viewResult.stderr || viewResult.stdout || '').trim().slice(0, 400)}`
+        );
+      }
+      const view = parseGhJsonOutput(viewResult.stdout, 'gh release view');
+      try {
+        assertWindowsReleaseAssets(view, version);
+        log(`✓ Windows CI ${evaluated.run.databaseId} 成功，三件套附件核验通过`);
+        return { run: evaluated.run, release: view };
+      } catch (error) {
+        log(
+          `Windows CI 已成功但三件套尚未挂齐（run ${evaluated.run.databaseId}），继续等待：${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+    }
+    await sleep(intervalMs);
+  }
+  throw new ReleaseError(
+    `等待 Windows CI 对应 SHA ${releaseSha} 与三件套超时（预算 ${timeoutMs}ms）；Draft Release 保留，未公开、未关单`
+  );
 }
 
 export function parseIcoSizes(buffer) {
@@ -1363,8 +2102,8 @@ export function buildLocalReleasePlan({
         title: '纯 ad-hoc 打包与验签',
         commands: [
           'APPLE_SIGN_IDENTITY=- STUDYDESK_NOTARIZE=0 npm run package:mac',
-          'codesign --verify --deep --strict dist-app/StudyDesk.app',
-          'codesign -dv --verbose=4 dist-app/StudyDesk.app  # 必须为 Signature=adhoc'
+          'codesign --verify --deep --strict <private-build-root>/dist-app/StudyDesk.app',
+          'codesign -dv --verbose=4 <private-build-root>/dist-app/StudyDesk.app  # 必须为 Signature=adhoc'
         ]
       },
       {
@@ -1375,10 +2114,10 @@ export function buildLocalReleasePlan({
         commands: dryRun
           ? []
           : [
-              '/usr/bin/ditto dist-app/StudyDesk.app /Applications/.StudyDesk.app.staging-<ts>',
+              '/usr/bin/ditto <private-build-root>/dist-app/StudyDesk.app /Applications/.StudyDesk.app.staging-<ts>',
               'mv /Applications/StudyDesk.app /Applications/.StudyDesk.app.backup-<ts>',
               'mv /Applications/.StudyDesk.app.staging-<ts> /Applications/StudyDesk.app',
-              'rm -rf dist-app'
+              'rm -rf <private-build-root>'
             ]
       },
       {
@@ -1388,7 +2127,7 @@ export function buildLocalReleasePlan({
           'HOME/TMPDIR/STUDYDESK_USER_DATA/STUDYDESK_VAULT/STUDYDESK_CONFIG_DIR 全部指向临时目录',
           'PATH=/usr/bin:/bin:/usr/sbin:/sbin',
           'GET /api/health → 200 · GET /api/kb/status → 200',
-          'MCP --check（≥46 工具、核心工具齐全）· MCP --demo --check',
+          'MCP --check 与 --demo --check（精确完整核心集；样本开启 +2）',
           'SIGTERM → 退出码 0 · 真实用户目录零触碰'
         ]
       },
@@ -1429,12 +2168,10 @@ export function buildPublicReleasePlan({
     steps: [
       {
         id: 'version',
-        title: `版本号校验与同步规划（${currentVersion} → ${version}，${relation}）`,
+        title: `版本号校验与快照同步规划（${currentVersion} → ${version}，${relation}）`,
         commands: dryRun
           ? ['临时目录验证版本号同步，不改工作树']
-          : [
-              `git -c user.name=StudyDesk Release -c user.email=release@studydesk.dev commit -m "chore(release): ${tag}" -- <version-sync-files>`
-            ]
+          : [`git-ref 导出 dev SHA → 独立空目录；只在该快照内同步 16 处版本目标`]
       },
       {
         id: 'gates',
@@ -1443,11 +2180,11 @@ export function buildPublicReleasePlan({
       },
       {
         id: 'redline',
-        title: '脱敏与开源合规硬门禁',
+        title: '脱敏与开源合规硬门禁（只扫描实际要发布的 git-ref 快照）',
         commands: [
-          'scripts/export-public-source.mjs（worktree 导出 + 敏感信息扫描）',
-          'git log 提交头扫描（author/committer/commit message）',
-          'LICENSE = GNU GPL-3.0 且 package.json license = GPL-3.0-only'
+          'exportPublicSource({ mode: "git-ref", ref: devSha }) → 全新空目录',
+          '快照 16 处版本同步后复扫最终树、GPL-3.0 许可证与最终 Release Notes',
+          '只扫描 publicMainSha..releaseSha 的 1 条提交头'
         ]
       },
       {
@@ -1455,7 +2192,7 @@ export function buildPublicReleasePlan({
         title: 'macOS 端构建与产物核验',
         commands: [
           'APPLE_SIGN_IDENTITY=- STUDYDESK_NOTARIZE=0 npm run package:mac:dmg',
-          'codesign --verify --deep --strict dist-app/StudyDesk.app',
+          'codesign --verify --deep --strict <independent-build-copy>/dist-app/StudyDesk.app',
           `生成 SHA256SUMS-macos.txt（StudyDesk-${version}-macos-arm64.dmg）`
         ]
       },
@@ -1470,7 +2207,9 @@ export function buildPublicReleasePlan({
         commands:
           winMode === 'ci'
             ? [
-                '校验 .github/workflows/build-windows.yml（tag / workflow_dispatch / Draft 追加上传）',
+                '校验 .github/workflows/build-windows.yml（仅 workflow_dispatch、精确三件套、tag/version 核对）',
+                'gh release create ... --draft，然后 gh workflow run build-windows.yml --ref <tag>',
+                '等待对应 release SHA 的 Windows CI 成功并用 gh release view 核对三件套',
                 '校验 7 尺寸 ICO + PNG 图标资源',
                 'npm test -- tests/unit/windowsPackagingAcceptance.test.ts tests/unit/windowsPackagingAndFaultInjection.test.ts'
               ]
@@ -1486,17 +2225,28 @@ export function buildPublicReleasePlan({
         id: 'notes',
         title: notesFile
           ? `Release Notes：使用自定义文件 ${notesFile}`
-          : `Release Notes：按上一个 v* tag..HEAD 自动生成（${RELEASE_STAGE_DIR}/${tag}/RELEASE_NOTES.md）`
+          : 'Release Notes：按开发基线 v* tag..dev SHA 自动生成（本轮临时目录/RELEASE_NOTES.md）'
       },
       {
         id: 'publish',
-        title: dryRun ? '发布执行（dry-run：仅打印计划，绝不 git push / gh release）' : '发布执行',
+        title: dryRun
+          ? '发布执行（dry-run：仅打印计划，绝不 git push / gh release）'
+          : `发布执行（Draft=${draft}：原子推送单条快照提交）`,
         commands: [
-          `git tag ${tag}`,
-          `git push ${remote} HEAD:refs/heads/${branch}`,
-          `git push ${remote} refs/tags/${tag}`,
-          `gh release create ${tag} <macOS DMG + SHA256SUMS-macos.txt${winMode === 'local' ? ' + Windows 产物' : ''}> --title "StudyDesk ${tag}" --notes-file ${RELEASE_STAGE_DIR}/${tag}/RELEASE_NOTES.md${draft ? ' --draft' : ''} --verify-tag`,
-          ...(draft ? [`gh release edit ${tag} --draft=false  # Windows CI 附件挂齐后执行`] : []),
+          `git fetch --no-tags ${remote} refs/heads/${branch}`,
+          `git commit-tree <snapshot-tree> -p <publicMainSha>（中性作者/提交者，不写开发分支/tag）`,
+          `git push --atomic --no-follow-tags ${remote} <releaseSha>:refs/heads/${branch} <releaseSha>:refs/tags/${tag}`,
+          `gh release create ${tag} <macOS DMG + SHA256SUMS-macos.txt${winMode === 'local' ? ' + Windows 产物' : ''}> --title "StudyDesk ${tag}" --notes-file <本轮临时目录>/RELEASE_NOTES.md --draft --verify-tag`,
+          ...(winMode === 'ci'
+            ? [
+                `gh workflow run build-windows.yml --ref ${tag} -f release_tag=${tag}`,
+                `gh run list --workflow build-windows.yml --commit <releaseSha>`,
+                `gh release view ${tag} --json isDraft,assets（核对三件套且无 SHA256SUMS-win.txt）`,
+                draft
+                  ? '# 创建 Draft 后保持未公开，Windows 三件套核对后另跑 --no-draft --execute'
+                  : `gh release edit ${tag} --draft=false（仅 Windows CI 三件套核对后）`
+              ]
+            : []),
           closePreview
         ]
       }
@@ -1532,7 +2282,11 @@ export function findStudyDeskProcesses(exec, appsDir = '/Applications') {
   const mainBinary = path.join(appBundle, 'Contents', 'MacOS', 'StudyDesk');
   const bundlePrefix = `${appBundle}${path.sep}`;
   const result = exec('/bin/ps', ['-axo', 'pid=,command='], { timeoutMs: 15_000 });
-  if (result.status !== 0) return [];
+  if (result.status !== 0 || result.error || result.signal) {
+    throw new ReleaseError(
+      `无法查询 StudyDesk 进程（ps 失败：${(result.stderr || result.error?.message || result.signal || '未知').toString().slice(0, 400)}）`
+    );
+  }
   const pids = [];
   for (const line of (result.stdout ?? '').split(/\r?\n/)) {
     const match = /^\s*(\d+)\s+(.+)$/.exec(line);
@@ -1540,6 +2294,8 @@ export function findStudyDeskProcesses(exec, appsDir = '/Applications') {
     const pid = Number.parseInt(match[1], 10);
     const command = match[2].trim();
     const executable = command.split(/\s+/)[0] ?? '';
+    // Only the main bundle executable counts. Renderer/GPU/helper processes
+    // are children of the app and must be allowed to exit with their parent.
     if (executable === mainBinary || executable.startsWith(bundlePrefix)) {
       if (pid !== process.pid) pids.push(pid);
     }
@@ -1552,23 +2308,59 @@ export async function stopRunningStudyDesk({
   appsDir = '/Applications',
   kill = process.kill.bind(process),
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-  timeoutMs = 5_000,
+  timeoutMs = 7_500,
   dryRun = false,
   log = () => undefined
 }) {
+  const appBundle = path.join(appsDir, 'StudyDesk.app');
   const pids = findStudyDeskProcesses(exec, appsDir);
   if (pids.length === 0) return { stopped: [], remaining: [] };
   if (dryRun) {
     log(`dry-run：检测到运行中的 StudyDesk（PIDs: ${pids.join(', ')}），跳过退出与替换`);
     return { stopped: [], remaining: pids, skipped: true };
   }
-  log(`温和退出运行中的 StudyDesk（PIDs: ${pids.join(', ')}）`);
-  for (const pid of pids) {
-    try {
-      kill(pid, 'SIGTERM');
-    } catch {
-      // Process may have exited between scan and signal.
+  const mainBinary = path.join(appBundle, 'Contents', 'MacOS', 'StudyDesk');
+  const mainPids = pids.filter((pid) => {
+    const result = exec('/bin/ps', ['-p', String(pid), '-o', 'command='], { timeoutMs: 15_000 });
+    if (result.status !== 0) {
+      // A process can exit between the broad scan and the per-PID probe.
+      try {
+        kill(pid, 0);
+      } catch {
+        return false;
+      }
+      throw new ReleaseError(
+        `无法确认 StudyDesk 主进程 ${pid}（ps -p 失败：${(result.stderr || '未知').trim().slice(0, 300)}）；已中止，未发送 SIGKILL`
+      );
     }
+    return (
+      (result.stdout ?? '').trim().replace(new RegExp(`^\\d+\\s+`), '').split(/\s+/)[0] ===
+      mainBinary
+    );
+  });
+  if (mainPids.length === 0) {
+    throw new ReleaseError(
+      `检测到 StudyDesk bundle 子进程 ${pids.join(', ')}，但主应用进程不存在；已中止，未发送 SIGKILL`
+    );
+  }
+  if (timeoutMs < 7_000) {
+    throw new ReleaseError(
+      `退出预算 ${timeoutMs}ms 短于应用自身 6s 关闭流程；至少需要 7000ms（默认 7500ms）`
+    );
+  }
+  // Ask the main app to quit normally through AppleScript. This lets the app
+  // save, refuse a pending close, and confirm its audio tail before exiting.
+  // Never signal renderer helpers directly and never SIGKILL the main process.
+  log(`温和请求运行中的主应用退出（PIDs: ${pids.join(', ')}，预算 ${timeoutMs}ms）`);
+  const quit = exec(
+    '/usr/bin/osascript',
+    ['-e', 'tell application id "io.studydesk.desktop" to quit'],
+    { timeoutMs: Math.max(5_000, timeoutMs - 500) }
+  );
+  if (quit.status !== 0 || quit.error || quit.signal) {
+    throw new ReleaseError(
+      `无法请求 StudyDesk 正常退出（${(quit.stderr || quit.error?.message || quit.signal || '未知').toString().slice(0, 400)}）；已中止，未发送 SIGKILL`
+    );
   }
   const deadline = Date.now() + timeoutMs;
   let remaining = pids;
@@ -1584,27 +2376,12 @@ export async function stopRunningStudyDesk({
     if (remaining.length > 0) await sleep(150);
   }
   if (remaining.length > 0) {
-    log(`StudyDesk 未在 ${timeoutMs}ms 内退出，向原 PID 发送 SIGKILL：${remaining.join(', ')}`);
-    for (const pid of remaining) {
-      try {
-        kill(pid, 'SIGKILL');
-      } catch {
-        // ignore
-      }
-    }
-    await sleep(150);
+    const after = findStudyDeskProcesses(exec, appsDir);
+    throw new ReleaseError(
+      `StudyDesk 未在 ${timeoutMs}ms 内正常退出（仍在运行：${after.join(', ') || remaining.join(', ')}）；已中止替换，未发送 SIGKILL`
+    );
   }
-  return {
-    stopped: pids,
-    remaining: remaining.filter((pid) => {
-      try {
-        kill(pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    })
-  };
+  return { stopped: pids, remaining: [] };
 }
 
 export function replaceAppAtomically({
@@ -1612,6 +2389,7 @@ export function replaceAppAtomically({
   targetApp,
   exec,
   copyApp,
+  preScan,
   fsImpl = fs,
   renameSync = fs.renameSync,
   log = () => undefined
@@ -1638,8 +2416,26 @@ export function replaceAppAtomically({
   if (!fsImpl.existsSync(staging)) {
     throw new ReleaseError(`暂存目录未生成：${staging}`);
   }
+  // The copy can take minutes; any renderer/GPU child that appeared after the
+  // first graceful quit must be caught before the atomic rename.
+  if (typeof preScan === 'function') {
+    let after;
+    try {
+      after = preScan();
+    } catch (error) {
+      fsImpl.rmSync(staging, { recursive: true, force: true });
+      throw error;
+    }
+    if (Array.isArray(after) && after.length > 0) {
+      fsImpl.rmSync(staging, { recursive: true, force: true });
+      throw new ReleaseError(
+        `替换前复扫发现 StudyDesk 仍在运行（PIDs: ${after.join(', ')}）；已删除暂存目录，未替换 ${targetApp}`
+      );
+    }
+  }
   const hadOld = fsImpl.existsSync(targetApp);
   let movedOld = false;
+  let installed = false;
   try {
     if (hadOld) {
       log(`备份旧版本：${targetApp} → ${backup}`);
@@ -1647,8 +2443,15 @@ export function replaceAppAtomically({
       movedOld = true;
     }
     renameSync(staging, targetApp);
-    if (movedOld) fsImpl.rmSync(backup, { recursive: true, force: true });
-    return { ok: true, replaced: true, hadOld, staging, backup };
+    installed = true;
+    return {
+      ok: true,
+      replaced: true,
+      hadOld,
+      staging,
+      backup: movedOld ? backup : '',
+      installed
+    };
   } catch (error) {
     try {
       if (fsImpl.existsSync(staging)) fsImpl.rmSync(staging, { recursive: true, force: true });
@@ -1664,6 +2467,54 @@ export function replaceAppAtomically({
       : new ReleaseError(
           `原子替换 ${targetApp} 失败：${error instanceof Error ? error.message : String(error)}`
         );
+  }
+}
+
+export function finalizeAppReplacement({ backup, fsImpl = fs, log = () => undefined }) {
+  if (!backup) return { removed: false };
+  try {
+    fsImpl.rmSync(backup, { recursive: true, force: true });
+    log(`冒烟通过，已删除旧版本备份：${backup}`);
+    return { removed: true, backup };
+  } catch (error) {
+    // Smoke already passed: deleting an old backup must never trigger a
+    // rollback of the healthy new install.
+    log(
+      `警告：冒烟已通过，但删除旧版本备份失败（${error instanceof Error ? error.message : String(error)}）；旧备份残留：${backup}`
+    );
+    return {
+      removed: false,
+      backup,
+      failure: error instanceof Error ? error.message : String(error)
+    };
+  }
+}
+
+export function rollbackAppReplacement({
+  targetApp,
+  backup,
+  fsImpl = fs,
+  renameSync = fs.renameSync,
+  log = () => undefined
+}) {
+  if (!backup || !fsImpl.existsSync(backup)) {
+    return { restored: false, reason: 'no-backup' };
+  }
+  const failed = path.join(
+    path.dirname(targetApp),
+    `.${path.basename(targetApp)}.failed-${process.pid}-${Date.now()}`
+  );
+  try {
+    if (fsImpl.existsSync(targetApp)) renameSync(targetApp, failed);
+    renameSync(backup, targetApp);
+    fsImpl.rmSync(failed, { recursive: true, force: true });
+    log(`冒烟失败，已恢复旧版本 ${targetApp}`);
+    return { restored: true, failedPath: failed };
+  } catch (error) {
+    throw new ReleaseError(
+      `冒烟失败且恢复旧版本 ${targetApp} 失败：${error instanceof Error ? error.message : String(error)}`,
+      { details: [`旧版本备份仍保留：${backup}`, `失败的新版本：${failed}`] }
+    );
   }
 }
 
@@ -1735,19 +2586,149 @@ export function parseMcpCheckOutput(output) {
   return { toolCount, tools, text };
 }
 
-export function assertMcpToolCoverage({ toolCount, tools, label }) {
-  if (toolCount < MIN_MCP_TOOL_COUNT) {
+export function loadMcpToolCatalog({
+  repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'),
+  fsImpl = fs
+} = {}) {
+  const catalogPath = path.join(repoRoot, 'scripts', 'mcp-guide.mjs');
+  const source = fsImpl.existsSync(catalogPath) ? fsImpl.readFileSync(catalogPath, 'utf8') : '';
+  const block =
+    /export const STUDYDESK_TOOL_NAMES = Object\.freeze\(\[([\s\S]*?)\]\);/.exec(source)?.[1] ?? '';
+  const feedbackBlock =
+    /export const FRAME_FEEDBACK_TOOL_NAMES = Object\.freeze\(\[([\s\S]*?)\]\);/.exec(
+      source
+    )?.[1] ?? '';
+  const parseNames = (text) => [...text.matchAll(/['"]([a-z0-9_]+)['"]/g)].map((match) => match[1]);
+  let implicitDeskTier = [];
+  const tiers = [];
+  if (/\.\.\.DESK_MCP_TOOL_NAMES/.test(block)) {
+    const deskPath = path.join(repoRoot, 'scripts', 'desk-mcp-tools.mjs');
+    const deskSource = fsImpl.existsSync(deskPath) ? fsImpl.readFileSync(deskPath, 'utf8') : '';
+    implicitDeskTier = [...deskSource.matchAll(/\n\s*\[\s*'(desk_[a-z0-9_]+)'\s*,/g)].map(
+      (match) => match[1]
+    );
+  }
+  for (const spread of block.matchAll(/\.\.\.([A-Z0-9_]+)/g)) {
+    const constant = spread[1];
+    if (constant === 'DESK_MCP_TOOL_NAMES') {
+      tiers.push({ names: implicitDeskTier });
+      continue;
+    }
+    const declaration = new RegExp(
+      `export const ${constant} = (?:Object\\.freeze\\()?\\[([\\s\\S]*?)\\](?:\\))?;`
+    );
+    let names = parseNames(declaration.exec(source)?.[1] ?? '');
+    if (names.length === 0 && constant === 'VIDEO_DISTILL_TOOL_NAMES') {
+      const videoPath = path.join(repoRoot, 'scripts', 'video-mcp-tools.mjs');
+      const videoSource = fsImpl.existsSync(videoPath)
+        ? fsImpl.readFileSync(videoPath, 'utf8')
+        : '';
+      names = [...videoSource.matchAll(/\n\s*'(video_[a-z0-9_]+)'\s*,/g)].map((match) => match[1]);
+      if (names.length === 0) {
+        const videoBlock =
+          /export const VIDEO_DISTILL_TOOL_NAMES = (?:Object\.freeze\()?\[([\s\S]*?)\](?:\))?;/.exec(
+            videoSource
+          )?.[1] ?? '';
+        names = parseNames(videoBlock);
+      }
+    }
+    tiers.push({ names });
+  }
+  const all = [...parseNames(block), ...tiers.flatMap((tier) => tier.names)];
+  const feedback = new Set(parseNames(feedbackBlock));
+  const core = all.filter((name) => !feedback.has(name));
+  if (core.length === 0) {
+    return {
+      core: [...REQUIRED_CORE_MCP_TOOLS],
+      optional: [...OPTIONAL_MCP_TOOL_NAMES],
+      all: [...REQUIRED_CORE_MCP_TOOLS, ...OPTIONAL_MCP_TOOL_NAMES]
+    };
+  }
+  const missingRequired = REQUIRED_CORE_MCP_TOOLS.filter((name) => !core.includes(name));
+  if (missingRequired.length > 0) {
     throw new ReleaseError(
-      `${label}：MCP 工具数应 ≥ ${MIN_MCP_TOOL_COUNT}（47 或开启样本收集后 48），实际 ${toolCount}`
+      `打包版 MCP 工具目录不完整，缺少：${missingRequired.join(', ')}（检查 scripts/mcp-guide.mjs）`
+    );
+  }
+  return {
+    core,
+    optional: all.filter((name) => feedback.has(name)),
+    all
+  };
+}
+
+export function assertMcpToolSet({ tools, expected, label, exact = true }) {
+  const missing = expected.filter((name) => !tools.includes(name));
+  if (missing.length > 0) {
+    throw new ReleaseError(`${label}：MCP 缺少核心工具：${missing.join(', ')}`);
+  }
+  if (exact && tools.length !== expected.length) {
+    throw new ReleaseError(
+      `${label}：MCP 工具数应恰好 ${expected.length} 个，实际 ${tools.length}`
+    );
+  }
+  return { ok: true, count: tools.length };
+}
+
+export function requireSmokeBudget(remainingMs, label) {
+  // Keep at least the 2s SIGKILL grace inside the total smoke deadline.
+  if (!Number.isFinite(remainingMs) || remainingMs < 3_000) {
+    throw new ReleaseError(
+      `${label}：冒烟总预算剩余 ${Math.max(0, Math.floor(remainingMs || 0))}ms，不再启动新命令`
+    );
+  }
+  return remainingMs;
+}
+
+/**
+ * Shared evaluation of the three MCP probes. The expected catalog is derived
+ * from the packaged mcp-guide.mjs, so #23's 52/54 merge passes automatically.
+ */
+export function verifyMcpSmokeOutputs({ defaultOutput, demoOutput, feedbackOutput, catalog }) {
+  const expectedCore = catalog.core;
+  const expectedOptional = catalog.optional;
+  const appMcp = parseMcpCheckOutput(defaultOutput);
+  assertMcpToolSet({
+    tools: appMcp.tools,
+    expected: expectedCore,
+    label: 'MCP --check',
+    exact: true
+  });
+  if (!appMcp.text.includes('结论：')) {
+    throw new ReleaseError('MCP --check 输出缺少结论行');
+  }
+  const demoMcp = parseMcpCheckOutput(demoOutput);
+  assertMcpToolSet({
+    tools: demoMcp.tools,
+    expected: expectedCore,
+    label: 'MCP --demo --check',
+    exact: true
+  });
+  if (!demoMcp.text.includes('可连接')) {
+    throw new ReleaseError('MCP --demo --check 未报告可连接');
+  }
+  const feedbackMcp = parseMcpCheckOutput(feedbackOutput);
+  assertMcpToolSet({
+    tools: feedbackMcp.tools,
+    expected: [...expectedCore, ...expectedOptional],
+    label: 'MCP --check（样本收集开启）',
+    exact: true
+  });
+  return { appMcp, demoMcp, feedbackMcp };
+}
+
+export function assertMcpToolCoverage({ toolCount, tools, label, coreTools }) {
+  const expectedCore =
+    Array.isArray(coreTools) && coreTools.length ? coreTools : REQUIRED_CORE_MCP_TOOLS;
+  if (toolCount < expectedCore.length) {
+    throw new ReleaseError(
+      `${label}：MCP 工具数应 ≥ ${expectedCore.length}（${expectedCore.length} 核心工具，开启样本收集为 ${expectedCore.length + OPTIONAL_MCP_TOOL_NAMES.length} 工具），实际 ${toolCount}`
     );
   }
   if (tools.length === 0) {
     throw new ReleaseError(`${label}：MCP 自检输出缺少工具清单`);
   }
-  const missing = REQUIRED_CORE_MCP_TOOLS.filter((name) => !tools.includes(name));
-  if (missing.length > 0) {
-    throw new ReleaseError(`${label}：MCP 缺少核心工具：${missing.join(', ')}`);
-  }
+  assertMcpToolSet({ tools, expected: expectedCore, label, exact: false });
 }
 
 export async function runIsolatedSmokeTest({ appPath, deps = {}, log = () => undefined }) {
@@ -1786,17 +2767,40 @@ export async function runIsolatedSmokeTest({ appPath, deps = {}, log = () => und
   const sleep = deps.smokeSleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   let child = null;
   let exited = null;
+  let childError = null;
+  let childClosed = false;
   let stderrText = '';
   let stdoutText = '';
   let resolveExit;
   const exitedPromise = new Promise((resolve) => {
     resolveExit = resolve;
   });
+  const cleanupSpawned = async (signal) => {
+    if (!child || childClosed || !child.pid) return;
+    try {
+      if (process.platform === 'win32') child.kill(signal);
+      else process.kill(-child.pid, signal);
+    } catch {
+      try {
+        child.kill(signal);
+      } catch {
+        // already gone
+      }
+    }
+    const budget = signal === 'SIGKILL' ? 1_500 : 2_000;
+    await Promise.race([exitedPromise, sleep(budget)]).catch(() => undefined);
+  };
   try {
     child = spawn(appExecutable, [], {
       cwd: tmpRoot,
       env,
+      detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe']
+    });
+    child.on('error', (error) => {
+      childError = error;
+      exited = { code: null, signal: null, error };
+      resolveExit(exited);
     });
     child.stdout?.on('data', (chunk) => {
       if (stdoutText.length < 64_000) stdoutText += chunk.toString('utf8');
@@ -1808,6 +2812,9 @@ export async function runIsolatedSmokeTest({ appPath, deps = {}, log = () => und
       exited = { code, signal: signal ? String(signal) : null };
       resolveExit(exited);
     });
+    child.on('close', () => {
+      childClosed = true;
+    });
     log('等待隔离安装版启动并写入临时 config.json / studydesk.log');
     let receiverUrl = '';
     let receiverToken = '';
@@ -1817,10 +2824,17 @@ export async function runIsolatedSmokeTest({ appPath, deps = {}, log = () => und
       startedAt + Math.min(20_000, Math.floor(timeoutMs * 0.4))
     );
     while (Date.now() < startupDeadline) {
+      if (childError) {
+        await cleanupSpawned('SIGKILL');
+        throw new ReleaseError(`冒烟失败：无法启动 StudyDesk（${childError.message}）`);
+      }
       if (exited) {
         throw new ReleaseError(
           `冒烟失败：StudyDesk 在启动阶段提前退出（code=${exited.code}, signal=${exited.signal}）\n${stderrText.slice(-800)}`
         );
+      }
+      if (remainingMs() <= 0) {
+        throw new ReleaseError(`冒烟失败：总预算 ${timeoutMs}ms 已耗尽（等待应用启动）`);
       }
       if (fsImpl.existsSync(configFile)) {
         try {
@@ -1888,19 +2902,42 @@ export async function runIsolatedSmokeTest({ appPath, deps = {}, log = () => und
     log('GET /api/health 200 · GET /api/kb/status 200');
 
     const mcpEnv = { ...env, ELECTRON_RUN_AS_NODE: '1' };
-    const runMcp = (args, extraEnv, label) => {
-      const reserve = label === 'MCP --check' ? 8_000 : 6_000;
-      const budget = Math.min(15_000, Math.max(2_000, remainingMs() - reserve));
-      const result = spawnSync(appExecutable, [mcpScript, ...args], {
+    const catalog = loadMcpToolCatalog({ repoRoot: path.join(appPayload), fsImpl });
+    const spawnMcpAsync = deps.spawnMcpAsync ?? deps.spawnAsyncMcp;
+    const runMcpProcess = async (args, extraEnv, label) => {
+      requireSmokeBudget(remainingMs(), label);
+      const budget = Math.max(1_000, Math.min(30_000, remainingMs() - 2_000));
+      const mcpArgs = [mcpScript, ...args];
+      const spawnOptions = {
         cwd: tmpRoot,
-        encoding: 'utf8',
         env: { ...mcpEnv, ...extraEnv },
-        timeout: budget,
-        maxBuffer: 8 * 1024 * 1024
-      });
+        timeoutMs: budget
+      };
+      if (deps.spawnCommand) {
+        return deps.spawnCommand(appExecutable, mcpArgs, spawnOptions);
+      }
+      if (typeof spawnMcpAsync === 'function') {
+        return spawnMcpAsync(appExecutable, mcpArgs, {
+          cwd: spawnOptions.cwd,
+          env: spawnOptions.env,
+          timeout: budget
+        });
+      }
+      return spawnMcpCommand(appExecutable, mcpArgs, spawnOptions);
+    };
+    const runMcp = async (args, extraEnv, label) => {
+      const result = await runMcpProcess(args, extraEnv, label);
       const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
       if (result.error) {
+        if (result.error.code === 'ETIMEDOUT' || result.signal) {
+          throw new ReleaseError(
+            `${label} 超时（信号 ${result.signal ?? result.error.code ?? 'SIGTERM'}）：${output.slice(-800)}`
+          );
+        }
         throw new ReleaseError(`${label} 启动失败：${result.error.message}`);
+      }
+      if (result.signal) {
+        throw new ReleaseError(`${label} 被信号终止（${result.signal}）：${output.slice(-800)}`);
       }
       if (result.status !== 0) {
         throw new ReleaseError(`${label} 退出码 ${result.status}：\n${output.slice(-1200)}`);
@@ -1911,24 +2948,33 @@ export async function runIsolatedSmokeTest({ appPath, deps = {}, log = () => und
       return output;
     };
 
-    const appMcpOutput = runMcp(['--check'], {}, 'MCP --check');
-    const appMcp = parseMcpCheckOutput(appMcpOutput);
-    assertMcpToolCoverage({ ...appMcp, label: 'MCP --check' });
-    if (!appMcp.text.includes('结论：')) {
-      throw new ReleaseError('MCP --check 输出缺少结论行');
-    }
-
-    const demoMcpOutput = runMcp(
+    const appMcpOutput = await runMcp(['--check'], {}, 'MCP --check');
+    const demoMcpOutput = await runMcp(
       ['--demo', '--check'],
       { STUDYDESK_DEMO_DIR: path.join(tmpRoot, 'demo') },
       'MCP --demo --check'
     );
-    const demoMcp = parseMcpCheckOutput(demoMcpOutput);
-    assertMcpToolCoverage({ ...demoMcp, label: 'MCP --demo --check' });
-    if (!demoMcp.text.includes('可连接')) {
-      throw new ReleaseError('MCP --demo --check 未报告可连接');
-    }
-    log(`MCP 自检通过：${appMcp.toolCount} 个工具（demo ${demoMcp.toolCount} 个）`);
+    const feedbackConfigDir = path.join(tmpRoot, 'feedback-config');
+    fsImpl.mkdirSync(feedbackConfigDir, { recursive: true });
+    fsImpl.writeFileSync(
+      path.join(feedbackConfigDir, 'config.yaml'),
+      'frameFeedbackEnabled: true\nframeFeedbackMaxMb: 512\n',
+      'utf8'
+    );
+    const feedbackMcpOutput = await runMcp(
+      ['--check'],
+      { STUDYDESK_CONFIG_DIR: feedbackConfigDir },
+      'MCP --check（样本收集开启）'
+    );
+    const { appMcp, demoMcp, feedbackMcp } = verifyMcpSmokeOutputs({
+      defaultOutput: appMcpOutput,
+      demoOutput: demoMcpOutput,
+      feedbackOutput: feedbackMcpOutput,
+      catalog
+    });
+    log(
+      `MCP 自检通过：默认 ${appMcp.toolCount} 个 / 样本开启 ${feedbackMcp.toolCount} 个（demo ${demoMcp.toolCount} 个）`
+    );
 
     const logText = fsImpl.readFileSync(logFile, 'utf8');
     if (!logText.includes('app-started')) {
@@ -1951,7 +2997,14 @@ export async function runIsolatedSmokeTest({ appPath, deps = {}, log = () => und
     }
 
     const exitBudget = Math.min(10_000, Math.max(1_000, remainingMs()));
-    child.kill('SIGTERM');
+    if (process.platform === 'win32') child.kill('SIGTERM');
+    else {
+      try {
+        process.kill(-child.pid, 'SIGTERM');
+      } catch {
+        child.kill('SIGTERM');
+      }
+    }
     const exitInfo = await Promise.race([
       exitedPromise,
       sleep(exitBudget).then(() => {
@@ -1984,6 +3037,10 @@ export async function runIsolatedSmokeTest({ appPath, deps = {}, log = () => und
     if (durationMs > HARD_SMOKE_LIMIT_MS) {
       throw new ReleaseError(`冒烟失败：耗时 ${durationMs}ms 超过 ${HARD_SMOKE_LIMIT_MS}ms 硬超时`);
     }
+    // Child is confirmed exited; only now drop any lingering stdio handles.
+    if (!childClosed) {
+      await Promise.race([new Promise((resolve) => child.once('close', resolve)), sleep(1_000)]);
+    }
     return {
       ok: true,
       healthStatus: 200,
@@ -1997,12 +3054,9 @@ export async function runIsolatedSmokeTest({ appPath, deps = {}, log = () => und
       kb: { ok: kb.ok === true }
     };
   } catch (error) {
-    if (child && exited === null) {
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // ignore
-      }
+    if (child && exited === null) await cleanupSpawned('SIGKILL');
+    if (childError) {
+      throw new ReleaseError(`冒烟失败：无法启动 StudyDesk（${childError.message}）`);
     }
     if (error instanceof ReleaseError) throw error;
     throw new ReleaseError(`冒烟失败：${error instanceof Error ? error.message : String(error)}`);
@@ -2045,32 +3099,75 @@ function createContext(prefix, deps) {
 }
 
 function makeExec(deps, ctx) {
-  if (typeof deps.exec !== 'function') {
+  if (
+    typeof deps.exec !== 'function' &&
+    typeof deps.execAsync !== 'function' &&
+    typeof deps.execShort !== 'function'
+  ) {
     throw new ReleaseError('内部错误：缺少 deps.exec 实现（CLI 由 release.mjs 注入）');
   }
+  const normalize = (result) => ({
+    status: typeof result?.status === 'number' ? result.status : 1,
+    stdout: String(result?.stdout ?? ''),
+    stderr: String(result?.stderr ?? ''),
+    signal: result?.signal ?? null,
+    error: result?.error ?? null
+  });
   const exec = (command, args = [], options = {}) => {
-    const result = deps.exec(command, args, {
+    const callOptions = {
       cwd: options.cwd ?? ctx.repoRoot,
       env: options.env ?? ctx.env,
       timeoutMs: options.timeoutMs
-    });
-    return {
-      status: typeof result?.status === 'number' ? result.status : 1,
-      stdout: String(result?.stdout ?? ''),
-      stderr: String(result?.stderr ?? ''),
-      signal: result?.signal ?? null,
-      error: result?.error ?? null
     };
+    if (typeof deps.execShort === 'function') {
+      return normalize(deps.execShort(command, args, callOptions));
+    }
+    if (typeof deps.exec === 'function') {
+      return normalize(deps.exec(command, args, callOptions));
+    }
+    throw new ReleaseError('内部错误：同步调用缺少 deps.exec（CLI 用 execShort 注入短命令）');
+  };
+  exec.async = async (command, args = [], options = {}) => {
+    const callOptions = {
+      cwd: options.cwd ?? ctx.repoRoot,
+      env: options.env ?? ctx.env,
+      timeoutMs: options.timeoutMs
+    };
+    if (typeof deps.execAsync === 'function') {
+      return normalize(await deps.execAsync(command, args, callOptions));
+    }
+    return exec(command, args, options);
   };
   return exec;
 }
 
-function runChecked(ctx, exec, label, command, args, options = {}) {
+function callExec(exec, command, args = [], options = {}) {
+  return typeof exec.async === 'function'
+    ? exec.async(command, args, options)
+    : exec(command, args, options);
+}
+
+async function runChecked(ctx, exec, label, command, args, options = {}) {
   const display = [command, ...args].join(' ');
   ctx.log(`› ${label ?? display}`);
   const startedAt = Date.now();
-  const result = exec(command, args, options);
+  const result =
+    typeof exec.async === 'function'
+      ? await exec.async(command, args, options)
+      : exec(command, args, options);
   const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+  const budget = options.timeoutMs ?? 120_000;
+  if (result.error || result.signal) {
+    const detail = `${result.stdout ?? ''}\n${result.stderr ?? ''}`.trim().slice(-3000);
+    const isTimeout =
+      result.error?.code === 'ETIMEDOUT' ||
+      /timed?\s*out|timeout/i.test(String(result.error?.message ?? '')) ||
+      Boolean(result.signal);
+    const reason = isTimeout
+      ? `命令超时（预算 ${budget}ms，信号 ${result.signal ?? result.error?.code ?? 'SIGTERM'}）：${display}`
+      : `命令被信号终止或启动失败（${result.signal ?? result.error?.message ?? '未知'}，预算 ${budget}ms）：${display}`;
+    throw new ReleaseError(reason, { details: detail ? [detail] : [] });
+  }
   if (result.status !== 0) {
     const detail = `${result.stdout}\n${result.stderr}`.trim();
     const tail = detail.slice(-3000);
@@ -2132,31 +3229,12 @@ function gitHead(exec, repoRoot) {
   return result.stdout.trim();
 }
 
-function ensureStageDirIgnored(exec, repoRoot, fsImpl = fs) {
-  const check = exec('git', ['-C', repoRoot, 'check-ignore', '-q', `${RELEASE_STAGE_DIR}/`], {
-    timeoutMs: 15_000
-  });
-  if (check.status === 0) return { ignored: true, method: 'git-ignore' };
-  const excludeResult = exec('git', ['-C', repoRoot, 'rev-parse', '--git-path', 'info/exclude'], {
-    timeoutMs: 15_000
-  });
-  if (excludeResult.status === 0) {
-    const excludePath = path.resolve(repoRoot, excludeResult.stdout.trim());
-    try {
-      fsImpl.mkdirSync(path.dirname(excludePath), { recursive: true });
-      const existing = fsImpl.existsSync(excludePath)
-        ? fsImpl.readFileSync(excludePath, 'utf8')
-        : '';
-      if (!existing.split(/\r?\n/).some((line) => line.trim() === `${RELEASE_STAGE_DIR}/`)) {
-        const prefix = existing && !existing.endsWith('\n') ? `${existing}\n` : existing;
-        fsImpl.writeFileSync(excludePath, `${prefix}${RELEASE_STAGE_DIR}/\n`, 'utf8');
-      }
-      return { ignored: true, method: 'git-info-exclude' };
-    } catch {
-      // Fall through: we still stage explicit files only.
-    }
+function gitHeadSafe(exec, repoRoot) {
+  try {
+    return gitHead(exec, repoRoot);
+  } catch {
+    return '(未知)';
   }
-  return { ignored: false, method: 'none' };
 }
 
 function adhocPackageEnv(env) {
@@ -2178,8 +3256,8 @@ function adhocPackageEnv(env) {
   return next;
 }
 
-function verifyAdhocSignature(ctx, exec, appPath) {
-  runChecked(ctx, exec, 'codesign --verify --deep --strict', '/usr/bin/codesign', [
+async function verifyAdhocSignature(ctx, exec, appPath) {
+  await runChecked(ctx, exec, 'codesign --verify --deep --strict', '/usr/bin/codesign', [
     '--verify',
     '--deep',
     '--strict',
@@ -2237,9 +3315,35 @@ export async function runReleaseLocal(options = {}) {
   }
   const appsDir = deps.appsDir ?? '/Applications';
   const targetApp = path.join(appsDir, 'StudyDesk.app');
-  const distAppDir = path.join(ctx.repoRoot, 'dist-app');
+  // Never claim the developer's existing dist-app. Each local release builds
+  // into its own temporary root, and a failed run preserves the artifacts.
+  const buildRoot = fsImpl.mkdtempSync(
+    path.join(deps.tmpDir ?? os.tmpdir(), 'studydesk-local-build-')
+  );
+  const distAppDir = path.join(buildRoot, 'dist-app');
   const distApp = path.join(distAppDir, 'StudyDesk.app');
-  let distAppCleaned = false;
+  const copyRepo = () => {
+    const skip = new Set(['.git', 'node_modules', 'dist-app', 'dist', 'out', '.release-stage']);
+    for (const entry of fsImpl.readdirSync(ctx.repoRoot, { withFileTypes: true })) {
+      if (skip.has(entry.name)) continue;
+      const source = path.join(ctx.repoRoot, entry.name);
+      const target = path.join(buildRoot, entry.name);
+      fsImpl.cpSync(source, target, { recursive: true });
+    }
+    const nodeModules = path.join(ctx.repoRoot, 'node_modules');
+    if (fsImpl.existsSync(nodeModules)) {
+      fsImpl.symlinkSync(
+        nodeModules,
+        path.join(buildRoot, 'node_modules'),
+        ctx.platform === 'win32' ? 'junction' : 'dir'
+      );
+    }
+  };
+  let installedBackup = '';
+  let replacedTarget = false;
+  let rollbackEligible = false;
+  let packageStarted = false;
+  let failureEvidence = [];
   let summary = null;
 
   try {
@@ -2261,6 +3365,7 @@ export async function runReleaseLocal(options = {}) {
     }
     if (dirty.length > 0) ctx.warn(`工作树不干净（${dirty.length} 项），已按 --allow-dirty 继续`);
     const commit = gitHead(exec, ctx.repoRoot);
+    copyRepo();
     const localLabel = localVersionLabel(pkgVersion, opts.localTag);
     printPlan(
       ctx,
@@ -2274,14 +3379,14 @@ export async function runReleaseLocal(options = {}) {
     );
 
     ctx.log('步骤 2/6 质量门禁');
-    runChecked(ctx, exec, 'npm run typecheck', NPM_COMMAND, ['run', 'typecheck'], {
+    await runChecked(ctx, exec, 'npm run typecheck', NPM_COMMAND, ['run', 'typecheck'], {
       timeoutMs: 300_000
     });
-    runChecked(ctx, exec, 'npm run build', NPM_COMMAND, ['run', 'build'], {
+    await runChecked(ctx, exec, 'npm run build', NPM_COMMAND, ['run', 'build'], {
       timeoutMs: 600_000
     });
     if (!opts.skipTests) {
-      runChecked(
+      await runChecked(
         ctx,
         exec,
         'npm test -- --maxWorkers=4',
@@ -2294,18 +3399,25 @@ export async function runReleaseLocal(options = {}) {
     }
 
     ctx.log('步骤 3/6 纯 ad-hoc 打包与验签');
-    runChecked(
+    packageStarted = true;
+    await runChecked(
       ctx,
       exec,
-      'APPLE_SIGN_IDENTITY=- STUDYDESK_NOTARIZE=0 npm run package:mac',
+      `APPLE_SIGN_IDENTITY=- STUDYDESK_NOTARIZE=0 npm run package:mac（独立输出根 ${buildRoot}）`,
       NPM_COMMAND,
       ['run', 'package:mac'],
-      { timeoutMs: 900_000, env: adhocPackageEnv(ctx.env) }
+      {
+        timeoutMs: 900_000,
+        env: adhocPackageEnv({ ...ctx.env, STUDYDESK_BUILD_ROOT: buildRoot }),
+        cwd: buildRoot
+      }
     );
     if (!fsImpl.existsSync(distApp)) {
-      throw new ReleaseError(`打包完成但未找到 ${distApp}`);
+      throw new ReleaseError(
+        `打包完成但未找到 ${distApp}（独立输出根 ${buildRoot}；既有 dist-app 不会被删除或复用）`
+      );
     }
-    verifyAdhocSignature(ctx, exec, distApp);
+    await verifyAdhocSignature(ctx, exec, distApp);
 
     ctx.log('步骤 4/6 原子替换应用');
     if (opts.dryRun) {
@@ -2324,24 +3436,34 @@ export async function runReleaseLocal(options = {}) {
         appsDir,
         sleep: deps.sleep,
         kill: deps.kill,
-        timeoutMs: deps.stopTimeoutMs ?? 5_000,
+        timeoutMs: deps.stopTimeoutMs ?? 7_500,
         log: ctx.log
       });
       if (stopped.remaining.length > 0) {
         throw new ReleaseError(`旧 StudyDesk 实例仍在运行：${stopped.remaining.join(', ')}`);
       }
-      replaceAppAtomically({
+      const replaced = replaceAppAtomically({
         sourceApp: distApp,
         targetApp,
         exec,
         copyApp: deps.copyApp,
         fsImpl,
         renameSync: deps.renameSync,
+        preScan: () => {
+          try {
+            return findStudyDeskProcesses(exec, appsDir);
+          } catch (error) {
+            throw new ReleaseError(
+              `替换前复扫 StudyDesk 进程失败：${error instanceof Error ? error.message : String(error)}；已中止替换`
+            );
+          }
+        },
         log: ctx.log
       });
+      installedBackup = replaced.backup;
+      replacedTarget = true;
+      rollbackEligible = true;
       ctx.log(`✓ 已原子替换 ${targetApp}`);
-      fsImpl.rmSync(distAppDir, { recursive: true, force: true });
-      distAppCleaned = true;
     }
 
     ctx.log('步骤 5/6 隔离安装版静默冒烟（硬超时 ≤60s）');
@@ -2362,6 +3484,9 @@ export async function runReleaseLocal(options = {}) {
     if (!smoke || smoke.ok !== true) {
       throw new ReleaseError('冒烟测试未通过');
     }
+    // A passing smoke test closes rollback eligibility forever; cleanup of an
+    // old backup afterwards is only a warning.
+    rollbackEligible = false;
     ctx.log(
       `✓ 冒烟通过：health=200 kb/status=200 MCP=${smoke.toolCount} 工具（demo ${smoke.demoToolCount ?? smoke.toolCount}）SIGTERM=${smoke.exitCode} 耗时 ${smoke.durationMs ?? '?'}ms`
     );
@@ -2371,9 +3496,16 @@ export async function runReleaseLocal(options = {}) {
       ? sha256File(smokeMainBinary, fsImpl)
       : '(未找到主文件)';
 
-    if (!distAppCleaned) {
-      fsImpl.rmSync(distAppDir, { recursive: true, force: true });
-      distAppCleaned = true;
+    let backupCleanup = { removed: false };
+    if (replacedTarget) {
+      backupCleanup = finalizeAppReplacement({
+        backup: installedBackup,
+        fsImpl,
+        log: ctx.log
+      });
+      if (backupCleanup.backup && !backupCleanup.removed) {
+        ctx.warn(`旧版本备份未删除，残留路径：${backupCleanup.backup}`);
+      }
     }
 
     ctx.log('步骤 6/6 一屏总结');
@@ -2381,8 +3513,11 @@ export async function runReleaseLocal(options = {}) {
       commit,
       pkgVersion,
       localLabel,
-      appPath: opts.dryRun ? `${targetApp}（dry-run 未写入，仅验证 dist-app）` : targetApp,
+      appPath: opts.dryRun
+        ? `${targetApp}（dry-run 未写入，仅验证 ${path.join(buildRoot, 'dist-app')}）`
+        : targetApp,
       appMainSha256,
+      buildRoot,
       smoke: {
         health: smoke.healthStatus,
         kb: smoke.kbStatus,
@@ -2397,17 +3532,36 @@ export async function runReleaseLocal(options = {}) {
       ['本机版本', `${summary.localLabel}（package.json ${pkgVersion}）`],
       ['应用路径', summary.appPath],
       ['.app 主文件 SHA256', summary.appMainSha256],
+      ['本次临时产物目录', summary.buildRoot],
       [
         '冒烟结果',
         `health=${smoke.healthStatus} · kb/status=${smoke.kbStatus} · MCP=${smoke.toolCount}/${smoke.demoToolCount ?? smoke.toolCount} 工具 · SIGTERM=${smoke.exitCode}`
       ]
     ]);
     if (opts.dryRun) {
-      ctx.log('dry-run 完成：未触碰 /Applications，未执行任何远端操作');
+      const notePath = path.join(buildRoot, 'DRY_RUN_ARTIFACTS.txt');
+      fsImpl.writeFileSync(
+        notePath,
+        [
+          `StudyDesk release:local dry-run ${new Date().toISOString()}`,
+          `commit: ${commit}`,
+          `app: ${distApp}`,
+          `sha256(StudyDesk): ${appMainSha256}`,
+          `说明：这是本次独立构建产物，可安全删除。`
+        ].join('\n') + '\n',
+        'utf8'
+      );
+      ctx.log(`dry-run 完成：未触碰 /Applications；产物保留于 ${buildRoot}`);
+      ctx.log(`dry-run 说明文件：${notePath}`);
     } else {
+      try {
+        fsImpl.rmSync(buildRoot, { recursive: true, force: true });
+      } catch {
+        ctx.warn(`本机安装已完成，但清理临时构建目录失败；残留：${buildRoot}`);
+      }
       ctx.log('本机快速刷新完成');
     }
-    return { ok: true, exitCode: 0, dryRun: opts.dryRun, summary };
+    return { ok: true, exitCode: 0, dryRun: opts.dryRun, summary, buildRoot };
   } catch (error) {
     const releaseError =
       error instanceof ReleaseError
@@ -2419,14 +3573,50 @@ export async function runReleaseLocal(options = {}) {
     for (const detail of releaseError.details ?? []) {
       ctx.stderr.write(`  ${detail}\n`);
     }
-    if (!distAppCleaned) {
+    if (rollbackEligible && replacedTarget && installedBackup) {
       try {
-        fsImpl.rmSync(distAppDir, { recursive: true, force: true });
-      } catch {
-        // ignore cleanup failure
+        rollbackAppReplacement({
+          targetApp,
+          backup: installedBackup,
+          fsImpl,
+          log: ctx.log
+        });
+      } catch (rollbackError) {
+        releaseError.details = [
+          ...(releaseError.details ?? []),
+          ...(rollbackError instanceof ReleaseError ? (rollbackError.details ?? []) : [])
+        ];
       }
     }
-    return { ok: false, exitCode: releaseError.exitCode ?? 1, error: releaseError };
+    if (!packageStarted && !replacedTarget) {
+      try {
+        fsImpl.rmSync(buildRoot, { recursive: true, force: true });
+        return {
+          ok: false,
+          exitCode: releaseError.exitCode ?? 1,
+          error: releaseError,
+          preservedArtifacts: false
+        };
+      } catch {
+        // fall through and report the residual path
+      }
+    }
+    failureEvidence = [
+      `本次独立产物目录（已保留）：${buildRoot}`,
+      `StudyDesk.app：${distApp}`,
+      `commit：${gitHeadSafe(exec, ctx.repoRoot)}`
+    ];
+    for (const line of failureEvidence) {
+      releaseError.details = [...(releaseError.details ?? []), line];
+    }
+    ctx.stderr.write(`  失败现场已保留：${buildRoot}\n`);
+    return {
+      ok: false,
+      exitCode: releaseError.exitCode ?? 1,
+      error: releaseError,
+      buildRoot,
+      preservedArtifacts: true
+    };
   }
 }
 
@@ -2434,7 +3624,110 @@ export async function runReleaseLocal(options = {}) {
 // release:public orchestration
 // ---------------------------------------------------------------------------
 
-function neutralIdentity(env, extraTerms, username) {
+/**
+ * Query the live Release and only report it as published when isDraft=false.
+ * Windows mode must also have verified its three assets first.
+ */
+export async function verifyReleaseIsPublished({ exec, repoSlug, tag }) {
+  const result = await callExec(
+    exec,
+    'gh',
+    [
+      'release',
+      'view',
+      tag,
+      '--json',
+      'isDraft,tagName,url',
+      ...(repoSlug ? ['--repo', repoSlug] : [])
+    ],
+    { timeoutMs: 30_000 }
+  );
+  if (result.status !== 0) {
+    throw new ReleaseError(
+      `无法核实 Release ${tag} 是否公开：${(result.stderr || result.stdout || '').trim().slice(0, 400)}`
+    );
+  }
+  const view = parseGhJsonOutput(result.stdout, 'gh release view');
+  if (view?.isDraft !== false) {
+    return { published: false, url: view?.url ?? null, view };
+  }
+  return { published: true, url: view?.url ?? null, view };
+}
+
+/**
+ * Single exit for both win modes: optionally publish, then verify the live
+ * Release, and close Issues only after it is genuinely public.
+ */
+export async function finalizePublicRelease({
+  ctx,
+  exec,
+  repoSlug,
+  tag,
+  releaseUrl,
+  draft,
+  closeIssues
+}) {
+  let published = false;
+  if (!draft) {
+    await runChecked(
+      ctx,
+      exec,
+      `gh release edit ${tag} --draft=false`,
+      'gh',
+      ['release', 'edit', tag, '--draft=false', ...(repoSlug ? ['--repo', repoSlug] : [])],
+      { timeoutMs: 120_000 }
+    );
+  }
+  const verified = await verifyReleaseIsPublished({ exec, repoSlug, tag });
+  if (!draft && !verified.published) {
+    throw new ReleaseError(`Release ${tag} 解除 Draft 后仍未公开；拒绝关闭任何 Issue`);
+  }
+  published = verified.published;
+  if (published) {
+    ctx.log(`✓ Release 已真实公开：${verified.url || releaseUrl}`);
+  } else {
+    ctx.log(`Draft Release 保留：${verified.url || releaseUrl}`);
+  }
+  if (closeIssues.length > 0) {
+    if (published) {
+      for (const issue of closeIssues) {
+        await runChecked(
+          ctx,
+          exec,
+          `gh issue close #${issue}`,
+          'gh',
+          [
+            'issue',
+            'close',
+            String(issue),
+            '--repo',
+            repoSlug,
+            '--comment',
+            `Released in ${releaseUrl}`
+          ],
+          { timeoutMs: 120_000 }
+        );
+      }
+      ctx.log(`✓ 已评论并关闭 Issue：${closeIssues.map((issue) => `#${issue}`).join(', ')}`);
+    } else {
+      ctx.log(
+        `Draft 模式或 Release 尚未公开：Issue ${closeIssues.map((issue) => `#${issue}`).join(', ')} 未关闭；公开后需再加 --no-draft --close-issues`
+      );
+    }
+  }
+  return { published, url: verified.url ?? releaseUrl };
+}
+
+export function resolveReleaseRedlineTerms({
+  env = process.env,
+  username = '',
+  hostname = ''
+} = {}) {
+  const runtimeTerms = collectRuntimeRedlineTerms({ username, hostname });
+  return resolveExtraRedlineTerms({ env, extraTerms: runtimeTerms });
+}
+
+export function neutralIdentity(env, extraTerms, username) {
   const name = String(env.STUDYDESK_RELEASE_GIT_NAME ?? DEFAULT_NEUTRAL_IDENTITY.name).trim();
   const email = String(env.STUDYDESK_RELEASE_GIT_EMAIL ?? DEFAULT_NEUTRAL_IDENTITY.email).trim();
   if (!name || !email || !email.includes('@')) {
@@ -2461,10 +3754,6 @@ function neutralIdentity(env, extraTerms, username) {
     );
   }
   return { name, email };
-}
-
-function buildPublicCommitArgs(identity) {
-  return ['-c', `user.name=${identity.name}`, '-c', `user.email=${identity.email}`];
 }
 
 export async function runReleasePublic(options = {}) {
@@ -2501,12 +3790,28 @@ export async function runReleasePublic(options = {}) {
         return '';
       }
     })();
-  const extraTerms = collectRuntimeRedlineTerms({ username, hostname });
+  const extraTerms = resolveReleaseRedlineTerms({
+    env: ctx.env,
+    username,
+    hostname
+  });
   const tag = `v${opts.version}`;
-  const stageRoot = path.join(ctx.repoRoot, RELEASE_STAGE_DIR, tag);
-  const distAppDir = path.join(ctx.repoRoot, 'dist-app');
+  const stageRoot = fsImpl.mkdtempSync(
+    path.join(deps.tmpDir ?? os.tmpdir(), 'studydesk-public-stage-')
+  );
+  // Use a persistent, predictable stage location inside the caller's temp dir
+  // so dry-run/failed-run recovery notes remain discoverable after this run.
   let keepStage = opts.dryRun;
   let stageNotesPath = '';
+  let buildRoot = '';
+  let pushCompleted = false;
+  let releasePublic = false;
+  let publicMainSha = '';
+  let snapshotDir = '';
+  let snapshotCommit = null;
+  let remoteTagAlreadyExists = false;
+  let releaseCommit = '';
+  let repoSlug = '';
 
   try {
     ctx.log(`StudyDesk 公开双端发版 ${tag}（${opts.dryRun ? 'dry-run' : '--execute'}）`);
@@ -2522,7 +3827,7 @@ export async function runReleasePublic(options = {}) {
       );
     }
     if (dirty.length > 0) {
-      ctx.warn(`工作树有 ${dirty.length} 项未提交变更：dry-run 将按当前工作树内容做导出扫描`);
+      ctx.warn(`工作树有 ${dirty.length} 项未提交变更：导出只使用已提交的 dev HEAD`);
     }
     const remoteInfo = resolveRemoteInfo(exec, ctx.repoRoot, {
       remote: opts.remote,
@@ -2546,11 +3851,109 @@ export async function runReleasePublic(options = {}) {
       }
       ctx.warn('无法从远端 URL 解析 GitHub owner/repo：gh release 命令中的 --repo 将缺失');
     }
+    repoSlug = remoteInfo.repoSlug ?? '';
     ctx.log(
       `目标仓库：${remoteInfo.url || '(未配置)'} · 远端 ${remoteInfo.remote} · 分支 ${remoteInfo.branch}${remoteInfo.repoSlug ? ` · repo ${remoteInfo.repoSlug}` : ''}`
     );
+    const devSha = gitHead(exec, ctx.repoRoot);
+    ctx.log(`固定开发 SHA：${devSha}`);
+    const ghTarget = await callExec(
+      exec,
+      'gh',
+      ['repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner'],
+      { timeoutMs: 30_000 }
+    );
+    if (remoteInfo.repoSlug) {
+      if (ghTarget.status !== 0) {
+        if (opts.execute) {
+          throw new ReleaseError(
+            `gh 目标仓库核验失败：${(ghTarget.stderr || ghTarget.stdout || '').trim().slice(0, 400)}`
+          );
+        }
+        ctx.warn('gh 无法解析当前目标仓库（dry-run 继续）');
+      } else {
+        const ghSlug = ghTarget.stdout.trim();
+        if (ghSlug.toLowerCase() !== remoteInfo.repoSlug.toLowerCase()) {
+          throw new ReleaseError(
+            `公开远端 owner/repo 与 gh 目标不一致：远端 ${remoteInfo.repoSlug}，gh ${ghSlug || '(空)'}`
+          );
+        }
+        ctx.log(`✓ 公开远端与 gh 目标一致：${ghSlug}`);
+      }
+    }
+    if (remoteInfo.exists) {
+      const lsRemote = await exec.async(
+        'git',
+        [
+          '-C',
+          ctx.repoRoot,
+          'ls-remote',
+          '--heads',
+          '--tags',
+          remoteInfo.remote,
+          `refs/heads/${opts.branch}`,
+          `refs/tags/${tag}`,
+          `refs/tags/${tag}^{}`
+        ],
+        { timeoutMs: 60_000 }
+      );
+      if (lsRemote.status !== 0) {
+        if (opts.execute) {
+          throw new ReleaseError(
+            `无法查询公开远端 ${remoteInfo.remote}：${(lsRemote.stderr || lsRemote.stdout || '').trim().slice(0, 400)}`
+          );
+        }
+        ctx.warn('无法查询公开远端 refs（dry-run 继续，execute 会中止）');
+      } else {
+        const parsed = parseRemoteRefs(lsRemote.stdout, { branch: opts.branch, tag });
+        if (!parsed.branchSha) {
+          throw new ReleaseError(
+            `公开远端 ${remoteInfo.remote} 没有 refs/heads/${opts.branch}；拒绝在未知历史上创建发布提交`
+          );
+        }
+        publicMainSha = parsed.branchSha;
+        remoteTagAlreadyExists = Boolean(parsed.tagSha);
+        ctx.log(`公开 ${opts.branch} SHA：${publicMainSha}`);
+        if (remoteTagAlreadyExists) {
+          ctx.log(`远端已有 ${tag} tag（${parsed.tagSha}）`);
+          if (opts.execute) {
+            throw new ReleaseError(
+              `远端 tag ${tag} 已存在（${parsed.tagSha}）；拒绝覆盖同名 tag 或继续擅自创建公开提交`
+            );
+          }
+        }
+        const fetched = await exec.async(
+          'git',
+          [
+            '-C',
+            ctx.repoRoot,
+            'fetch',
+            '--no-tags',
+            '--quiet',
+            remoteInfo.remote,
+            `refs/heads/${opts.branch}`
+          ],
+          { timeoutMs: 60_000 }
+        );
+        if (fetched.status !== 0) {
+          throw new ReleaseError(
+            `无法 fetch 公开 ${opts.branch}：${(fetched.stderr || fetched.stdout || '').trim().slice(0, 400)}`
+          );
+        }
+        const fetchedSha = await exec.async(
+          'git',
+          ['-C', ctx.repoRoot, 'rev-parse', 'FETCH_HEAD'],
+          { timeoutMs: 15_000 }
+        );
+        if (fetchedSha.status !== 0 || fetchedSha.stdout.trim() !== publicMainSha) {
+          throw new ReleaseError(
+            `fetch 后公开 ${opts.branch} SHA 变化（查询 ${publicMainSha}，实际 ${fetchedSha.stdout.trim() || '未知'}）；请重试`
+          );
+        }
+      }
+    }
     const previousTag = resolvePreviousTag(exec, ctx.repoRoot);
-    ctx.log(`上一个 v* tag：${previousTag ?? '(无，将按全部历史生成草稿)'}`);
+    ctx.log(`开发历史上一个 v* tag：${previousTag ?? '(无，将按 CHANGELOG 生成草稿)'}`);
     printPlan(
       ctx,
       buildPublicReleasePlan({
@@ -2567,47 +3970,18 @@ export async function runReleasePublic(options = {}) {
       })
     );
 
-    // 1. Version validation + sync
-    ctx.log('步骤 1/6 版本号校验与同步规划');
+    // 1. Version validation + public snapshot export
+    ctx.log('步骤 1/6 版本号校验与公开快照导出');
     const syncPlan = planVersionSync({
       repoRoot: ctx.repoRoot,
       currentVersion,
       nextVersion: opts.version
     });
     for (const line of renderVersionSyncPreview(syncPlan)) ctx.stdout.write(`${line}\n`);
-    let releaseCommit = gitHead(exec, ctx.repoRoot);
+    releaseCommit = devSha;
     if (opts.execute) {
       assertVersionSyncPlan(syncPlan);
-      if (!syncPlan.unchanged) {
-        const identity = neutralIdentity(ctx.env, extraTerms, username);
-        const written = applyVersionSync({
-          repoRoot: ctx.repoRoot,
-          plan: syncPlan,
-          fsImpl
-        });
-        const message = `chore(release): ${tag}`;
-        runChecked(ctx, exec, `git add -- ${written.join(' ')}`, 'git', [
-          '-C',
-          ctx.repoRoot,
-          'add',
-          '--',
-          ...written
-        ]);
-        runChecked(ctx, exec, `git commit -m "${message}"`, 'git', [
-          '-C',
-          ctx.repoRoot,
-          ...buildPublicCommitArgs(identity),
-          'commit',
-          '-m',
-          message,
-          '--',
-          ...written
-        ]);
-        releaseCommit = gitHead(exec, ctx.repoRoot);
-        ctx.log(`✓ 版本号同步提交：${releaseCommit.slice(0, 12)}（${written.length} 个文件）`);
-      } else {
-        ctx.warn('版本号已与目标一致：跳过版本号同步提交');
-      }
+      ctx.log('版本号同步只写入导出快照，不在开发分支创建提交');
     } else {
       verifyVersionSyncInTempDir({
         repoRoot: ctx.repoRoot,
@@ -2618,33 +3992,29 @@ export async function runReleasePublic(options = {}) {
       });
       ctx.log('✓ 临时目录验证版本号同步通过（未改工作树）');
     }
-
-    // 2. Full repository gates
-    ctx.log('步骤 2/6 全仓门禁');
-    runChecked(ctx, exec, 'npm run typecheck', NPM_COMMAND, ['run', 'typecheck'], {
-      timeoutMs: 300_000
-    });
-    runChecked(ctx, exec, 'npm run build', NPM_COMMAND, ['run', 'build'], {
-      timeoutMs: 600_000
-    });
-    runChecked(
-      ctx,
-      exec,
-      'npm test -- --maxWorkers=4',
-      NPM_COMMAND,
-      ['test', '--', '--maxWorkers=4'],
-      { timeoutMs: 1_200_000 }
-    );
-
-    // 3. Redline + open-source compliance hard gates
-    ctx.log('步骤 3/6 脱敏与开源合规硬门禁');
-    const exportOut = makeTemp('studydesk-public-export-');
-    const exportGate = runPublicExportGate({
-      repoRoot: ctx.repoRoot,
-      outDir: exportOut,
-      extraTerms,
-      fsImpl
-    });
+    snapshotDir = makeTemp('studydesk-public-snapshot-');
+    if (deps.exportSnapshot) {
+      await deps.exportSnapshot({ repoRoot: ctx.repoRoot, outDir: snapshotDir, ref: devSha });
+    }
+    const exportGate = deps.exportSnapshot
+      ? (() => {
+          const snapshotScan = scanExportedTree(snapshotDir, { extraTerms, env: ctx.env });
+          return {
+            ok: snapshotScan.ok,
+            fileCount: snapshotScan.fileCount,
+            excludedCount: 0,
+            includedFiles: snapshotScan.files.filter((rel) => isWhitelistedPublicPath(rel)),
+            violations: snapshotScan.violations
+          };
+        })()
+      : runPublicExportGate({
+          repoRoot: ctx.repoRoot,
+          outDir: snapshotDir,
+          ref: devSha,
+          extraTerms,
+          env: ctx.env,
+          fsImpl
+        });
     if (!exportGate.ok) {
       throw new ReleaseError(
         `开源导出与敏感信息扫描未通过：${exportGate.violations.length} 项违规`,
@@ -2660,81 +4030,145 @@ export async function runReleasePublic(options = {}) {
       );
     }
     ctx.log(
-      `✓ export-public-source 扫描通过：${exportGate.fileCount} 个文件，0 违规（已剔除 ${exportGate.excludedCount} 项）`
+      `✓ 导出聚焦 ${devSha}：${exportGate.fileCount} 个文件，0 违规（已剔除 ${exportGate.excludedCount} 项非白名单路径）`
     );
-
-    const ranges = resolveCommitScanRanges(exec, ctx.repoRoot, {
-      previousTag,
-      remote: remoteInfo.exists ? remoteInfo.remote : '',
-      branch: opts.branch
+    const synced = syncExportedSnapshotVersion({
+      snapshotDir,
+      currentVersion,
+      nextVersion: opts.version,
+      fsImpl
     });
-    const commitMap = new Map();
-    for (const range of ranges) {
-      for (const commit of collectCommits(exec, ctx.repoRoot, range)) {
-        commitMap.set(commit.hash, commit);
+    if (synced.changed.length > 0) {
+      ctx.log(
+        `✓ 快照版本号同步：${currentVersion} → ${opts.version}（${synced.changed.length} 个文件）`
+      );
+    } else {
+      ctx.log(`✓ 快照版本号已是 ${opts.version}`);
+    }
+    assertSnapshotVersion(snapshotDir, opts.version, fsImpl);
+    assertSnapshotLicense(snapshotDir, fsImpl);
+    const finalTreeScan = scanFinalSnapshot({
+      snapshotDir,
+      extraTerms,
+      env: ctx.env,
+      username,
+      notesText: ''
+    });
+    if (!finalTreeScan.ok) {
+      throw new ReleaseError(`最终导出树扫描未通过：${finalTreeScan.violations.length} 项违规`, {
+        details: finalTreeScan.violations
+          .slice(0, 40)
+          .map((violation) =>
+            violation.file
+              ? `[${violation.rule}] ${violation.file}${violation.line ? `:${violation.line}` : ''}`
+              : `[${violation.rule}] ${violation.detail ?? ''}`
+          )
+      });
+    }
+    ctx.log(`✓ 最终导出树复扫通过：${finalTreeScan.fileCount} 个文件，0 违规`);
+    // Create the tree before any build could overwrite a scanned file (e.g.
+    // build-fox-icon.mjs rewriting resources/icons/StudyDesk.icns).
+    // Freeze the exact scanned bytes into a git tree immediately. All tests
+    // and builds run in a separate copy; the commit always reuses this tree.
+    const frozenTree = freezeSnapshotTree({
+      exec,
+      repoRoot: ctx.repoRoot,
+      snapshotDir,
+      includedFiles: exportGate.includedFiles ?? exportGate.files ?? [],
+      env: ctx.env,
+      tmpDir: deps.tmpDir ?? os.tmpdir(),
+      fsImpl
+    });
+    snapshotCommit = frozenTree;
+    ctx.log(
+      `✓ 快照树已冻结：${frozenTree.treeSha}（${frozenTree.entries.size} 个文件；后续构建不会进入该树）`
+    );
+    buildRoot = makeTemp('studydesk-public-build-');
+    for (const entry of fsImpl.readdirSync(snapshotDir, { withFileTypes: true })) {
+      fsImpl.cpSync(path.join(snapshotDir, entry.name), path.join(buildRoot, entry.name), {
+        recursive: true
+      });
+    }
+    const buildDistAppDir = path.join(buildRoot, 'dist-app');
+    const nodeModules = path.join(ctx.repoRoot, 'node_modules');
+    if (
+      fsImpl.existsSync(nodeModules) &&
+      !fsImpl.existsSync(path.join(buildRoot, 'node_modules'))
+    ) {
+      try {
+        fsImpl.symlinkSync(
+          nodeModules,
+          path.join(buildRoot, 'node_modules'),
+          ctx.platform === 'win32' ? 'junction' : 'dir'
+        );
+      } catch (error) {
+        throw new ReleaseError(
+          `无法把 node_modules 链接到导出构建目录：${error instanceof Error ? error.message : String(error)}`
+        );
       }
     }
-    const commits = [...commitMap.values()];
-    const headerViolations = scanCommitHeaders(commits, { extraTerms, username });
-    if (headerViolations.length > 0) {
-      throw new ReleaseError(
-        `提交头脱敏门禁未通过：${headerViolations.length} 处潜在泄露（范围：${ranges.join(' / ')}）`,
-        {
-          details: [
-            ...headerViolations
-              .slice(0, 40)
-              .map(
-                (violation) =>
-                  `${violation.hash.slice(0, 10)} [${violation.rule}] ${violation.field}`
-              ),
-            '修复建议：使用基于 export:public 导出的洁净分支发布，不要在公开远端携带本机/私域提交元信息'
-          ]
-        }
-      );
-    }
-    ctx.log(`✓ 提交头扫描通过：${commits.length} 条提交零泄露（${ranges.join(' / ')}）`);
+    assertSnapshotLicense(snapshotDir, fsImpl);
+    ctx.log('✓ 快照 package.json / package-lock.json 许可为 GPL-3.0-only');
 
-    const licenseCheck = validateLicenseCompliance({ repoRoot: ctx.repoRoot, fsImpl });
-    if (!licenseCheck.ok) {
-      throw new ReleaseError('开源许可证硬门禁未通过', { details: licenseCheck.problems });
-    }
-    ctx.log('✓ LICENSE 为 GNU GPL-3.0 且 package.json license = GPL-3.0-only');
+    // 2. Full repository gates run inside the exact exported tree.
+    ctx.log('步骤 2/6 全仓门禁（导出快照）');
+    await runChecked(ctx, exec, 'npm run typecheck', NPM_COMMAND, ['run', 'typecheck'], {
+      timeoutMs: 300_000,
+      cwd: buildRoot
+    });
+    await runChecked(ctx, exec, 'npm run build', NPM_COMMAND, ['run', 'build'], {
+      timeoutMs: 600_000,
+      cwd: buildRoot
+    });
+    await runChecked(
+      ctx,
+      exec,
+      'npm test -- --maxWorkers=4',
+      NPM_COMMAND,
+      ['test', '--', '--maxWorkers=4'],
+      { timeoutMs: 1_200_000, cwd: buildRoot }
+    );
+
+    // 3. Public commit-header + license gates. Development history is
+    // intentionally not scanned: only the new single snapshot commit is public.
+    ctx.log('步骤 3/6 公开提交头与开源合规硬门禁');
+    ctx.log('✓ LICENSE 为 GNU GPL-3.0 且导出快照包 license = GPL-3.0-only');
 
     // 4. Dual-platform builds
     ctx.log('步骤 4/6 双端构建与产物核验');
-    const buildVersion = opts.execute ? opts.version : readPackageVersion(ctx.repoRoot, fsImpl);
-    if (!opts.execute && buildVersion !== opts.version) {
-      ctx.warn(
-        `dry-run 不修改工作树：macOS 打包使用当前 package.json 版本 ${buildVersion}（execute 会先同步为 ${opts.version}）`
+    if (opts.winMode === 'local' && ctx.platform !== 'win32') {
+      throw new ReleaseError(
+        `--win-mode local 仅支持 Windows 主机（当前平台：${ctx.platform}）；macOS 请用默认 --win-mode ci`
       );
     }
-    runChecked(
+    const buildVersion = opts.version;
+    await runChecked(
       ctx,
       exec,
       'APPLE_SIGN_IDENTITY=- STUDYDESK_NOTARIZE=0 npm run package:mac:dmg',
       NPM_COMMAND,
       ['run', 'package:mac:dmg'],
-      { timeoutMs: 900_000, env: adhocPackageEnv(ctx.env) }
+      {
+        timeoutMs: 900_000,
+        env: adhocPackageEnv(ctx.env),
+        cwd: buildRoot
+      }
     );
-    const builtApp = path.join(distAppDir, 'StudyDesk.app');
+    const builtApp = path.join(buildDistAppDir, 'StudyDesk.app');
     if (!fsImpl.existsSync(builtApp)) {
       throw new ReleaseError(`macOS 打包完成但未找到 ${builtApp}`);
     }
-    verifyAdhocSignature(ctx, exec, builtApp);
+    await verifyAdhocSignature(ctx, exec, builtApp);
     const dmgName = `StudyDesk-${buildVersion}-macos-arm64.dmg`;
-    const dmgPath = path.join(distAppDir, dmgName);
+    const dmgPath = path.join(buildDistAppDir, dmgName);
     if (!fsImpl.existsSync(dmgPath)) {
       throw new ReleaseError(`macOS DMG 未生成：${dmgPath}`);
     }
     const dmgSha = sha256File(dmgPath, fsImpl);
     ctx.log(`✓ macOS DMG：${dmgName}（sha256 ${dmgSha}）`);
 
-    fsImpl.rmSync(stageRoot, { recursive: true, force: true });
     fsImpl.mkdirSync(stageRoot, { recursive: true });
-    const ignoreState = ensureStageDirIgnored(exec, ctx.repoRoot, fsImpl);
-    ctx.log(
-      `临时发布目录：${path.relative(ctx.repoRoot, stageRoot)}（${ignoreState.ignored ? `已忽略：${ignoreState.method}` : '未确认忽略，仅显式暂存文件'}）`
-    );
+    ctx.log(`本轮独立临时发布目录：${stageRoot}`);
     const stagedDmg = path.join(stageRoot, dmgName);
     fsImpl.copyFileSync(dmgPath, stagedDmg);
     const macSumsPath = path.join(stageRoot, 'SHA256SUMS-macos.txt');
@@ -2743,19 +4177,19 @@ export async function runReleasePublic(options = {}) {
 
     let windowsAssets = [];
     if (opts.winMode === 'ci') {
-      const workflowPath = path.join(ctx.repoRoot, '.github', 'workflows', 'build-windows.yml');
+      const workflowPath = path.join(buildRoot, '.github', 'workflows', 'build-windows.yml');
       if (!fsImpl.existsSync(workflowPath)) {
-        throw new ReleaseError('win-mode=ci 需要 .github/workflows/build-windows.yml');
+        throw new ReleaseError('win-mode=ci 需要导出快照内 .github/workflows/build-windows.yml');
       }
       const problems = validateWindowsReleaseWorkflow(fsImpl.readFileSync(workflowPath, 'utf8'));
       if (problems.length > 0) {
         throw new ReleaseError('Windows Release workflow 校验未通过', { details: problems });
       }
-      const iconCheck = validateWindowsIconAssets(ctx.repoRoot, fsImpl);
+      const iconCheck = validateWindowsIconAssets(buildRoot, fsImpl);
       if (!iconCheck.ok) {
         throw new ReleaseError('Windows 图标资源校验未通过', { details: iconCheck.problems });
       }
-      runChecked(
+      await runChecked(
         ctx,
         exec,
         'npm test -- tests/unit/windowsPackagingAcceptance.test.ts tests/unit/windowsPackagingAndFaultInjection.test.ts --maxWorkers=4',
@@ -2767,35 +4201,29 @@ export async function runReleasePublic(options = {}) {
           'tests/unit/windowsPackagingAndFaultInjection.test.ts',
           '--maxWorkers=4'
         ],
-        { timeoutMs: 300_000 }
+        { timeoutMs: 300_000, cwd: buildRoot }
       );
       ctx.log('✓ Windows CI 模式：workflow、7 尺寸 ICO 与离线打包单测均通过');
       ctx.log(
-        `  触发方式：推送 tag ${tag} 自动触发 build-windows.yml（也可手动 gh workflow run build-windows.yml -f release_tag=${tag}）`
+        `  触发方式：Draft 创建后显式 gh workflow run build-windows.yml --ref ${tag} -f release_tag=${tag}`
       );
-      if (opts.draft) {
-        ctx.log(
-          `  Draft Release 创建后，Windows CI 将自动追加 .exe / 便携 ZIP / SHA256SUMS-windows.txt`
-        );
-      }
+      ctx.log(
+        '  Windows CI 会按 version/tag/commit 核对并只上传 .exe / 便携 ZIP / SHA256SUMS-windows.txt'
+      );
     } else if (opts.winMode === 'local') {
-      if (ctx.platform !== 'win32') {
-        throw new ReleaseError(
-          `--win-mode local 仅支持 Windows 主机（当前平台：${ctx.platform}）；macOS 请用默认 --win-mode ci`
-        );
-      }
-      runChecked(ctx, exec, 'npm run package:win', NPM_COMMAND, ['run', 'package:win'], {
-        timeoutMs: 900_000
+      await runChecked(ctx, exec, 'npm run package:win', NPM_COMMAND, ['run', 'package:win'], {
+        timeoutMs: 900_000,
+        cwd: buildRoot
       });
-      runChecked(
+      await runChecked(
         ctx,
         exec,
         'node scripts/package-win.mjs --verify-release-artifacts',
         process.execPath,
-        [path.join(ctx.repoRoot, 'scripts', 'package-win.mjs'), '--verify-release-artifacts'],
-        { timeoutMs: 120_000 }
+        [path.join(buildRoot, 'scripts', 'package-win.mjs'), '--verify-release-artifacts'],
+        { timeoutMs: 120_000, cwd: buildRoot }
       );
-      const winDir = path.join(distAppDir, 'win-x64');
+      const winDir = path.join(buildDistAppDir, 'win-x64');
       const portableZip = path.join(winDir, `StudyDesk-${buildVersion}-win-x64-portable.zip`);
       const installer = path.join(winDir, `StudyDesk-Setup-${buildVersion}-x64.exe`);
       for (const artifact of [portableZip, installer]) {
@@ -2808,7 +4236,7 @@ export async function runReleasePublic(options = {}) {
         throw new ReleaseError('Windows 便携 ZIP 条目未全部设置 UTF-8 标志（0x0800）');
       }
       const icoBuffer = fsImpl.readFileSync(
-        path.join(ctx.repoRoot, 'resources', 'icons', 'StudyDesk.ico')
+        path.join(buildRoot, 'resources', 'icons', 'StudyDesk.ico')
       );
       assertSevenSizeIco(icoBuffer);
       const portableSha = sha256File(portableZip, fsImpl);
@@ -2855,7 +4283,9 @@ export async function runReleasePublic(options = {}) {
       }
       ctx.log(`✓ 自定义 Release Notes 已通过脱敏检查：${opts.notesFile}`);
     } else {
-      const notesRange = previousTag ? `${previousTag}..HEAD` : 'HEAD';
+      // Release notes only use the known development baseline. They are never
+      // derived by walking the public main history (the two histories diverge).
+      const notesRange = previousTag ? `${previousTag}..${devSha}` : `${devSha}^..${devSha}`;
       const notesCommits = collectCommits(exec, ctx.repoRoot, notesRange);
       notesText = generateReleaseNotes({
         version: opts.version,
@@ -2871,6 +4301,27 @@ export async function runReleasePublic(options = {}) {
     }
     stageNotesPath = path.join(stageRoot, 'RELEASE_NOTES.md');
     fsImpl.writeFileSync(stageNotesPath, notesText, 'utf8');
+    const finalNotesScan = scanFinalSnapshot({
+      extraTerms,
+      env: ctx.env,
+      username,
+      notesText
+    });
+    if (!finalNotesScan.ok) {
+      throw new ReleaseError(
+        `最终 Release Notes 扫描未通过：${finalNotesScan.violations.length} 项违规`,
+        {
+          details: finalNotesScan.violations
+            .slice(0, 40)
+            .map((violation) =>
+              violation.file
+                ? `[${violation.rule}] ${violation.file}${violation.line ? `:${violation.line}` : ''}`
+                : `[${violation.rule}] ${violation.detail ?? ''}`
+            )
+        }
+      );
+    }
+    ctx.log('✓ 最终 Release Notes 复扫通过：0 违规');
     ctx.log(`Release Notes：${path.relative(ctx.repoRoot, stageNotesPath)}`);
     if (opts.closeIssues.length > 0) {
       ctx.log(
@@ -2894,7 +4345,7 @@ export async function runReleasePublic(options = {}) {
       `StudyDesk ${tag}`,
       '--notes-file',
       stageNotesPath,
-      ...(opts.draft ? ['--draft'] : []),
+      '--draft',
       '--verify-tag',
       ...(remoteInfo.repoSlug ? ['--repo', remoteInfo.repoSlug] : [])
     ];
@@ -2904,67 +4355,189 @@ export async function runReleasePublic(options = {}) {
     let published = false;
     if (opts.execute) {
       if (remoteInfo.exists) {
-        const tagExists = exec(
-          'git',
-          ['-C', ctx.repoRoot, 'rev-parse', '--verify', '--quiet', `refs/tags/${tag}`],
-          {
-            timeoutMs: 15_000
-          }
-        );
-        if (tagExists.status === 0) {
-          throw new ReleaseError(`本地 tag ${tag} 已存在；请确认是否重复发布`);
+        if (remoteTagAlreadyExists) {
+          throw new ReleaseError(
+            `远端 tag ${tag} 已存在：仅在已核对发布树和目标后允许续传附件；本次拒绝覆盖或重建 tag`
+          );
         }
-        runChecked(ctx, exec, `git tag ${tag}`, 'git', ['-C', ctx.repoRoot, 'tag', tag]);
-        runChecked(
+        const pushTargets = resolvePushTargets(exec, ctx.repoRoot, remoteInfo.remote);
+        assertSinglePushTarget(pushTargets, remoteInfo.repoSlug, remoteInfo.remote);
+        ctx.log(`✓ push 目标与 gh 仓库一致：${remoteInfo.repoSlug}`);
+        const identity = neutralIdentity(ctx.env, extraTerms, username);
+        snapshotCommit = createPublicSnapshotCommit({
+          exec,
+          repoRoot: ctx.repoRoot,
+          snapshotDir,
+          includedFiles: exportGate.includedFiles ?? exportGate.files ?? [],
+          parentSha: publicMainSha,
+          identity,
+          message: `chore(release): StudyDesk ${tag}`,
+          frozenTree,
+          env: ctx.env,
+          tmpDir: deps.tmpDir ?? os.tmpdir(),
+          fsImpl
+        });
+        releaseCommit = snapshotCommit.releaseSha;
+        ctx.log(
+          `✓ 公开快照提交：${releaseCommit}（单父 ${publicMainSha}，树 ${snapshotCommit.treeSha}，${snapshotCommit.files.length} 个文件）`
+        );
+        const releaseCommits = collectCommits(
+          exec,
+          ctx.repoRoot,
+          `${publicMainSha}..${releaseCommit}`
+        );
+        const snapshotViolations = scanCommitHeaders(releaseCommits, { extraTerms, username });
+        if (
+          releaseCommits.length !== 1 ||
+          releaseCommits[0]?.hash !== releaseCommit ||
+          snapshotViolations.length > 0
+        ) {
+          throw new ReleaseError('公开发布提交图/提交头校验失败', {
+            details: [
+              `范围 ${publicMainSha.slice(0, 12)}..${releaseCommit.slice(0, 12)} 应恰好 1 条提交，实际 ${releaseCommits.length}`,
+              ...snapshotViolations.map((violation) => `[${violation.rule}] ${violation.field}`)
+            ]
+          });
+        }
+        const graph = verifyPublicReleaseGraph({
+          exec,
+          repoRoot: ctx.repoRoot,
+          publicMainSha,
+          releaseSha: releaseCommit,
+          tag,
+          env: ctx.env
+        });
+        ctx.log(
+          `✓ ${tag} 图校验通过：唯一父 ${graph.parentSha.slice(0, 12)}，1 条提交，零脱敏违规`
+        );
+
+        const pushPlan = buildAtomicPublicPushPlan({
+          remote: remoteInfo.remote,
+          releaseSha: releaseCommit,
+          branch: opts.branch,
+          tag
+        });
+        const prePush = await exec.async(
+          'git',
+          [
+            '-C',
+            ctx.repoRoot,
+            'ls-remote',
+            '--heads',
+            remoteInfo.remote,
+            `refs/heads/${opts.branch}`
+          ],
+          { timeoutMs: 60_000 }
+        );
+        if (prePush.status !== 0) {
+          throw new ReleaseError(
+            `推送前无法复核公开 ${opts.branch}：${(prePush.stderr || prePush.stdout || '').trim().slice(0, 400)}`
+          );
+        }
+        const prePushSha = parseRemoteRefs(prePush.stdout, { branch: opts.branch }).branchSha;
+        if (prePushSha !== publicMainSha) {
+          throw new ReleaseError(
+            `公开 ${opts.branch} 在发布期间前进（期望 ${publicMainSha}，实际 ${prePushSha ?? '缺失'}）；已中止推送，请基于新父提交重跑`
+          );
+        }
+        await runChecked(
           ctx,
           exec,
-          `git push ${remoteInfo.remote} HEAD:refs/heads/${opts.branch}`,
+          `git ${pushPlan.args.join(' ')}`,
           'git',
-          ['-C', ctx.repoRoot, 'push', remoteInfo.remote, `HEAD:refs/heads/${opts.branch}`],
-          { timeoutMs: 300_000 }
+          ['-C', ctx.repoRoot, ...pushPlan.args],
+          { timeoutMs: 60_000 }
         );
-        runChecked(
-          ctx,
-          exec,
-          `git push ${remoteInfo.remote} refs/tags/${tag}`,
+        const remoteVerify = await exec.async(
           'git',
-          ['-C', ctx.repoRoot, 'push', remoteInfo.remote, `refs/tags/${tag}`],
-          { timeoutMs: 300_000 }
+          [
+            '-C',
+            ctx.repoRoot,
+            'ls-remote',
+            remoteInfo.remote,
+            `refs/heads/${opts.branch}`,
+            `refs/tags/${tag}`
+          ],
+          { timeoutMs: 60_000 }
         );
-        runChecked(ctx, exec, `gh ${publishArgs.join(' ')}`, 'gh', publishArgs, {
+        if (remoteVerify.status !== 0) {
+          throw new ReleaseError(
+            `原子推送后无法复核远端 refs：${(remoteVerify.stderr || '').trim().slice(0, 400)}`
+          );
+        }
+        const verifiedRefs = parseRemoteRefs(remoteVerify.stdout, { branch: opts.branch, tag });
+        if (verifiedRefs.branchSha !== releaseCommit) {
+          throw new ReleaseError(
+            `远端分支 ${opts.branch} 未指向发布 SHA（期望 ${releaseCommit}，实际 ${verifiedRefs.branchSha ?? '缺失'}）`
+          );
+        }
+        if (verifiedRefs.tagSha !== releaseCommit) {
+          throw new ReleaseError(
+            `远端 tag ${tag} 未指向发布 SHA（期望 ${releaseCommit}，实际 ${verifiedRefs.tagSha ?? '缺失'}）`
+          );
+        }
+        pushCompleted = true;
+        ctx.log(`✓ 原子推送完成：${opts.branch} 与 ${tag} → ${releaseCommit}`);
+        const pushedTarget = resolvePushTargets(exec, ctx.repoRoot, remoteInfo.remote);
+        assertSinglePushTarget(pushedTarget, remoteInfo.repoSlug, remoteInfo.remote);
+        await runChecked(ctx, exec, `gh ${publishArgs.join(' ')}`, 'gh', publishArgs, {
           timeoutMs: 600_000
         });
         published = true;
-        ctx.log(`✓ GitHub Release 已创建${opts.draft ? '（Draft）' : ''}：${releaseUrl}`);
+        ctx.log(`✓ GitHub Release 已创建（Draft）：${releaseUrl}`);
+        if (opts.winMode === 'ci') {
+          await runChecked(
+            ctx,
+            exec,
+            `gh workflow run build-windows.yml --ref ${tag} -f release_tag=${tag}`,
+            'gh',
+            [
+              'workflow',
+              'run',
+              'build-windows.yml',
+              '--ref',
+              tag,
+              '-f',
+              `release_tag=${tag}`,
+              ...(remoteInfo.repoSlug ? ['--repo', remoteInfo.repoSlug] : [])
+            ],
+            { timeoutMs: 60_000 }
+          );
+          ctx.log(`✓ 已 dispatch Windows CI（对应 SHA ${releaseCommit}）`);
+          const ci = await waitForWindowsRelease({
+            exec,
+            repoSlug: remoteInfo.repoSlug,
+            tag,
+            version: opts.version,
+            releaseSha: releaseCommit,
+            timeoutMs: deps.windowsCiTimeoutMs ?? 30 * 60_000,
+            intervalMs: deps.windowsCiPollMs ?? 15_000,
+            sleep: deps.sleep,
+            log: ctx.log
+          });
+          void ci;
+        }
+        const finalRelease = await finalizePublicRelease({
+          ctx,
+          exec,
+          repoSlug: remoteInfo.repoSlug,
+          tag,
+          releaseUrl,
+          draft: opts.draft,
+          closeIssues: opts.closeIssues
+        });
+        releasePublic = finalRelease.published;
       } else {
         throw new ReleaseError(`远端 ${remoteInfo.remote} 不存在，无法 push`);
       }
-      if (!opts.draft && opts.closeIssues.length > 0) {
-        for (const issue of opts.closeIssues) {
-          runChecked(
-            ctx,
-            exec,
-            `gh issue close #${issue}`,
-            'gh',
-            [
-              'issue',
-              'close',
-              String(issue),
-              '--repo',
-              remoteInfo.repoSlug,
-              '--comment',
-              `Released in ${releaseUrl}`
-            ],
-            { timeoutMs: 120_000 }
-          );
-        }
-        ctx.log(`✓ 已评论并关闭 Issue：${opts.closeIssues.map((issue) => `#${issue}`).join(', ')}`);
-      }
     } else {
       ctx.log('dry-run：以下命令不会执行：');
-      ctx.stdout.write(`  $ git tag ${tag}\n`);
-      ctx.stdout.write(`  $ git push ${remoteInfo.remote} HEAD:refs/heads/${opts.branch}\n`);
-      ctx.stdout.write(`  $ git push ${remoteInfo.remote} refs/tags/${tag}\n`);
+      const dryRunPush = buildDryRunPushPreview({
+        remote: remoteInfo.remote,
+        branch: opts.branch,
+        tag
+      });
+      ctx.stdout.write(`  $ git ${dryRunPush.join(' ')}\n`);
       ctx.stdout.write(`  $ gh ${publishArgs.join(' ')}\n`);
       if (opts.closeIssues.length > 0) {
         ctx.stdout.write(
@@ -2996,7 +4569,12 @@ export async function runReleasePublic(options = {}) {
         '目标',
         `${remoteInfo.remote} → ${opts.branch} · ${remoteInfo.url || '(未配置远端)'}${remoteInfo.repoSlug ? ` · ${remoteInfo.repoSlug}` : ''}`
       ],
-      ['提交', opts.execute ? releaseCommit : `${releaseCommit}（dry-run 未创建版本提交）`],
+      [
+        '提交',
+        opts.execute
+          ? `${releaseCommit}（公开快照，单父 ${publicMainSha.slice(0, 12)}）`
+          : `${releaseCommit}（dry-run 未创建公开快照提交）`
+      ],
       ['Release Notes', path.relative(ctx.repoRoot, stageNotesPath)],
       [
         'macOS 产物',
@@ -3015,15 +4593,26 @@ export async function runReleasePublic(options = {}) {
         'Issue 关闭',
         opts.closeIssues.length === 0
           ? '无'
-          : opts.execute && !opts.draft
+          : releasePublic
             ? `已关闭 ${opts.closeIssues.join(', ')}`
             : `仅预览 ${opts.closeIssues.join(', ')}`
       ],
-      ['发布状态', published ? '已创建 GitHub Release' : 'dry-run 未发布']
+      [
+        '发布状态',
+        published
+          ? !releasePublic
+            ? '已创建 Draft Release；未公开前不关单'
+            : '已发布（默认应使用 --draft）'
+          : 'dry-run 未发布'
+      ]
     ]);
     if (opts.execute) {
       keepStage = false;
-      ctx.log('发布完成，已清理临时打包目录');
+      ctx.log(
+        releasePublic
+          ? '发布完成，已清理临时打包目录'
+          : 'Draft Release 已创建且未公开，已清理临时打包目录'
+      );
     } else {
       ctx.log('dry-run 完成：未执行 git commit / git push / gh release / gh issue');
     }
@@ -3034,7 +4623,11 @@ export async function runReleasePublic(options = {}) {
       published,
       tag,
       releaseCommit,
+      publicMainSha,
+      snapshotTree: snapshotCommit?.treeSha ?? null,
       notesPath: stageNotesPath,
+      stageRoot,
+      buildRoot,
       draft: opts.draft,
       winMode: opts.winMode,
       closeIssues: opts.closeIssues,
@@ -3045,30 +4638,42 @@ export async function runReleasePublic(options = {}) {
       error instanceof ReleaseError
         ? error
         : new ReleaseError(error instanceof Error ? error.message : String(error));
+    keepStage = true;
     ctx.stderr.write(
       `[${ctx.now().toTimeString().slice(0, 8)}] [release:public] 失败：${releaseError.message}\n`
     );
     for (const detail of releaseError.details ?? []) {
       ctx.stderr.write(`  ${detail}\n`);
     }
+    if (pushCompleted) {
+      const recovery = [
+        `远端分支/tag 已推送：${releaseCommit}`,
+        `保留产物与 Release Notes：${stageRoot}（${stageNotesPath}）`,
+        `续传指引：核对 Release 后执行 gh release create ${tag} --draft --verify-tag --notes-file ${stageNotesPath}${repoSlug ? ` --repo ${repoSlug}` : ''}`
+      ];
+      for (const line of recovery) ctx.stderr.write(`  ${line}\n`);
+      releaseError.details = [...(releaseError.details ?? []), ...recovery];
+    }
     return {
       ok: false,
       exitCode: releaseError.exitCode ?? 1,
       error: releaseError,
-      draft: opts.draft
+      draft: opts.draft,
+      releaseCommit,
+      stageRoot,
+      buildRoot,
+      notesPath: stageNotesPath,
+      preservedArtifacts: true
     };
   } finally {
+    // buildRoot lives outside tempRoots and is cleaned explicitly: dry-run
+    // keeps notes, and post-push failures keep resumable artifacts.
     for (const dir of tempRoots) {
       try {
         fsImpl.rmSync(dir, { recursive: true, force: true });
       } catch {
         // ignore temp cleanup failure
       }
-    }
-    try {
-      fsImpl.rmSync(distAppDir, { recursive: true, force: true });
-    } catch {
-      // ignore dist-app cleanup failure
     }
     if (!keepStage) {
       try {
@@ -3097,4 +4702,129 @@ export function spawnSyncCommand(command, args = [], options = {}) {
     signal: result.signal ?? null,
     error: result.error ?? null
   };
+}
+
+/**
+ * Async, process-group aware command execution for the three MCP smoke
+ * probes. It mirrors spawnSyncCommand diagnostics but enforces a total
+ * deadline and cleans descendants that survive SIGTERM.
+ */
+export function spawnMcpCommand(command, args = [], options = {}) {
+  const timeoutMs = Math.max(1_000, Math.min(options.timeoutMs ?? 30_000, 60_000));
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(command, args, {
+        cwd: options.cwd,
+        env: options.env,
+        detached: process.platform !== 'win32',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true
+      });
+    } catch (error) {
+      resolve({ status: 1, stdout: '', stderr: '', signal: null, error });
+      return;
+    }
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+    let exitInfo = null;
+    let closeInfo = null;
+    let spawnError = null;
+    let graceTimer = null;
+    let hardTimer = null;
+    let killSent = false;
+    const killTree = (signal) => {
+      if (!child?.pid) return;
+      if (process.platform === 'win32') {
+        try {
+          child.kill(signal);
+        } catch {
+          // already gone
+        }
+        return;
+      }
+      try {
+        process.kill(-child.pid, signal);
+      } catch {
+        try {
+          child.kill(signal);
+        } catch {
+          // already gone
+        }
+      }
+    };
+    const errorFor = () =>
+      timedOut
+        ? formatTimedOutCommand(
+            command,
+            args,
+            timeoutMs,
+            closeInfo?.signal ?? exitInfo?.signal ?? 'SIGTERM'
+          )
+        : spawnError;
+    const finish = (status, signal, error) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (graceTimer) clearTimeout(graceTimer);
+      if (hardTimer) clearTimeout(hardTimer);
+      resolve({
+        status: typeof status === 'number' ? status : 1,
+        stdout,
+        stderr,
+        signal: signal ?? null,
+        error: error ?? null
+      });
+    };
+    const settleAfterTimeout = () => {
+      if (closeInfo) finish(1, closeInfo.signal ?? exitInfo?.signal ?? 'SIGTERM', errorFor());
+    };
+    const ensureKillPass = () => {
+      if (killSent) return;
+      killSent = true;
+      if (graceTimer) clearTimeout(graceTimer);
+      killTree('SIGKILL');
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree('SIGTERM');
+      graceTimer = setTimeout(() => {
+        killSent = true;
+        killTree('SIGKILL');
+        hardTimer = setTimeout(
+          () => finish(1, closeInfo?.signal ?? exitInfo?.signal ?? 'SIGKILL', errorFor()),
+          5_000
+        );
+      }, 2_000);
+    }, timeoutMs);
+    child.stdout?.on('data', (chunk) => {
+      if (stdout.length < 8 * 1024 * 1024) stdout += chunk.toString('utf8');
+    });
+    child.stderr?.on('data', (chunk) => {
+      if (stderr.length < 8 * 1024 * 1024) stderr += chunk.toString('utf8');
+    });
+    child.on('error', (error) => {
+      spawnError = error;
+      if (closeInfo) finish(1, closeInfo.signal ?? null, errorFor());
+    });
+    child.on('exit', (code, signal) => {
+      exitInfo = { code, signal: signal ? String(signal) : null };
+      if (timedOut) {
+        if (closeInfo) settleAfterTimeout();
+        return;
+      }
+      if (closeInfo) finish(code, signal, errorFor());
+    });
+    child.on('close', (code, signal) => {
+      closeInfo = { code, signal: signal ? String(signal) : null };
+      if (timedOut) {
+        ensureKillPass();
+        settleAfterTimeout();
+        return;
+      }
+      finish(code, signal, errorFor());
+    });
+  });
 }

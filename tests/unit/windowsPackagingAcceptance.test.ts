@@ -99,6 +99,7 @@ describe('Windows package acceptance preflight', () => {
   it('accepts the new Windows MCP and workflow sources in the packaging inventory', () => {
     const root = fixtureRoot();
     fs.writeFileSync(path.join(root, 'scripts/practice-mcp-tools.mjs'), 'export const x = 1;');
+    fs.writeFileSync(path.join(root, 'scripts/video-mcp-tools.mjs'), 'export const x = 1;');
     fs.mkdirSync(path.join(root, '.github/workflows'), { recursive: true });
     fs.writeFileSync(path.join(root, '.github/workflows/build-windows.yml'), 'name: build');
     expect(() => validateWindowsPackageAcceptance(root)).not.toThrow();

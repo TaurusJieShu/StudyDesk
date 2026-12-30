@@ -261,6 +261,24 @@ interface SettingsModuleProps {
   onToast: (tone: 'info' | 'success' | 'error', text: string) => void;
 }
 
+export interface McpToolSummary {
+  total: number;
+  optional: number;
+  core: number;
+}
+
+/** Reads the self-check's live tools/list count instead of hardcoding a catalog size. */
+export function parseMcpToolSummary(output: string | null | undefined): McpToolSummary | null {
+  const text = typeof output === 'string' ? output : '';
+  const match = /MCP 工具：(\d+)\s*个/.exec(text);
+  if (!match) return null;
+  const total = Number.parseInt(match[1] ?? '', 10);
+  if (!Number.isFinite(total) || total < 0) return null;
+  const optional =
+    /\bmark_frame_feedback\b/.test(text) && /\bget_frame_feedback\b/.test(text) ? 2 : 0;
+  return { total, optional, core: total - optional };
+}
+
 export function SettingsModule({
   state,
   onBack,
@@ -1147,6 +1165,7 @@ export function SettingsModule({
   const isSearching = settingsQuery.trim().length > 0;
   const activeMeta =
     SETTINGS_SECTIONS.find((item) => item.id === activeSection) ?? SETTINGS_SECTIONS[0]!;
+  const checkedMcpTools = parseMcpToolSummary(agentCheck?.output);
 
   return (
     <section
@@ -2099,12 +2118,15 @@ export function SettingsModule({
             <div className="settings-block-head">
               <div>
                 <h2 className="settings-h2">
-                  连接外部 Agent（本机 MCP · 46 核心工具；开启样本收集后 48）
+                  {checkedMcpTools
+                    ? `连接外部 Agent（本机 MCP · ${checkedMcpTools.core} 核心工具 · 当前实测 ${checkedMcpTools.total}）`
+                    : '连接外部 Agent（本机 MCP · 核心工具与可选样本工具）'}
                 </h2>
                 <p className="settings-hint">
                   Codex / Claude / Cursor 通过本机 stdio MCP
                   读取待蒸馏包、缺口覆盖率、闪卡、伴看笔记与 FTS5 知识库，并把成品笔记写回
-                  Vault（零令牌外露）。
+                  Vault（零令牌外露）。工具数量以「运行连接自检」的实测值为准；样本收集关闭时隐藏{' '}
+                  <code>mark_frame_feedback</code> 与 <code>get_frame_feedback</code>。
                 </p>
               </div>
               <StableActionButton

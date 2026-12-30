@@ -277,7 +277,7 @@ afterAll(() => {
 });
 
 describe('真实外部 stdio MCP Agent ↔ 真实 StudyDesk v0.4 全四刀蒸馏写回闭环', () => {
-  test('本地视频真实 whisper-cli ASR + PDF 摘录入池 → MCP 46 核心工具全流程 → Vault 成品笔记写回', async () => {
+  test('本地视频真实 whisper-cli ASR + PDF 摘录入池 → MCP 52 核心工具全流程 → Vault 成品笔记写回', async () => {
     logs.length = 0;
     const pageErrors: string[] = [];
     const { app, page } = await launchApp({ vaultDir, userDataDir });
@@ -481,7 +481,7 @@ describe('真实外部 stdio MCP Agent ↔ 真实 StudyDesk v0.4 全四刀蒸馏
         {}
       );
       const toolNames = toolList.tools.map((tool) => tool.name);
-      expect(toolNames).toHaveLength(46);
+      expect(toolNames).toHaveLength(52);
       for (const required of [
         'list_distill_tasks',
         'mark_task_distilled',

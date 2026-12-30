@@ -8,6 +8,7 @@ import type {
   ImportDocumentInput,
   PdfPptApi,
   PickDocumentResult,
+  PromoteExcerptToPracticeV3Result,
   SaveDocumentExcerptInput
 } from '../../shared/pdfPpt';
 import { createPdfPptRoutes } from './routes';
@@ -29,7 +30,8 @@ export const PDF_PPT_IPC_CHANNELS = {
   saveExcerpt: 'pdf:save-excerpt',
   listExcerpts: 'pdf:list-excerpts',
   deleteExcerpt: 'pdf:delete-excerpt',
-  promoteToDistillTask: 'pdf:promote-task'
+  promoteToDistillTask: 'pdf:promote-task',
+  promoteExcerptToPracticeV3: 'pdf:promote-excerpt-v3'
 } as const;
 
 /**
@@ -161,5 +163,10 @@ export function registerPdfPptIpc(
     PDF_PPT_IPC_CHANNELS.promoteToDistillTask,
     (_event, docId): Promise<{ ok: boolean; taskId?: string; error?: string }> =>
       service.promoteToDistillTask(typeof docId === 'string' ? docId : '')
+  );
+  ipcMain.handle(
+    PDF_PPT_IPC_CHANNELS.promoteExcerptToPracticeV3,
+    (_event, excerptId): Promise<PromoteExcerptToPracticeV3Result> =>
+      service.promoteExcerptToPracticeV3(typeof excerptId === 'string' ? excerptId : '')
   );
 }

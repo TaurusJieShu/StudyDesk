@@ -53,6 +53,19 @@ export function WaveIcon(props: IconProps): ReactElement {
   );
 }
 
+/** Recording variant of the waveform icon: same dimensions, softer in-place pulse. */
+export function AudioRecActiveIcon(props: IconProps): ReactElement {
+  return (
+    <svg {...baseProps(props)}>
+      <circle cx="8" cy="8" r="2.1" fill="currentColor" stroke="none" />
+      <path d="M4.5 5v6" />
+      <path d="M2.8 6.5v3" />
+      <path d="M11.5 4.8v6.4" />
+      <path d="M13.2 6.5v3" />
+    </svg>
+  );
+}
+
 export function PlayIcon(props: IconProps): ReactElement {
   return (
     <svg {...baseProps(props)}>
@@ -181,6 +194,36 @@ export function BookVaultIcon(props: IconProps): ReactElement {
     <svg {...baseProps(props)}>
       <path d="M3 3.5A1.5 1.5 0 0 1 4.5 2H13v11.5H4.5A1.5 1.5 0 0 1 3 12V3.5Z" />
       <path d="M3 11.5h10M6 5h4.5" />
+    </svg>
+  );
+}
+
+export function ExternalNoteIcon(props: IconProps): ReactElement {
+  return (
+    <svg {...baseProps(props)}>
+      <path d="M5.5 2.5H3.5A1.5 1.5 0 0 0 2 4v8a1.5 1.5 0 0 0 1.5 1.5h8A1.5 1.5 0 0 0 13 12v-2" />
+      <path d="M9 2.5h4.5V7" />
+      <path d="M13.5 2.5 7.5 8.5" />
+    </svg>
+  );
+}
+
+export function ImagePlusIcon(props: IconProps): ReactElement {
+  return (
+    <svg {...baseProps(props)}>
+      <rect x="2" y="3" width="12" height="10" rx="1.6" />
+      <path d="m2.8 11.2 3-3 2.3 2.2 1.7-1.7 2.2 2.2" />
+      <path d="M11 6.2v2.6M9.7 7.5h2.6" />
+    </svg>
+  );
+}
+
+export function CodeIcon(props: IconProps): ReactElement {
+  return (
+    <svg {...baseProps(props)}>
+      <path d="m5.5 4.5-3 3.5 3 3.5" />
+      <path d="m10.5 4.5 3 3.5-3 3.5" />
+      <path d="m8.8 3.2-1.6 9.6" />
     </svg>
   );
 }
@@ -488,6 +531,20 @@ export function WarningIcon(props: IconProps): ReactElement {
       <path d="M8 2.4 13.8 12.6a.7.7 0 0 1-.6 1H2.8a.7.7 0 0 1-.6-1L8 2.4Z" />
       <path d="M8 6.2v3.2" />
       <circle cx="8" cy="11.4" r="0.7" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+/** Thin-line viewfinder + video frame icon for one-click direct frame capture. */
+export function CaptureFrameIcon(props: IconProps): ReactElement {
+  return (
+    <svg {...baseProps(props)}>
+      <path d="M2.5 5.2V3.5a1 1 0 0 1 1-1h1.7" />
+      <path d="M10.8 2.5h1.7a1 1 0 0 1 1 1v1.7" />
+      <path d="M13.5 10.8v1.7a1 1 0 0 1-1 1h-1.7" />
+      <path d="M5.2 13.5H3.5a1 1 0 0 1-1-1v-1.7" />
+      <rect x="4.5" y="5.1" width="7" height="5.8" rx="1" />
+      <path d="M7.2 6.8v2.4L9.4 8 7.2 6.8Z" fill="currentColor" stroke="none" />
     </svg>
   );
 }

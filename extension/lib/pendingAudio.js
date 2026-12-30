@@ -25,9 +25,9 @@ function cleanSessionCountMap(raw) {
   for (const [key, value] of Object.entries(raw)) {
     const numeric = Number(value);
     if (!Number.isFinite(numeric) || numeric <= 0) continue;
-    const cleanKey = String(key).trim();
+    const cleanKey = normalizePendingAudioSessionKey(String(key));
     if (!cleanKey) continue;
-    out[cleanKey] = Math.floor(numeric);
+    out[cleanKey] = (out[cleanKey] || 0) + Math.floor(numeric);
   }
   return out;
 }
@@ -38,11 +38,31 @@ function sumSessionCounts(map) {
   return total;
 }
 
+function cleanNonNegativeInt(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric) || numeric < 0) return null;
+  return Math.floor(Math.min(numeric, 9999));
+}
+
+function cleanStringList(value) {
+  if (!Array.isArray(value)) return null;
+  const out = [];
+  for (const entry of value) {
+    if (typeof entry !== 'string') continue;
+    const trimmed = entry.trim();
+    if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+  }
+  return out;
+}
+
 export function normalizePendingAudioSessionKey(sessionId) {
   if (sessionId === null || sessionId === undefined) return '';
   const text = String(sessionId).trim();
   if (!text) return '';
-  const auto = /^auto-(\d+)$/i.exec(text);
+  // P0-1: the unified external key is `auto-<local>-<random>`; per-session
+  // bookkeeping and the legacy snapshots address it by the local sequence.
+  const auto = /^auto-(\d+)(?:[-:][A-Za-z0-9._-]+)?$/i.exec(text);
   if (auto) return `auto-${auto[1]}`;
   if (/^\d+$/.test(text)) return `auto-${text}`;
   return text;
@@ -67,11 +87,23 @@ export function normalizePendingAudioSnapshot(raw) {
   const numeric = Number(source.count);
   const remainingBySessionId = cleanSessionCountMap(source.remainingBySessionId);
   const backgroundUploadsBySessionId = cleanSessionCountMap(source.backgroundUploadsBySessionId);
+  const durableAudioCount = cleanNonNegativeInt(source.durableAudioCount);
+  const memoryOnlyPendingCount = cleanNonNegativeInt(source.memoryOnlyPendingCount);
+  const pendingSettlementCount = cleanNonNegativeInt(source.pendingSettlementCount);
+  const unackedSettlementsBySessionId = cleanSessionCountMap(source.unackedSettlementsBySessionId);
+  const unackedOperationIds = cleanStringList(source.unackedOperationIds);
   let count = Number.isFinite(numeric) && numeric > 0 ? Math.floor(Math.min(numeric, 9999)) : 0;
   if (count === 0 && remainingBySessionId) {
     count = Math.min(9999, sumSessionCounts(remainingBySessionId));
   }
+  if (memoryOnlyPendingCount !== null && memoryOnlyPendingCount > count) {
+    count = memoryOnlyPendingCount;
+  }
   const lastError = count > 0 ? firstError([source.lastError]) : null;
+  const storageError =
+    memoryOnlyPendingCount !== null && memoryOnlyPendingCount > 0
+      ? firstError([source.storageError])
+      : null;
   const updatedAt =
     typeof source.updatedAt === 'string' && source.updatedAt.trim()
       ? source.updatedAt.trim()
@@ -81,7 +113,17 @@ export function normalizePendingAudioSnapshot(raw) {
     lastError,
     updatedAt,
     ...(remainingBySessionId ? { remainingBySessionId } : {}),
-    ...(backgroundUploadsBySessionId ? { backgroundUploadsBySessionId } : {})
+    ...(backgroundUploadsBySessionId ? { backgroundUploadsBySessionId } : {}),
+    ...(durableAudioCount !== null ? { durableAudioCount } : {}),
+    ...(memoryOnlyPendingCount !== null ? { memoryOnlyPendingCount } : {}),
+    ...(storageError ? { storageError } : {}),
+    ...(pendingSettlementCount !== null && pendingSettlementCount > 0
+      ? { pendingSettlementCount }
+      : {}),
+    ...(unackedSettlementsBySessionId && Object.keys(unackedSettlementsBySessionId).length > 0
+      ? { unackedSettlementsBySessionId }
+      : {}),
+    ...(unackedOperationIds && unackedOperationIds.length > 0 ? { unackedOperationIds } : {})
   };
 }
 
@@ -93,8 +135,21 @@ export function pendingAudioStateFromOffscreen(state, previous = null, now = new
   const remainingBySessionId = hasRemaining
     ? cleanSessionCountMap(source.remainingBySessionId) || {}
     : null;
+  const durableAudioCount = cleanNonNegativeInt(source.durableAudioCount);
+  const memoryOnlyPendingCount = cleanNonNegativeInt(source.memoryOnlyPendingCount);
+  const storageError = firstError([source.storageError]);
+  const pendingSettlementCount = cleanNonNegativeInt(source.pendingSettlementCount);
+  const unackedSettlementsBySessionId =
+    source.unackedSettlementsBySessionId !== undefined &&
+    source.unackedSettlementsBySessionId !== null
+      ? cleanSessionCountMap(source.unackedSettlementsBySessionId) || {}
+      : null;
+  const unackedOperationIds = cleanStringList(source.unackedOperationIds);
   let count = Number.isFinite(numeric) && numeric > 0 ? Math.floor(numeric) : 0;
   if (count === 0 && remainingBySessionId) count = sumSessionCounts(remainingBySessionId);
+  if (memoryOnlyPendingCount !== null && memoryOnlyPendingCount > count) {
+    count = memoryOnlyPendingCount;
+  }
   const prev = normalizePendingAudioSnapshot(previous);
   const updatedAt = toIso(now);
   const hasBackground =
@@ -103,13 +158,25 @@ export function pendingAudioStateFromOffscreen(state, previous = null, now = new
   const backgroundUploadsBySessionId = hasBackground
     ? cleanSessionCountMap(source.backgroundUploadsBySessionId) || {}
     : null;
+  const extraDurableAndSettlement = {
+    ...(durableAudioCount !== null ? { durableAudioCount } : {}),
+    ...(memoryOnlyPendingCount !== null ? { memoryOnlyPendingCount } : {}),
+    ...(pendingSettlementCount !== null && pendingSettlementCount > 0
+      ? { pendingSettlementCount }
+      : {}),
+    ...(unackedSettlementsBySessionId && Object.keys(unackedSettlementsBySessionId).length > 0
+      ? { unackedSettlementsBySessionId }
+      : {}),
+    ...(unackedOperationIds && unackedOperationIds.length > 0 ? { unackedOperationIds } : {})
+  };
   if (count === 0) {
     return {
       count: 0,
       lastError: null,
       updatedAt,
       ...(remainingBySessionId ? { remainingBySessionId } : {}),
-      ...(backgroundUploadsBySessionId ? { backgroundUploadsBySessionId } : {})
+      ...(backgroundUploadsBySessionId ? { backgroundUploadsBySessionId } : {}),
+      ...extraDurableAndSettlement
     };
   }
   let lastError = firstError([source.pendingError, source.lastPendingError]);
@@ -131,7 +198,11 @@ export function pendingAudioStateFromOffscreen(state, previous = null, now = new
     lastError,
     updatedAt,
     ...(remainingBySessionId ? { remainingBySessionId } : {}),
-    ...(backgroundUploadsBySessionId ? { backgroundUploadsBySessionId } : {})
+    ...(backgroundUploadsBySessionId ? { backgroundUploadsBySessionId } : {}),
+    ...extraDurableAndSettlement,
+    ...(memoryOnlyPendingCount !== null && memoryOnlyPendingCount > 0
+      ? { storageError: storageError || prev.storageError || lastError }
+      : {})
   });
 }
 
@@ -147,7 +218,19 @@ export function pendingAudioStateFromRetry(result, previous = null, now = new Da
       ...(prev.remainingBySessionId ? { remainingBySessionId: prev.remainingBySessionId } : {}),
       ...(prev.backgroundUploadsBySessionId
         ? { backgroundUploadsBySessionId: prev.backgroundUploadsBySessionId }
-        : {})
+        : {}),
+      ...(prev.durableAudioCount !== undefined ? { durableAudioCount: prev.durableAudioCount } : {}),
+      ...(prev.memoryOnlyPendingCount !== undefined
+        ? { memoryOnlyPendingCount: prev.memoryOnlyPendingCount }
+        : {}),
+      ...(prev.storageError ? { storageError: prev.storageError } : {}),
+      ...(prev.pendingSettlementCount !== undefined
+        ? { pendingSettlementCount: prev.pendingSettlementCount }
+        : {}),
+      ...(prev.unackedSettlementsBySessionId
+        ? { unackedSettlementsBySessionId: prev.unackedSettlementsBySessionId }
+        : {}),
+      ...(prev.unackedOperationIds ? { unackedOperationIds: prev.unackedOperationIds } : {})
     });
   }
   const numeric = Number(source.pendingUploads);
@@ -156,8 +239,21 @@ export function pendingAudioStateFromRetry(result, previous = null, now = new Da
   const remainingBySessionId = hasRemaining
     ? cleanSessionCountMap(source.remainingBySessionId) || {}
     : null;
+  const durableAudioCount = cleanNonNegativeInt(source.durableAudioCount);
+  const memoryOnlyPendingCount = cleanNonNegativeInt(source.memoryOnlyPendingCount);
+  const storageError = firstError([source.storageError]);
+  const pendingSettlementCount = cleanNonNegativeInt(source.pendingSettlementCount);
+  const unackedSettlementsBySessionId =
+    source.unackedSettlementsBySessionId !== undefined &&
+    source.unackedSettlementsBySessionId !== null
+      ? cleanSessionCountMap(source.unackedSettlementsBySessionId) || {}
+      : null;
+  const unackedOperationIds = cleanStringList(source.unackedOperationIds);
   let count = Number.isFinite(numeric) && numeric > 0 ? Math.floor(numeric) : 0;
   if (count === 0 && remainingBySessionId) count = sumSessionCounts(remainingBySessionId);
+  if (memoryOnlyPendingCount !== null && memoryOnlyPendingCount > count) {
+    count = memoryOnlyPendingCount;
+  }
   const hasBackground =
     source.backgroundUploadsBySessionId !== undefined &&
     source.backgroundUploadsBySessionId !== null;
@@ -171,7 +267,19 @@ export function pendingAudioStateFromRetry(result, previous = null, now = new Da
     lastError,
     updatedAt,
     ...(remainingBySessionId ? { remainingBySessionId } : {}),
-    ...(backgroundUploadsBySessionId ? { backgroundUploadsBySessionId } : {})
+    ...(backgroundUploadsBySessionId ? { backgroundUploadsBySessionId } : {}),
+    ...(durableAudioCount !== null ? { durableAudioCount } : {}),
+    ...(memoryOnlyPendingCount !== null ? { memoryOnlyPendingCount } : {}),
+    ...(memoryOnlyPendingCount !== null && memoryOnlyPendingCount > 0
+      ? { storageError: storageError || prev.storageError || lastError }
+      : {}),
+    ...(pendingSettlementCount !== null && pendingSettlementCount > 0
+      ? { pendingSettlementCount }
+      : {}),
+    ...(unackedSettlementsBySessionId && Object.keys(unackedSettlementsBySessionId).length > 0
+      ? { unackedSettlementsBySessionId }
+      : {}),
+    ...(unackedOperationIds && unackedOperationIds.length > 0 ? { unackedOperationIds } : {})
   });
 }
 
@@ -198,12 +306,30 @@ export function pendingAudioBackgroundForSession(snapshot, sessionId) {
   return 0;
 }
 
+export function pendingAudioUnackedForSession(snapshot, sessionId) {
+  const safe = normalizePendingAudioSnapshot(snapshot);
+  const key = normalizePendingAudioSessionKey(sessionId);
+  if (!key) return Number(safe.pendingSettlementCount) || 0;
+  if (safe.unackedSettlementsBySessionId) {
+    return lookupSessionCount(safe.unackedSettlementsBySessionId, key);
+  }
+  return Number(safe.pendingSettlementCount) || 0;
+}
+
 export function pendingAudioHasSessionBreakdown(snapshot) {
   const safe = normalizePendingAudioSnapshot(snapshot);
   return !!safe.remainingBySessionId;
 }
 
-export function pendingAudioSummaryText(count) {
+export function pendingAudioSummaryText(count, snapshot = null) {
+  const safeSnapshot = snapshot ? normalizePendingAudioSnapshot(snapshot) : null;
+  const memoryOnly = safeSnapshot ? Number(safeSnapshot.memoryOnlyPendingCount) || 0 : 0;
+  if (memoryOnly > 0) {
+    const durable = Number(safeSnapshot.durableAudioCount) || 0;
+    return durable > 0
+      ? `离线存储已满/写入失败：${memoryOnly} 段仅在内存（另 ${durable} 段已落盘）`
+      : `离线存储已满/写入失败：${memoryOnly} 段录音仅在内存中`;
+  }
   const numeric = Number(count);
   const safe = Number.isFinite(numeric) && numeric > 0 ? Math.floor(numeric) : 0;
   return `有 ${safe} 段录音尚未上传到 StudyDesk`;
@@ -211,6 +337,13 @@ export function pendingAudioSummaryText(count) {
 
 export function pendingAudioDetailText(snapshot) {
   const safe = normalizePendingAudioSnapshot(snapshot);
+  const memoryOnly = Number(safe.memoryOnlyPendingCount) || 0;
+  if (memoryOnly > 0) {
+    const reason = safe.storageError || safe.lastError;
+    return reason
+      ? `请勿关闭浏览器并点击重试（${reason}）`
+      : '请勿关闭浏览器并点击重试，已停止继续累积新的离线分片。';
+  }
   if (safe.count === 0) return '';
   if (safe.lastError) return `最近错误：${safe.lastError}`;
   return '点击「立即重传」会按原分片幂等补传，不会重复落卡。';

@@ -7,6 +7,7 @@ import {
   callTest,
   launchApp,
   listFiles,
+  openAfterClassFromMoreMenu,
   pngSize,
   readStoredCards,
   REPO_ROOT,
@@ -134,7 +135,7 @@ describe('v0.2 边界：后台素材 → 导出 → Agent/人工整理 → vault
         .toBe(true);
 
       // 2) 一键导出素材包 + 提示词（写应用数据目录，不进 vault）
-      await page.getByTestId('btn-promote-quick').click();
+      await openAfterClassFromMoreMenu(page);
       await expect(page.getByTestId('afterclass-modal')).toBeVisible();
       await page.getByTestId('export-toggle').click();
       await page.getByTestId('export-subject').fill(SUBJECT);
@@ -267,7 +268,7 @@ describe('v0.2 边界：后台素材 → 导出 → Agent/人工整理 → vault
       expect(duplicate.status).toBe(409);
 
       // 4) UI 收到写回（fs.watch 刷新），vault 里只有成品笔记和一张知识图示
-      await page.getByTestId('btn-promote-quick').click();
+      await openAfterClassFromMoreMenu(page);
       await expect(page.getByTestId('afterclass-modal')).toBeVisible();
       await expect(page.getByTestId('notes-list')).toBeVisible({ timeout: 10_000 });
       const noteItems = page.locator('[data-testid="notes-list"] .note-item');
@@ -461,7 +462,7 @@ describe('v0.2 边界：后台素材 → 导出 → Agent/人工整理 → vault
         'review'
       ]);
       expect(vaultLedgerLeftovers(vaultDir)).toEqual([]);
-      await relaunched.page.getByTestId('btn-promote-quick').click();
+      await openAfterClassFromMoreMenu(relaunched.page);
       await expect(relaunched.page.getByTestId('afterclass-modal')).toBeVisible();
       await expect(relaunched.page.getByTestId('notes-list')).toBeVisible();
       await expect(relaunched.page.locator('[data-testid="notes-list"] .note-item')).toHaveCount(2);

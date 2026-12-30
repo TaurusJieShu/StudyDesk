@@ -629,12 +629,21 @@ export interface ExtractFrameStructuralFeaturesInput {
   height?: number;
   videoWidth?: number | null;
   videoHeight?: number | null;
+  /** Explicit viewport fallback cannot prove the embedded video bounds. */
+  viewportFallback?: boolean;
   subtitleBandRatio?: number;
   contentProfile?: DistillContentPresetId;
   subtitleMaskEnabled?: boolean;
   /** Structural edge threshold; presets normally pass blockMadThreshold. */
   edgeThreshold?: number;
   prevGray?: Uint8Array | null;
+  /**
+   * Dimensions of `prevGray`. Production decodes a 1280×720 PNG while the
+   * retained probe is at most 160×90; treating the previous buffer as the
+   * screenshot size makes the length check fail and silently disables gain.
+   */
+  prevGrayWidth?: number;
+  prevGrayHeight?: number;
   prevFeatures?: FrameFeatures | null;
   /** Threshold normalizers for `change`, normally the active preset values. */
   madThreshold?: number;
@@ -779,6 +788,7 @@ function makeStructuralGrid(
           height: screenshotHeight,
           videoWidth,
           videoHeight,
+          viewportFallback: input.viewportFallback,
           contentProfile: input.contentProfile,
           subtitleMaskEnabled: input.subtitleMaskEnabled
         });
@@ -1013,10 +1023,20 @@ export function extractFrameStructuralFeatures(
   const edgeThreshold = scaledThreshold(current, baseThreshold);
   let previous: StructuralGrid | null = null;
   if (input.prevGray) {
+    const explicitPrevWidth = input.prevGrayWidth ?? input.grayWidth;
+    const explicitPrevHeight = input.prevGrayHeight ?? input.grayHeight;
+    const prevMatchesCurrentGrid =
+      explicitPrevWidth === undefined &&
+      explicitPrevHeight === undefined &&
+      input.prevGray.length === current.width * current.height;
     previous = makeStructuralGrid(
       input.prevGray,
-      input.grayWidth ?? input.width ?? input.videoWidth ?? current.width,
-      input.grayHeight ?? input.height ?? input.videoHeight ?? current.height,
+      explicitPrevWidth ??
+        (prevMatchesCurrentGrid ? current.width : (input.width ?? input.videoWidth ?? current.width)),
+      explicitPrevHeight ??
+        (prevMatchesCurrentGrid
+          ? current.height
+          : (input.height ?? input.videoHeight ?? current.height)),
       current.width,
       current.height,
       input

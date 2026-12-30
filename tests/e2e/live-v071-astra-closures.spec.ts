@@ -13,6 +13,8 @@ import {
   callTest,
   closeSourceEditor,
   launchApp,
+  openAfterClassFromMoreMenu,
+  openVaultSaveFromCompanion,
   openSourceEditor,
   pressSelectionHotkey,
   readStoredCards,
@@ -496,7 +498,7 @@ describe('v0.7.1 Astra 28 项修复闭环静默 E2E 回归', () => {
       await expect
         .poll(() => getLessonNoteMarkdown(page, courseServer.url), { timeout: 10_000 })
         .toContain('R1 第一版正文');
-      await page.getByTestId('btn-save-md-vault').click();
+      await openVaultSaveFromCompanion(page);
       await expect(page.locator('.vault-save-inline')).toBeVisible({ timeout: 10_000 });
       await page.getByTestId('vault-save-subject').fill('数据结构');
       await page.getByTestId('vault-save-course').fill('冲突守护课程');
@@ -517,7 +519,7 @@ describe('v0.7.1 Astra 28 项修复闭环静默 E2E 回归', () => {
 
       // 2) 修改草稿再次同名存入 → 冲突中文文案干净（不含 expectedHash / mode: 技术术语）
       await mdEditor.fill('# 第12讲 随堂笔记（第二版）\n\n- R1 第二版正文（与 Vault 冲突）');
-      await page.getByTestId('btn-save-md-vault').click();
+      await openVaultSaveFromCompanion(page);
       await expect(page.locator('.vault-save-inline')).toBeVisible({ timeout: 10_000 });
       await page.getByTestId('vault-save-subject').fill('数据结构');
       await page.getByTestId('vault-save-course').fill('冲突守护课程');
@@ -968,11 +970,7 @@ describe('v0.7.1 Astra 28 项修复闭环静默 E2E 回归', () => {
         .toContain(`studydesk-card:${cardId}`);
 
       // 3)「课后整理」：打开课后整理固定 Modal，点击入池并自动跳转「待蒸馏」
-      const promoteButton = page.getByTestId('btn-promote-quick');
-      await expect(promoteButton).toBeVisible({ timeout: 10_000 });
-      await expect(promoteButton).toContainText('课后整理');
-      await promoteButton.click();
-      await expect(page.getByTestId('afterclass-modal')).toBeVisible({ timeout: 10_000 });
+      await openAfterClassFromMoreMenu(page);
       await page.getByTestId('btn-promote-from-modal').click();
       await expect(page.getByTestId('tasks-module')).toBeVisible({ timeout: 15_000 });
       const promoted = await waitForSnapshot(
@@ -1043,7 +1041,7 @@ describe('v0.7.1 Astra 28 项修复闭环静默 E2E 回归', () => {
     }
   });
 
-  test('打包 dist-app/StudyDesk.app 剥离 PATH 静默冒烟：/api/health + /api/kb/status 200、零 uncaughtException、SIGTERM 干净退出 + mcp --demo --check 46 核心工具', async () => {
+  test('打包 dist-app/StudyDesk.app 剥离 PATH 静默冒烟：/api/health + /api/kb/status 200、零 uncaughtException、SIGTERM 干净退出 + mcp --demo --check 52 核心工具', async () => {
     test.setTimeout(180_000);
     const appPayload = path.join(
       REPO_ROOT,
@@ -1169,7 +1167,7 @@ describe('v0.7.1 Astra 28 项修复闭环静默 E2E 回归', () => {
       );
       expect(exitInfo.code === 0 || exitInfo.signal === 'SIGTERM').toBe(true);
 
-      // node scripts/mcp.mjs --demo --check：46 核心工具 + 内置演示样本（种子落临时目录，不写 .app 包内）
+      // node scripts/mcp.mjs --demo --check：52 核心工具 + 内置演示样本（种子落临时目录，不写 .app 包内）
       const demoDir = path.join(tmpRoot, 'mcp-demo');
       const demoEnv: NodeJS.ProcessEnv = {
         ...process.env,
@@ -1187,7 +1185,7 @@ describe('v0.7.1 Astra 28 项修复闭环静默 E2E 回归', () => {
       if (mcp.error) throw mcp.error;
       const mcpOutput = `${mcp.stdout ?? ''}${mcp.stderr ?? ''}`;
       expect(mcp.status, mcpOutput.slice(-1200)).toBe(0);
-      expect(mcpOutput).toContain('MCP 工具：46 个');
+      expect(mcpOutput).toContain('MCP 工具：52 个');
       expect(mcpOutput).toContain('list_packs');
       expect(mcpOutput).toContain('export_review_bundle');
       expect(mcpOutput).toContain('结论：可连接');

@@ -127,9 +127,7 @@ export interface DeskGroupTreeIndex {
   nextVideoByGroupKey: Map<string, Map<string, StudyDeskItem>>;
 }
 
-export function buildDeskGroupTree(
-  filteredItems: readonly StudyDeskItem[]
-): DeskGroupTreeIndex {
+export function buildDeskGroupTree(filteredItems: readonly StudyDeskItem[]): DeskGroupTreeIndex {
   const roots: DeskGroupNode[] = [];
   const nodesByKey = new Map<string, DeskGroupNode>();
   const nextVideoByGroupKey = new Map<string, Map<string, StudyDeskItem>>();
@@ -181,8 +179,7 @@ export function buildDeskGroupTree(
       node.doneCount = nodeItems.filter((item) => item.completed).length;
       node.totalCount = nodeItems.length;
       node.directItems = nodeItems.filter(
-        (item) =>
-          (item.relativeDir ?? '').split('/').filter(Boolean).length === node.depth
+        (item) => (item.relativeDir ?? '').split('/').filter(Boolean).length === node.depth
       );
       const nextMap = new Map<string, StudyDeskItem>();
       const videos = node.directItems.filter((item) => item.kind !== 'todo');
@@ -238,8 +235,7 @@ export function createDeskRefreshCoalescer<T>(options: {
   const windowMs = options.windowMs ?? DESK_REFRESH_MERGE_WINDOW_MS;
   const schedule = options.schedule ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
   const cancel =
-    options.cancel ??
-    ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+    options.cancel ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
   let inFlight = false;
   let timer: unknown = null;
   let disposed = false;
@@ -1132,9 +1128,9 @@ export function StudyDeskHomeView({
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(
     () => new Set(homeCache?.expandedGroups ?? [])
   );
-  const [groupVisibleLimits, setGroupVisibleLimits] = useState<Record<string, number>>(
-    () => ({ ...(homeCache?.groupVisibleLimits ?? {}) })
-  );
+  const [groupVisibleLimits, setGroupVisibleLimits] = useState<Record<string, number>>(() => ({
+    ...(homeCache?.groupVisibleLimits ?? {})
+  }));
   const [selecting, setSelecting] = useState(false);
   const [selectedItems, setSelectedItems] = useState<Set<string>>(new Set());
   const [moveProjectId, setMoveProjectId] = useState('');
@@ -1229,7 +1225,9 @@ export function StudyDeskHomeView({
     }
   }, [clientProp]);
 
-  const refreshCoalescerRef = useRef<ReturnType<typeof createDeskRefreshCoalescer<StudyDeskSnapshot>> | null>(null);
+  const refreshCoalescerRef = useRef<ReturnType<
+    typeof createDeskRefreshCoalescer<StudyDeskSnapshot>
+  > | null>(null);
   const refreshSnapshot = useCallback(
     (silent = false, immediate = false): Promise<void> => {
       if (!client || !refreshCoalescerRef.current) return Promise.resolve();
@@ -1282,8 +1280,6 @@ export function StudyDeskHomeView({
         delete next[key];
         return next;
       });
-    } else {
-      void refreshSnapshot(true, true);
     }
   };
 
@@ -1423,10 +1419,7 @@ export function StudyDeskHomeView({
         : [],
     [snapshot, filter, selectedProjectId, currentToday]
   );
-  const deskGroupTree = useMemo(
-    () => buildDeskGroupTree(filteredItems),
-    [filteredItems]
-  );
+  const deskGroupTree = useMemo(() => buildDeskGroupTree(filteredItems), [filteredItems]);
   const timelineScale = useMemo(() => projectTimelineScale(activeProjects), [activeProjects]);
   const visibleProjects = showAllProjects
     ? activeProjects
@@ -1485,12 +1478,12 @@ export function StudyDeskHomeView({
         if (precedingRows && precedingRows.length >= INITIAL_GROUP_ROWS) {
           const orderedDirect = current?.items
             .filter(
-              (item) =>
-                (item.projectId ?? '') === prefix &&
-                item.relativeDir === target.relativeDir
+              (item) => (item.projectId ?? '') === prefix && item.relativeDir === target.relativeDir
             )
             .sort((a, b) => a.sortOrder - b.sortOrder);
-          const targetIdx = orderedDirect ? orderedDirect.findIndex((item) => item.id === target.id) : -1;
+          const targetIdx = orderedDirect
+            ? orderedDirect.findIndex((item) => item.id === target.id)
+            : -1;
           const needed =
             targetIdx >= 0
               ? Math.max(
@@ -1735,7 +1728,14 @@ export function StudyDeskHomeView({
       setIntakeError(result.error ?? '录入失败，请稍后重试');
       return;
     }
-    setIntakeText('');
+    const failedLines = result.details
+      .filter((detail) => {
+        const sourceLine = (detail as DeskBatchAddDetail & { sourceLine?: unknown }).sourceLine;
+        return detail.outcome === 'invalid' && typeof sourceLine === 'string';
+      })
+      .map((detail) => (detail as DeskBatchAddDetail & { sourceLine: string }).sourceLine);
+    if (failedLines.length > 0) setIntakeText(failedLines.join('\n'));
+    else setIntakeText('');
     setNewProjectName('');
     setIntakeProjectId('');
     setPendingLocalTokens([]);

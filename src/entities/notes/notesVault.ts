@@ -8,6 +8,8 @@ import {
   sanitizeWindowsSegment,
   withWindowsRetrySync
 } from '../../shared/winPathCompat';
+import { readSafeRegularFile } from './safeFileRead';
+import { validateVaultRelPath } from './vaultPathCodec';
 
 export type NoteKind = 'preview' | 'review' | 'other';
 
@@ -111,6 +113,97 @@ export interface NoteSummary {
   title: string;
   bytes: number;
   updatedAt: string;
+}
+
+export const NOTE_READ_MAX_BYTES = 2 * 1024 * 1024;
+export const NOTE_READ_DEFAULT_LIMIT = 16_384;
+export const NOTE_READ_MAX_LIMIT = 65_536;
+export const NOTE_READ_MAX_REL_PATH = 2048;
+
+export interface NoteReadRequest {
+  relPath: string;
+  offset?: number;
+  limit?: number;
+}
+
+export type NoteReadResult =
+  | {
+      ok: true;
+      relPath: string;
+      markdown: string;
+      bytes: number;
+      sha256: string;
+      offset: number;
+      nextOffset: number | null;
+      truncated: boolean;
+    }
+  | {
+      ok: false;
+      status: number;
+      code: string;
+      error: string;
+    };
+
+const WINDOWS_DEVICE_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+
+function hasControlChars(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 32 || (code >= 127 && code <= 159)) return true;
+  }
+  return false;
+}
+
+/**
+ * Issue #23 restricted read-only note access. Only Vault-managed
+ * `notes/<subject>/<course>/.../*.md` regular files are readable; symlinks,
+ * junctions, traversal, hidden/asset segments, Windows device names and
+ * files beyond 2 MiB are rejected before unbounded reads occur.
+ */
+function validateReaderRelPath(
+  raw: unknown
+): { ok: true; relPath: string } | { ok: false; error: string } {
+  if (typeof raw !== 'string' || !raw) return { ok: false, error: 'rel_path 必须是非空字符串' };
+  if (raw.length > NOTE_READ_MAX_REL_PATH) {
+    return { ok: false, error: `rel_path 超过 ${NOTE_READ_MAX_REL_PATH} 字符上限` };
+  }
+  if (raw.includes('\\')) return { ok: false, error: 'rel_path 不能包含反斜杠' };
+  if (hasControlChars(raw)) return { ok: false, error: 'rel_path 包含控制字符' };
+  if (!validateVaultRelPath(raw)) return { ok: false, error: 'rel_path 不是安全的 Vault 相对路径' };
+  const parts = raw.split('/');
+  if (
+    parts.length < 4 ||
+    parts[0] !== 'notes' ||
+    !raw.endsWith('.md') ||
+    parts.some(
+      (part) =>
+        !part ||
+        part === '.' ||
+        part === '..' ||
+        part.startsWith('.') ||
+        part.toLowerCase() === 'assets' ||
+        part.includes(':') ||
+        /[. ]$/.test(part) ||
+        WINDOWS_DEVICE_NAME_RE.test(part)
+    )
+  ) {
+    return {
+      ok: false,
+      error: '只允许读取 notes/<学科>/<课程>/.../*.md 托管成品笔记'
+    };
+  }
+  return { ok: true, relPath: raw };
+}
+
+function pageByCodePoint(
+  markdown: string,
+  offset: number,
+  limit: number
+): { text: string; nextOffset: number | null } {
+  const codePoints = Array.from(markdown);
+  const text = codePoints.slice(offset, offset + limit).join('');
+  const next = offset + limit < codePoints.length ? offset + limit : null;
+  return { text, nextOffset: next };
 }
 
 export interface CardImageAsset {
@@ -646,6 +739,12 @@ export class NotesVault {
       current = path.join(current, part);
       try {
         const stat = fs.lstatSync(current);
+        // Explicit symlink/junction rejection at every segment. On POSIX,
+        // junction-like reparse points surface as symlinks; on Windows, an
+        // unexpected type falls through as an invalid file/directory.
+        if (stat.isSymbolicLink()) {
+          throw new Error(`笔记路径包含符号链接：${relPath}`);
+        }
         if (current === target ? !stat.isFile() : !stat.isDirectory()) {
           throw new Error(`笔记路径包含非普通文件或目录：${relPath}`);
         }
@@ -726,6 +825,122 @@ export class NotesVault {
         error: error instanceof Error ? error.message : String(error)
       };
     }
+  }
+
+  /**
+   * Restricted read-only access for the authenticated MCP route. Uses the
+   * same lexical/realpath/symlink checks as writes plus bounded raw-byte read
+   * and strict UTF-8 decoding. Pagination is by Unicode code point.
+   */
+  readNote(request: NoteReadRequest): NoteReadResult {
+    const checked = validateReaderRelPath(request?.relPath);
+    if (!checked.ok) {
+      return { ok: false, status: 400, code: 'INVALID_NOTE_PATH', error: checked.error };
+    }
+    const relPath = checked.relPath;
+    if (
+      request.offset !== undefined &&
+      (typeof request.offset !== 'number' || !Number.isFinite(request.offset))
+    ) {
+      return { ok: false, status: 400, code: 'INVALID_ARGUMENT', error: 'offset 必须是数字' };
+    }
+    if (
+      request.limit !== undefined &&
+      (typeof request.limit !== 'number' || !Number.isFinite(request.limit))
+    ) {
+      return { ok: false, status: 400, code: 'INVALID_ARGUMENT', error: 'limit 必须是数字' };
+    }
+    const rawOffset = request.offset === undefined ? 0 : request.offset;
+    if (!Number.isInteger(rawOffset) || rawOffset < 0) {
+      return { ok: false, status: 400, code: 'INVALID_ARGUMENT', error: 'offset 必须是非负整数' };
+    }
+    const rawLimit = request.limit === undefined ? NOTE_READ_DEFAULT_LIMIT : Number(request.limit);
+    if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > NOTE_READ_MAX_LIMIT) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_ARGUMENT',
+        error: `limit 必须是 1-${NOTE_READ_MAX_LIMIT} 的整数`
+      };
+    }
+    let absPath: string;
+    try {
+      absPath = this.checkNoteTarget(relPath);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') {
+        return { ok: false, status: 404, code: 'NOTE_NOT_FOUND', error: '笔记不存在' };
+      }
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_NOTE_PATH',
+        error: '笔记路径不安全或包含符号链接'
+      };
+    }
+    let canonicalRoot: string;
+    try {
+      canonicalRoot = fs.realpathSync(this.root);
+    } catch {
+      return { ok: false, status: 404, code: 'NOTE_NOT_FOUND', error: 'Vault 根目录不可访问' };
+    }
+    const read = readSafeRegularFile(absPath, {
+      maxBytes: NOTE_READ_MAX_BYTES,
+      root: this.root,
+      canonicalRoot,
+      allowEmpty: true
+    });
+    if (!read.ok) {
+      if (read.reason === 'too-large') {
+        return {
+          ok: false,
+          status: 413,
+          code: 'NOTE_TOO_LARGE',
+          error: '笔记超过 2 MiB 受限读取上限'
+        };
+      }
+      if (read.reason === 'not-found') {
+        return { ok: false, status: 404, code: 'NOTE_NOT_FOUND', error: '笔记不存在' };
+      }
+      if (read.reason === 'invalid-path' || read.reason === 'not-regular-file') {
+        return {
+          ok: false,
+          status: 400,
+          code: 'INVALID_NOTE_PATH',
+          error: '笔记路径不安全或不是普通文件'
+        };
+      }
+      if (read.reason === 'changed') {
+        return {
+          ok: false,
+          status: 409,
+          code: 'NOTE_CHANGED',
+          error: '笔记读取期间发生变化，请重试'
+        };
+      }
+      return { ok: false, status: 500, code: 'NOTE_READ_FAILED', error: '无法读取笔记' };
+    }
+    let markdown: string;
+    try {
+      markdown = new TextDecoder('utf-8', { fatal: true }).decode(read.data);
+    } catch {
+      return { ok: false, status: 422, code: 'INVALID_ENCODING', error: '笔记不是有效 UTF-8 文本' };
+    }
+    const codePointLength = Array.from(markdown).length;
+    if (rawOffset > codePointLength) {
+      return { ok: false, status: 400, code: 'INVALID_ARGUMENT', error: 'offset 超出笔记长度' };
+    }
+    const page = pageByCodePoint(markdown, rawOffset, rawLimit);
+    return {
+      ok: true,
+      relPath,
+      markdown: page.text,
+      bytes: read.data.length,
+      sha256: sha256Hex(read.data),
+      offset: rawOffset,
+      nextOffset: page.nextOffset,
+      truncated: page.nextOffset !== null
+    };
   }
 
   /**
@@ -1074,7 +1289,7 @@ export class NotesVault {
     for (const entry of entries) {
       const abs = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (entry.name === 'assets' || entry.name.startsWith('.')) continue;
+        if (entry.name.toLowerCase() === 'assets' || entry.name.startsWith('.')) continue;
         yield* this.noteFiles(abs);
       } else if (entry.isFile() && entry.name.endsWith('.md')) {
         try {

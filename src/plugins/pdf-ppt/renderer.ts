@@ -10,6 +10,7 @@ import {
   CommandError,
   commandFailureText,
   messageOf,
+  pythonCommandLabel,
   resolveExecutable,
   resolvePython,
   resolveSoffice,
@@ -529,6 +530,10 @@ export interface RenderPageData {
   /** True when the source snapshot changed during rendering/extraction. */
   reloadRequired?: boolean;
   sourceVersion?: string;
+  /** D08: only PNG-backed pages may collect a crop box. */
+  canCrop?: boolean;
+  canCropReason?: string;
+  dependencyHint?: string;
   /**
    * Exact snapshot metadata consumed by excerpt saving. Not exposed over the
    * API; service validates and persists it against the page image/text.
@@ -548,6 +553,9 @@ interface PngImageResult {
   superseded?: boolean;
   /** True when the PDF content changed between snapshot capture and publish. */
   snapshotChanged?: boolean;
+  canCrop?: boolean;
+  canCropReason?: string;
+  dependencyHint?: string;
 }
 
 interface RenderSubscription {
@@ -579,10 +587,11 @@ function normalizePageText(raw: string): string {
     .trim();
 }
 
-function pdfInstallHint(): string {
+export function pdfInstallHint(): string {
+  const pythonCommand = pythonCommandLabel();
   return (
     `请安装 poppler（${desktopSystemLabels(process.platform).poppler}），` +
-    '或安装 PyMuPDF（python3 -m pip install pymupdf）后重试。'
+    `或安装 PyMuPDF（${pythonCommand} -m pip install pymupdf）后重试。`
   );
 }
 
@@ -592,11 +601,12 @@ function pdfToolsHint(notes: string[]): string {
 }
 
 function describeFitzFailure(prefix: string, error: unknown): string {
+  const pythonCommand = pythonCommandLabel();
   if (error instanceof CommandError) {
     if (/fitz-missing|No module named ['"]?fitz/i.test(error.detail)) {
-      return `${prefix}：python3 未安装 PyMuPDF（fitz）`;
+      return `${prefix}：${pythonCommand} 未安装 PyMuPDF（fitz）`;
     }
-    if (error.kind === 'not_found') return `${prefix}：系统未找到 python3`;
+    if (error.kind === 'not_found') return `${prefix}：系统未找到 ${pythonCommand}`;
     return `${prefix}：${error.detail}`;
   }
   return `${prefix}：${messageOf(error)}`;
@@ -630,7 +640,7 @@ export async function probePdfPageCount(
 
   const python = resolvePython();
   if (!python) {
-    notes.push('系统未找到 python3（无法使用 PyMuPDF 降级）');
+    notes.push(`系统未找到 ${pythonCommandLabel()}（无法使用 PyMuPDF 降级）`);
     kinds.push('missing_tool');
   } else {
     try {
@@ -1079,7 +1089,7 @@ export async function rasterizeSvgToPng(
         /cairosvg-missing|No module named ['"]?cairosvg/i.test(
           error instanceof Error ? error.message : ''
         )
-          ? 'python3 未安装 cairosvg'
+          ? `${pythonCommandLabel()} 未安装 cairosvg`
           : commandFailureText('cairosvg 失败', error)
       );
     } finally {
@@ -1132,6 +1142,15 @@ export class DocumentRenderer {
   private readonly activeControllers = new Map<string, Set<AbortController>>();
   private readonly latestWindowPage = new Map<string, RenderSubscription>();
   private readonly activeOperations = new Map<string, Set<Promise<unknown>>>();
+  private readonly verifiedFileVersions = new Map<
+    string,
+    { statKey: string; fingerprint: string }
+  >();
+  private readonly ioCounters = {
+    sourceHashes: 0,
+    snapshotCopies: 0,
+    cacheReads: 0
+  };
 
   constructor(
     private readonly store: PdfPptStore,
@@ -1142,6 +1161,7 @@ export class DocumentRenderer {
       extractPageText?: typeof extractPdfPageText;
       extractRegionText?: typeof extractPdfRegionText;
       probePdf?: typeof probePdfPageCount;
+      rasterizeSvg?: typeof rasterizeSvgToPng;
     } = {}
   ) {
     this.pool = new RenderPool(options.poolLimit ?? DEFAULT_RENDER_CONCURRENCY);
@@ -1157,12 +1177,16 @@ export class DocumentRenderer {
       options.extractRegionText ??
       ((pdfPath, page, bbox, signal) => extractPdfRegionText(pdfPath, page, bbox, signal));
     this.probePdf = options.probePdf ?? ((pdfPath, signal) => probePdfPageCount(pdfPath, signal));
+    this.rasterizeSvg =
+      options.rasterizeSvg ??
+      ((svgPath, targetPngPath, signal) => rasterizeSvgToPng(svgPath, targetPngPath, signal));
   }
 
   private readonly convert: typeof convertWithSoffice;
   private readonly extractPageText: typeof extractPdfPageText;
   private readonly extractRegionTextFn: typeof extractPdfRegionText;
   private readonly probePdf: typeof probePdfPageCount;
+  private readonly rasterizeSvg: typeof rasterizeSvgToPng;
 
   /** Exposed for tests / diagnostics: bounded render concurrency (P07). */
   renderPoolStats(): { active: number; pending: number; limit: number } {
@@ -1170,6 +1194,152 @@ export class DocumentRenderer {
       active: this.pool.activeCount,
       pending: this.pool.pendingCount,
       limit: this.pool.limit
+    };
+  }
+
+  /** D03 test/diagnostic counters for the hot-cache short path. */
+  resetRenderIoCounters(): void {
+    this.ioCounters.sourceHashes = 0;
+    this.ioCounters.snapshotCopies = 0;
+    this.ioCounters.cacheReads = 0;
+  }
+
+  renderIoStats(): { sourceHashes: number; snapshotCopies: number; cacheReads: number } {
+    return { ...this.ioCounters };
+  }
+
+  private statKeyFor(stat: fs.BigIntStats): string {
+    return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+  }
+
+  /**
+   * Stat-first fingerprint validation. A repeated render of an unchanged file
+   * performs only cheap stat calls; the expensive SHA-256 pass runs only when
+   * the inode/size/mtime/ctime identity changes (including same-path replace
+   * with an mtime-preserving write).
+   */
+  private fingerprintFromStat(filePath: string, stat: fs.BigIntStats | null): string | null {
+    if (!stat) return null;
+    const resolved = path.resolve(filePath);
+    const key = this.statKeyFor(stat);
+    const cached = this.verifiedFileVersions.get(resolved);
+    if (cached && cached.statKey === key) {
+      return cached.fingerprint;
+    }
+    this.ioCounters.sourceHashes += 1;
+    const fingerprint = fileFingerprint(resolved);
+    if (!fingerprint) return null;
+    this.verifiedFileVersions.set(resolved, {
+      statKey: key,
+      fingerprint
+    });
+    while (this.verifiedFileVersions.size > 64) {
+      const oldest = this.verifiedFileVersions.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      this.verifiedFileVersions.delete(oldest);
+    }
+    return fingerprint;
+  }
+
+  /** Public stat-first source fingerprint used by the service entry/exit checks. */
+  sourceFingerprintFor(filePath: string): string | null {
+    let stat: fs.BigIntStats;
+    try {
+      stat = fs.statSync(filePath, { bigint: true });
+    } catch {
+      return null;
+    }
+    if (!stat.isFile()) return null;
+    return this.fingerprintFromStat(filePath, stat);
+  }
+
+  private sameStatInequality(before: fs.BigIntStats, after: fs.BigIntStats): boolean {
+    return (
+      before.dev === after.dev &&
+      before.ino === after.ino &&
+      before.size === after.size &&
+      before.mtimeNs === after.mtimeNs &&
+      before.ctimeNs === after.ctimeNs
+    );
+  }
+
+  private assertStatUnchanged(filePath: string, expected: fs.BigIntStats): void {
+    let current: fs.BigIntStats;
+    try {
+      current = fs.statSync(filePath, { bigint: true });
+    } catch {
+      throw new SnapshotChangedError(`文档已不可读取：${filePath}`);
+    }
+    if (!current.isFile() || !this.sameStatInequality(expected, current)) {
+      throw new SnapshotChangedError();
+    }
+  }
+
+  /**
+   * D03: a cache hit still has to prove the source did not change. Cheap path:
+   * compare the stat captured immediately before the cache lookup, then hash
+   * only when size/mtime differs. That catches a same-path replacement while
+   * avoiding a full file read on every hot page flip.
+   */
+  private sourceStillMatchesSnapshot(snapshot: { path: string; stat: fs.BigIntStats }): boolean {
+    let current: fs.BigIntStats;
+    try {
+      current = fs.statSync(snapshot.path, { bigint: true });
+    } catch {
+      return false;
+    }
+    if (!current.isFile() || !this.sameStatInequality(snapshot.stat, current)) {
+      // A same-path replacement is exactly what the cheap path must notice.
+      this.verifiedFileVersions.delete(path.resolve(snapshot.path));
+      return false;
+    }
+    return true;
+  }
+
+  private tryHotCachePage(
+    doc: DocumentRecord,
+    page: number,
+    sourceVersion: string,
+    mode: RenderMode,
+    sourceStat: fs.BigIntStats,
+    generation: number
+  ): RenderPageData | null {
+    if (!this.isGenerationCurrent(doc.id, generation)) return null;
+    const pngRel = this.store.pageCacheRelPath(doc.id, page, sourceVersion, mode);
+    const pngAbs = this.store.resolveAsset(pngRel);
+    this.ioCounters.cacheReads += 1;
+    const imageSize = readPngSizeFromFile(pngAbs);
+    if (!imageSize) return null;
+    const textRel = this.store.pageTextCacheRelPath(doc.id, page, sourceVersion, mode);
+    const textAbs = this.store.resolveAsset(textRel);
+    let pageText = '';
+    this.ioCounters.cacheReads += 1;
+    try {
+      pageText = readBoundedFileSync(textAbs, {
+        maxBytes: MAX_PDF_PPT_TEXT_CACHE_BYTES,
+        allowEmpty: true
+      }).data.toString('utf8');
+    } catch {
+      return null;
+    }
+    if (!this.sourceStillMatchesSnapshot({ path: doc.filePath, stat: sourceStat })) {
+      return null;
+    }
+    if (!this.isGenerationCurrent(doc.id, generation)) return null;
+    // The source was validated by stat immediately before the cache lookup.
+    return {
+      ok: true,
+      page,
+      pageCount: Math.max(1, doc.pageCount),
+      width: imageSize.width,
+      height: imageSize.height,
+      imageRelPath: pngRel,
+      imageDataUrl: null,
+      pageText,
+      engine: combineEngines('cache', 'cache'),
+      sourceVersion,
+      canCrop: true,
+      snapshot: { sourceVersion, pageText }
     };
   }
 
@@ -1200,7 +1370,8 @@ export class DocumentRenderer {
 
   private captureDocumentSnapshot(
     doc: DocumentRecord,
-    mode?: RenderMode
+    mode?: RenderMode,
+    preverified?: { sourceFingerprint: string; sourceStat: fs.BigIntStats }
   ):
     | {
         ok: true;
@@ -1208,13 +1379,46 @@ export class DocumentRenderer {
         sourceFingerprint: string;
         pdfAbs: string | null;
         pdfFingerprint: string | null;
+        sourceStat: fs.BigIntStats;
       }
     | { ok: false; error: string; version: string } {
-    const sourceFingerprint = fileFingerprint(doc.filePath);
-    if (!sourceFingerprint) {
+    const initialStat = preverified
+      ? preverified.sourceStat
+      : (() => {
+          try {
+            return fs.statSync(doc.filePath, { bigint: true });
+          } catch {
+            return null;
+          }
+        })();
+    const sourceFingerprint = preverified
+      ? preverified.sourceFingerprint
+      : initialStat
+        ? this.fingerprintFromStat(doc.filePath, initialStat)
+        : null;
+    const afterStat = preverified
+      ? preverified.sourceStat
+      : (() => {
+          try {
+            return fs.statSync(doc.filePath, { bigint: true });
+          } catch {
+            return null;
+          }
+        })();
+    if (
+      !sourceFingerprint ||
+      !initialStat ||
+      !afterStat ||
+      !initialStat.isFile() ||
+      initialStat.dev !== afterStat.dev ||
+      initialStat.ino !== afterStat.ino ||
+      initialStat.size !== afterStat.size ||
+      initialStat.mtimeNs !== afterStat.mtimeNs ||
+      initialStat.ctimeNs !== afterStat.ctimeNs
+    ) {
       return {
         ok: false,
-        error: `文档原文件不存在或已被移动：${doc.filePath}`,
+        error: `文档原文件不存在、不可读取或在读取期间发生变化：${doc.filePath}`,
         version: this.sourceVersionForDocument(doc, mode)
       };
     }
@@ -1237,7 +1441,10 @@ export class DocumentRenderer {
           version: this.sourceVersionForDocument(doc, resolvedMode)
         };
       }
-      pdfFingerprint = fileFingerprint(pdfAbs);
+      pdfFingerprint =
+        doc.kind === 'pdf' && path.resolve(pdfAbs) === path.resolve(doc.filePath)
+          ? sourceFingerprint
+          : this.sourceFingerprintFor(pdfAbs);
       if (!pdfFingerprint) {
         return {
           ok: false,
@@ -1254,7 +1461,14 @@ export class DocumentRenderer {
       { ...doc, sourceFingerprint, conversionRevision },
       resolvedMode
     );
-    return { ok: true, version, sourceFingerprint, pdfAbs, pdfFingerprint };
+    return {
+      ok: true,
+      version,
+      sourceFingerprint,
+      pdfAbs,
+      pdfFingerprint,
+      sourceStat: afterStat
+    };
   }
 
   private assertFileSnapshot(filePath: string | null, expectedFingerprint: string | null): void {
@@ -1273,6 +1487,7 @@ export class DocumentRenderer {
     pdfAbs: string,
     expectedFingerprint: string | null
   ): { ok: true; snapshot: PrivateBoundedSnapshot } | { ok: false; error: string } {
+    this.ioCounters.snapshotCopies += 1;
     try {
       const snapshot = createPrivateBoundedSnapshotSync(pdfAbs, {
         maxBytes: MAX_PDF_PPT_SOURCE_BYTES,
@@ -1788,26 +2003,23 @@ export class DocumentRenderer {
       (async (): Promise<PngImageResult> => {
         let outcome: RenderPoolOutcome<PngImageResult>;
         try {
-          outcome = await this.pool.runLatest(
-            physicalKey,
-            () =>
-              this.renderPdfPageImageNow(
-                pdfAbs,
-                docId,
-                page,
-                version,
-                rel,
-                abs,
-                mode,
-                effectiveGeneration,
-                expectedPdfFingerprint
-              ),
-            {
-              priority: queue.priority ?? RENDER_PRIORITY_PAGE,
-              cancellable: true,
-              windowId
-            }
-          );
+          const task = () =>
+            this.renderPdfPageImageNow(
+              pdfAbs,
+              docId,
+              page,
+              version,
+              rel,
+              abs,
+              mode,
+              effectiveGeneration,
+              expectedPdfFingerprint
+            );
+          outcome = await this.pool.runLatest(physicalKey, task, {
+            priority: queue.priority ?? RENDER_PRIORITY_PAGE,
+            cancellable: true,
+            windowId
+          });
         } catch (error) {
           if (physicalEntry && this.inflightRenders.get(physicalKey) === physicalEntry) {
             this.inflightRenders.delete(physicalKey);
@@ -1841,7 +2053,11 @@ export class DocumentRenderer {
         return outcome.value;
       })()
     );
-    physicalEntry = { key: physicalKey, subscribers, promise };
+    physicalEntry = {
+      key: physicalKey,
+      subscribers,
+      promise
+    };
     this.inflightRenders.set(physicalKey, physicalEntry);
     const removePhysical = (): void => {
       if (physicalEntry && this.inflightRenders.get(physicalKey) === physicalEntry) {
@@ -2063,7 +2279,7 @@ export class DocumentRenderer {
           }
         }
       } else {
-        failures.push('系统未找到 python3（无法使用 PyMuPDF 降级）');
+        failures.push(`系统未找到 ${pythonCommandLabel()}（无法使用 PyMuPDF 降级）`);
       }
 
       const snapshotChanged = snapshotFailure();
@@ -2249,6 +2465,13 @@ export class DocumentRenderer {
     generation = this.generationFor(doc.id)
   ): Promise<RenderPageData> {
     const snapshot = this.captureDocumentSnapshot(doc, 'text-card');
+    const provenance = snapshot.ok
+      ? { sourceFingerprint: snapshot.sourceFingerprint, sourceStat: snapshot.sourceStat }
+      : null;
+    const assertSource = (): void => {
+      if (!provenance) throw new SnapshotChangedError();
+      this.assertStatUnchanged(doc.filePath, provenance.sourceStat);
+    };
     const sourceVersion = snapshot.version;
     const version = sourceVersion;
     const pageCount = Math.max(1, doc.pageCount);
@@ -2308,7 +2531,8 @@ export class DocumentRenderer {
         imageDataUrl: null,
         pageText,
         engine: doc.kind === 'pptx' ? 'pptx-xml+cache' : 'cache',
-        sourceVersion
+        sourceVersion,
+        canCrop: true
       };
     }
     const controller = this.controllerFor(doc.id);
@@ -2318,7 +2542,9 @@ export class DocumentRenderer {
         const preview = await qlmanageToPng(doc.filePath, pngAbs, 1600, signal);
         const size = readPngSizeFromFile(pngAbs);
         if (preview.ok && size && this.isGenerationCurrent(doc.id, generation)) {
-          if (fileFingerprint(doc.filePath) !== snapshot.sourceFingerprint) {
+          try {
+            assertSource();
+          } catch {
             try {
               fs.rmSync(pngAbs, { force: true });
             } catch {
@@ -2351,11 +2577,13 @@ export class DocumentRenderer {
       } catch {
         // ignore
       }
-      const raster = await rasterizeSvgToPng(svgAbs, pngAbs, signal);
+      const raster = await this.rasterizeSvg(svgAbs, pngAbs, signal);
       if (raster.ok) {
         const size = readPngSizeFromFile(pngAbs);
         if (size && this.isGenerationCurrent(doc.id, generation)) {
-          if (fileFingerprint(doc.filePath) !== snapshot.sourceFingerprint) {
+          try {
+            assertSource();
+          } catch {
             try {
               fs.rmSync(pngAbs, { force: true });
             } catch {
@@ -2373,14 +2601,17 @@ export class DocumentRenderer {
             imageDataUrl: null,
             pageText,
             engine: `text-card(${raster.engine})`,
-            sourceVersion
+            sourceVersion,
+            canCrop: true
           };
         }
       }
       if (!this.isGenerationCurrent(doc.id, generation)) {
         return fail('文档已删除或更新，文本卡片结果已丢弃', pageText);
       }
-      if (fileFingerprint(doc.filePath) !== snapshot.sourceFingerprint) {
+      try {
+        assertSource();
+      } catch {
         return fail('文档版本已变化，请重新加载页面后再试', pageText, true);
       }
       return {
@@ -2393,7 +2624,10 @@ export class DocumentRenderer {
         imageDataUrl: svgDataUrl(svg),
         pageText,
         engine: 'text-card-svg',
-        sourceVersion
+        sourceVersion,
+        canCrop: false,
+        canCropReason: '当前页只有文本卡片 SVG（缺少 LibreOffice / SVG 光栅化工具），无法框选裁切',
+        dependencyHint: pdfInstallHint()
       };
     } finally {
       this.releaseController(doc.id, controller);
@@ -2406,6 +2640,10 @@ export class DocumentRenderer {
     generation = this.generationFor(doc.id)
   ): Promise<RenderPageData> {
     const snapshot = this.captureDocumentSnapshot(doc, 'preview');
+    const asyncAssertSource = (): void => {
+      if (!snapshot.ok) throw new SnapshotChangedError();
+      this.assertStatUnchanged(doc.filePath, snapshot.sourceStat);
+    };
     const sourceVersion = snapshot.version;
     const pageCount = Math.max(1, doc.pageCount);
     const fail = (error: string, reloadRequired = !snapshot.ok): RenderPageData => ({
@@ -2462,7 +2700,9 @@ export class DocumentRenderer {
       if (!preview.ok || !size) {
         return fail(preview.error ?? 'qlmanage 未生成合法封面预览');
       }
-      if (fileFingerprint(doc.filePath) !== snapshot.sourceFingerprint) {
+      try {
+        asyncAssertSource();
+      } catch {
         try {
           fs.rmSync(pngAbs, { force: true });
         } catch {
@@ -2482,6 +2722,8 @@ export class DocumentRenderer {
         engine: 'qlmanage',
         sourceVersion,
         previewOnly: true,
+        canCrop: false,
+        canCropReason: '旧版 PPT 仅有封面预览，无法框选裁切',
         snapshot: { sourceVersion, pageText: '' }
       };
     } finally {
@@ -2529,7 +2771,16 @@ export class DocumentRenderer {
       ...(reloadRequired ? { reloadRequired: true } : {}),
       sourceVersion
     });
-    const initialSourceFingerprint = fileFingerprint(currentDoc.filePath);
+    let initialStat: fs.BigIntStats;
+    try {
+      initialStat = fs.statSync(currentDoc.filePath, { bigint: true });
+    } catch {
+      return fail(currentDoc.pageCount, `文档原文件不存在或已被移动：${currentDoc.filePath}`);
+    }
+    if (!initialStat.isFile()) {
+      return fail(currentDoc.pageCount, `文档原文件不是普通文件：${currentDoc.filePath}`);
+    }
+    const initialSourceFingerprint = this.fingerprintFromStat(currentDoc.filePath, initialStat);
     if (!initialSourceFingerprint) {
       return fail(currentDoc.pageCount, `文档原文件不存在或已被移动：${currentDoc.filePath}`);
     }
@@ -2639,7 +2890,27 @@ export class DocumentRenderer {
     }
     const generation = this.generationFor(currentDoc.id);
     if (pdfAbs) {
-      const snapshot = this.captureDocumentSnapshot(currentDoc, 'full');
+      // D03 hot path: both PNG and text caches must exist for this exact
+      // source version before we skip the private full-file snapshot.
+      if (mode === 'full') {
+        const probeVersion = documentVersionFor(
+          { ...currentDoc, sourceFingerprint: initialSourceFingerprint },
+          'full'
+        );
+        const hot = this.tryHotCachePage(
+          currentDoc,
+          requestedPage,
+          probeVersion,
+          mode,
+          initialStat,
+          generation
+        );
+        if (hot) return hot;
+      }
+      const snapshot = this.captureDocumentSnapshot(currentDoc, 'full', {
+        sourceFingerprint: initialSourceFingerprint,
+        sourceStat: initialStat
+      });
       if (!snapshot.ok) {
         return fail(
           currentDoc.pageCount,
@@ -2652,6 +2923,19 @@ export class DocumentRenderer {
           true
         );
       }
+      const coldProbe = documentVersionFor(
+        { ...currentDoc, sourceFingerprint: snapshot.sourceFingerprint },
+        'full'
+      );
+      const coldHot = this.tryHotCachePage(
+        currentDoc,
+        requestedPage,
+        coldProbe,
+        mode,
+        initialStat,
+        generation
+      );
+      if (coldHot) return coldHot;
       const requestPdf = this.createRequestPdfSnapshot(snapshot.pdfAbs!, snapshot.pdfFingerprint);
       if (!requestPdf.ok) {
         return fail(
@@ -2753,7 +3037,7 @@ export class DocumentRenderer {
             sourceVersion
           );
         }
-        if (fileFingerprint(currentDoc.filePath) !== snapshot.sourceFingerprint) {
+        if (this.sourceFingerprintFor(currentDoc.filePath) !== snapshot.sourceFingerprint) {
           return fail(
             pageCount,
             '文档版本在提取页面内容期间发生变化，请重新加载页面后再试',
@@ -2801,6 +3085,9 @@ export class DocumentRenderer {
           pageText: text.text,
           engine: combineEngines(image.engine, text.engine),
           sourceVersion,
+          canCrop: image.canCrop ?? true,
+          ...(image.canCropReason ? { canCropReason: image.canCropReason } : {}),
+          ...(image.dependencyHint ? { dependencyHint: image.dependencyHint } : {}),
           snapshot: { sourceVersion, pageText: text.text }
         };
       } finally {

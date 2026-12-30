@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import type { PluginKernelContext } from '../../core/contracts';
 import { cardIdFor, formatLocalIso } from '../../entities/card/time';
 import { buildPacks, packIdFor } from '../../entities/vpm/pack';
+import { getActivePracticeV3Service, type PracticeV3Service } from '../practice/v3/service';
 import type {
   DocumentActionResult,
   DocumentExcerpt,
@@ -15,9 +16,12 @@ import type {
   ImportDocumentInput,
   PdfPptApi,
   PickDocumentResult,
+  PromoteExcerptToPracticeV3Result,
   SaveDocumentExcerptInput
 } from '../../shared/pdfPpt';
+import { errorMessage as practiceV3ErrorMessage } from '../practice/v3/domain';
 import type { DistillTask } from '../../shared/tasks';
+import { pythonCommandLabel } from './commands';
 import { MAX_PNG_FILE_BYTES, cropPngFile, normalizeBBox, readPngSize } from './crop';
 import { readBoundedFileSync } from './boundedFileRead';
 import { DocumentRenderer, fileFingerprint, versionForFingerprint } from './renderer';
@@ -35,6 +39,7 @@ interface ServiceState {
   disposed: boolean;
   deletingDocs: Set<string>;
   inflightImports: Map<string, { fingerprint: string; promise: Promise<DocumentActionResult> }>;
+  practiceV3: PracticeV3Service | null;
 }
 
 function newId(prefix: string): string {
@@ -130,6 +135,7 @@ export class PdfPptService implements PdfPptApi {
   private state: ServiceState | null = null;
   private pickHandler: (() => Promise<PickDocumentResult>) | null = null;
   private readonly lastWindowPage = new Map<string, number>();
+  private practiceV3Service: PracticeV3Service | null = null;
 
   setContext(ctx: PluginKernelContext): void {
     if (this.state) {
@@ -145,7 +151,8 @@ export class PdfPptService implements PdfPptApi {
       renderer: new DocumentRenderer(store),
       disposed: false,
       deletingDocs: new Set<string>(),
-      inflightImports: new Map()
+      inflightImports: new Map(),
+      practiceV3: this.practiceV3Service
     };
   }
 
@@ -166,6 +173,12 @@ export class PdfPptService implements PdfPptApi {
 
   setPickHandler(handler: (() => Promise<PickDocumentResult>) | null): void {
     this.pickHandler = handler;
+  }
+
+  /** Main-process wiring for the narrow excerpt→Practice V3 operation (D02). */
+  setPracticeV3Service(service: PracticeV3Service | null): void {
+    this.practiceV3Service = service;
+    if (this.state) this.state.practiceV3 = service;
   }
 
   async pickDocument(): Promise<PickDocumentResult> {
@@ -417,6 +430,10 @@ export class PdfPptService implements PdfPptApi {
     const doc = state.store.getDocument(docId);
     if (!doc) return { ok: false, error: `文档不存在：${docId}` };
     state.deletingDocs.add(docId);
+    const excerptsToDelete = state.store.listExcerpts(docId);
+    const referencedImages = excerptsToDelete
+      .map((excerpt) => excerpt.imageRelPath)
+      .filter((relPath) => this.isExcerptImageReferenced(state, relPath, { excludeDocId: docId }));
     // P1-07: invalidate first, abort running tools, then remove rows. Any
     // in-flight publication is generation-checked and cannot resurrect caches.
     state.renderer.cancelDocumentWork(docId);
@@ -447,10 +464,19 @@ export class PdfPptService implements PdfPptApi {
       return { ok: false, error: `删除文档失败：${errorMessage(error)}` };
     }
     try {
-      fs.rmSync(state.store.resolveAsset(state.store.docDirRel(docId)), {
-        recursive: true,
-        force: true
-      });
+      const docDirAbs = state.store.resolveAsset(state.store.docDirRel(docId));
+      if (referencedImages.length === 0) {
+        fs.rmSync(docDirAbs, { recursive: true, force: true });
+      } else {
+        // D01: keep any file still referenced by another record, and remove
+        // only the unreferenced excerpt images and render caches.
+        for (const entry of fs.readdirSync(docDirAbs, { withFileTypes: true })) {
+          const entryAbs = path.join(docDirAbs, entry.name);
+          const entryRel = `${state.store.docDirRel(docId)}/${entry.name}`;
+          if (!entry.isDirectory() && referencedImages.includes(entryRel)) continue;
+          fs.rmSync(entryAbs, { recursive: true, force: true });
+        }
+      }
     } catch (error) {
       state.deletingDocs.delete(docId);
       state.ctx.log('pdf-delete-cache-cleanup-error', {
@@ -471,7 +497,7 @@ export class PdfPptService implements PdfPptApi {
     state: ServiceState,
     doc: DocumentRecord
   ): Promise<DocumentRecord> {
-    const fingerprint = fileFingerprint(doc.filePath);
+    const fingerprint = state.renderer.sourceFingerprintFor(doc.filePath);
     if (fingerprint === null) {
       throw new Error(`文档原文件不存在或无法读取：${doc.filePath}`);
     }
@@ -510,8 +536,57 @@ export class PdfPptService implements PdfPptApi {
   private snapshotIsCurrent(state: ServiceState, docId: string, sourceVersion: string): boolean {
     if (state.deletingDocs.has(docId)) return false;
     const latest = state.store.getDocument(docId);
-    if (!latest || latest.sourceFingerprint !== fileFingerprint(latest.filePath)) return false;
+    if (!latest) return false;
+    const fingerprint = state.renderer.sourceFingerprintFor(latest.filePath);
+    if (!fingerprint || latest.sourceFingerprint !== fingerprint) return false;
     return state.renderer.sourceVersionForDocument(latest) === sourceVersion;
+  }
+
+  /**
+   * D01: return true when another excerpt (outside the record being removed)
+   * or an existing Practice question still references this exact asset file.
+   */
+  private isExcerptImageReferenced(
+    state: ServiceState,
+    imageRelPath: string,
+    options: { excludeExcerptId?: string; excludeDocId?: string } = {}
+  ): boolean {
+    if (!imageRelPath) return false;
+    for (const excerpt of state.store.listExcerpts()) {
+      if (excerpt.id === options.excludeExcerptId) continue;
+      if (excerpt.docId === options.excludeDocId) continue;
+      if (excerpt.imageRelPath === imageRelPath) return true;
+    }
+    return state.store.listQuestionImageRefs().includes(imageRelPath);
+  }
+
+  private removeExcerptImageIfUnreferenced(
+    state: ServiceState,
+    imageRelPath: string,
+    options: { excludeExcerptId?: string; excludeDocId?: string } = {}
+  ): boolean {
+    if (!imageRelPath) return false;
+    if (this.isExcerptImageReferenced(state, imageRelPath, options)) return false;
+    try {
+      fs.rmSync(state.store.resolveAsset(imageRelPath), { force: true });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private dependencyHintForFailure(text: string): string {
+    const pythonCommand = pythonCommandLabel();
+    if (/cairosvg|pymupdf|fitz|pip/i.test(text)) {
+      return `安装依赖：${pythonCommand} -m pip install pymupdf cairosvg`;
+    }
+    if (/rsvg/i.test(text)) {
+      return `安装依赖：rsvg-convert（或 ${pythonCommand} -m pip install cairosvg）`;
+    }
+    if (/soffice|libreoffice|ppt|pptx/i.test(text)) {
+      return `安装 LibreOffice（soffice）可逐页裁切；或安装 rsvg-convert / ${pythonCommand} -m pip install cairosvg 光栅化文本卡片`;
+    }
+    return `可安装 LibreOffice、poppler，或使用 ${pythonCommand} -m pip install pymupdf cairosvg 后重试`;
   }
 
   /**
@@ -535,6 +610,9 @@ export class PdfPptService implements PdfPptApi {
         sourceVersion?: string;
         pageText?: string;
         engine?: string;
+        canCrop?: boolean;
+        canCropReason?: string;
+        dependencyHint?: string;
       } = {}
     ): DocumentPageRender => ({
       ok: false,
@@ -550,6 +628,9 @@ export class PdfPptService implements PdfPptApi {
       ...(extra.previewOnly ? { previewOnly: true } : {}),
       ...(extra.reloadRequired ? { reloadRequired: true } : {}),
       ...(extra.sourceVersion ? { sourceVersion: extra.sourceVersion } : {}),
+      ...(extra.canCrop !== undefined ? { canCrop: extra.canCrop } : {}),
+      ...(extra.canCropReason ? { canCropReason: extra.canCropReason } : {}),
+      ...(extra.dependencyHint ? { dependencyHint: extra.dependencyHint } : {}),
       error
     });
     if (!state) return failure(0, 'pdf-ppt 插件尚未初始化');
@@ -559,7 +640,7 @@ export class PdfPptService implements PdfPptApi {
     let doc = state.store.getDocument(docId);
     if (!doc) return failure(0, `文档不存在：${docId}`);
     // P05: detect a replaced file at the same path during render as well.
-    const fingerprint = fileFingerprint(doc.filePath);
+    const fingerprint = state.renderer.sourceFingerprintFor(doc.filePath);
     if (fingerprint === null) {
       return failure(doc.pageCount, `文档原文件不存在或已被移动：${doc.filePath}`, {
         previewOnly: doc.previewOnly === true
@@ -577,7 +658,7 @@ export class PdfPptService implements PdfPptApi {
           reloadRequired: true
         });
       }
-      if (fileFingerprint(doc.filePath) !== fingerprint) {
+      if (state.renderer.sourceFingerprintFor(doc.filePath) !== fingerprint) {
         return failure(doc.pageCount, '文件在探测期间发生变化，请重新加载页面后再试', {
           reloadRequired: true,
           previewOnly: doc.previewOnly === true
@@ -637,6 +718,12 @@ export class PdfPptService implements PdfPptApi {
         windowId: scope
       });
       if (!rendered.ok) {
+        const canCropReason = rendered.error ?? '页面渲染失败，暂不可框选';
+        const dependencyHint = /text-card|svg|soffice|libreoffice|rsvg|cairo/i.test(
+          `${canCropReason} ${rendered.engine}`
+        )
+          ? this.dependencyHintForFailure(`${canCropReason} ${rendered.engine}`)
+          : undefined;
         return {
           ok: false,
           docId: doc.id,
@@ -650,6 +737,9 @@ export class PdfPptService implements PdfPptApi {
           ...(rendered.errorKind ? { errorKind: rendered.errorKind } : {}),
           ...(rendered.reloadRequired ? { reloadRequired: true } : {}),
           ...(rendered.sourceVersion ? { sourceVersion: rendered.sourceVersion } : {}),
+          canCrop: false,
+          canCropReason,
+          ...(dependencyHint ? { dependencyHint } : {}),
           ...(doc.previewOnly ? { previewOnly: true } : {}),
           error: rendered.error ?? '页面渲染失败'
         };
@@ -663,7 +753,7 @@ export class PdfPptService implements PdfPptApi {
       if (
         !latestDoc ||
         state.deletingDocs.has(doc.id) ||
-        fileFingerprint(latestDoc.filePath) !== latestDoc.sourceFingerprint ||
+        state.renderer.sourceFingerprintFor(latestDoc.filePath) !== latestDoc.sourceFingerprint ||
         !versionMatches
       ) {
         return failure(rendered.pageCount, '文档版本已在渲染期间发生变化，请重新加载页面后再试', {
@@ -674,6 +764,18 @@ export class PdfPptService implements PdfPptApi {
       }
       // P2-06: only a successful, current page may advance reading position.
       state.store.touchLastPage(doc.id, pageNumber);
+      const derivedCanCrop = Boolean(
+        rendered.imageRelPath && !/text-card|svg/i.test(rendered.engine)
+      );
+      const canCrop = rendered.canCrop ?? derivedCanCrop;
+      const canCropReason =
+        rendered.canCropReason ??
+        (canCrop
+          ? undefined
+          : '当前页只有文本卡片 SVG（缺少 LibreOffice / SVG 光栅化工具），无法框选裁切');
+      const dependencyHint =
+        rendered.dependencyHint ??
+        (canCrop ? undefined : this.dependencyHintForFailure(canCropReason ?? ''));
       return {
         ok: true,
         docId: doc.id,
@@ -687,6 +789,9 @@ export class PdfPptService implements PdfPptApi {
         pageText: rendered.pageText,
         engine: rendered.engine,
         ...(rendered.sourceVersion ? { sourceVersion: rendered.sourceVersion } : {}),
+        canCrop,
+        ...(canCropReason ? { canCropReason } : {}),
+        ...(dependencyHint ? { dependencyHint } : {}),
         ...(doc.previewOnly ? { previewOnly: true } : {})
       };
     } catch (error) {
@@ -921,12 +1026,95 @@ export class PdfPptService implements PdfPptApi {
     if (!stored) return { ok: false, error: `摘录不存在：${excerptId}` };
     state.store.deleteExcerpt(excerptId);
     state.store.touchDocument(stored.docId);
-    try {
-      fs.rmSync(state.store.resolveAsset(stored.imageRelPath), { force: true });
-    } catch {
-      // ignore missing file cleanup errors
-    }
+    this.removeExcerptImageIfUnreferenced(state, stored.imageRelPath);
     return { ok: true };
+  }
+
+  /**
+   * D02: narrow excerpt→Practice V3 conversion. Reads the saved excerpt image
+   * from the private PDF store, independently uploads it to the V3 asset store
+   * and saves a V3 question via `uploadImage` + `saveQuestions`.
+   */
+  async promoteExcerptToPracticeV3(excerptId: string): Promise<PromoteExcerptToPracticeV3Result> {
+    const state = this.state;
+    if (!state) return { ok: false, error: 'pdf-ppt 插件尚未初始化' };
+    if (state.disposed) return { ok: false, error: 'pdf-ppt 插件正在关闭，已拒绝转错题' };
+    if (typeof excerptId !== 'string' || !PdfPptStore.isValidId(excerptId)) {
+      return { ok: false, error: `摘录不存在：${String(excerptId)}` };
+    }
+    const stored = state.store.getExcerpt(excerptId);
+    if (!stored) return { ok: false, error: `摘录不存在：${excerptId}` };
+    const doc = state.store.getDocument(stored.docId);
+    if (!doc) return { ok: false, error: `摘录所属文档不存在：${stored.docId}` };
+    const practice = state.practiceV3 ?? this.practiceV3Service ?? getActivePracticeV3Service();
+    if (!practice) return { ok: false, error: 'Practice V3 尚未初始化，无法转错题' };
+    let imageBytes: Buffer;
+    try {
+      imageBytes = readBoundedFileSync(state.store.resolveAsset(stored.imageRelPath), {
+        maxBytes: MAX_PNG_FILE_BYTES
+      }).data;
+    } catch (error) {
+      return {
+        ok: false,
+        error: `读取摘录题图失败（${stored.imageRelPath}）：${errorMessage(error)}`
+      };
+    }
+    try {
+      const asset = practice.uploadImage({
+        bytes: imageBytes,
+        mimeType: 'image/png',
+        filename: `${stored.id}.png`
+      });
+      const note = stored.note.trim();
+      const quote = stored.quoteText.trim();
+      const stem = note
+        ? `【文档摘录 P.${stored.page}】${note}${quote ? `\n${quote}` : ''}`
+        : quote
+          ? `【文档摘录 P.${stored.page}】${quote}`
+          : `【文档摘录 P.${stored.page}】《${doc.title}》第 ${stored.page} 页重点`;
+      const saved = practice.saveQuestions({
+        operationId: `pdf-excerpt-v3-${stored.id}`,
+        questions: [
+          {
+            subject: stored.subject || doc.subject || '未分类',
+            type: 'essay',
+            stem,
+            answer: '待补充参考答案',
+            analysis: '',
+            chapter: doc.title,
+            source: 'pdf-excerpt',
+            sourceAnchor: {
+              kind: 'pdf_excerpt',
+              refId: stored.id,
+              label: `${doc.title} P.${stored.page}`,
+              page: stored.page,
+              docId: doc.id,
+              bbox: stored.bbox
+            },
+            images: [asset.relPath],
+            status: 'pending'
+          }
+        ]
+      });
+      const item = saved.items[0];
+      const questionId = item?.id ?? null;
+      if (!questionId || item?.action === 'error') {
+        return {
+          ok: false,
+          error: item?.issues?.[0] ?? 'Practice V3 未返回题号，转错题失败'
+        };
+      }
+      return {
+        ok: true,
+        questionId,
+        ...(item?.action === 'duplicate' ? { duplicate: true } : {})
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        error: `转错题失败：${practiceV3ErrorMessage(error)}`
+      };
+    }
   }
 
   async promoteToDistillTask(

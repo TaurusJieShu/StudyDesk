@@ -122,7 +122,7 @@ export interface PracticeV3BlackboardViewProps {
   onSelectBatch?: (batchId: string) => void | Promise<void>;
   onPracticeBatch: (batchId: string) => void | Promise<void>;
   onResolveCards: (cardIds: string[]) => void | Promise<void>;
-  onClearResolved: (batchId: string) => void | Promise<void>;
+  onClearResolved: (batchId: string, expectedVersion?: number) => void | Promise<void>;
   onCreateBatch: (
     input: CreateBlackboardBatchInput
   ) => Promise<string | null> | string | null | void;
@@ -344,7 +344,7 @@ export function PracticeV3BlackboardView(props: PracticeV3BlackboardViewProps): 
                     type="button"
                     className="pv3-btn"
                     disabled={busy || resolvedCount === 0}
-                    onClick={() => void onClearResolved(activeBatch.id)}
+                    onClick={() => void onClearResolved(activeBatch.id, activeBatch.version)}
                   >
                     <PracticeV3EraserIcon />
                     清空已解决（{resolvedCount}）
@@ -436,8 +436,16 @@ export function PracticeV3BlackboardView(props: PracticeV3BlackboardViewProps): 
                           ），当前题面为版本 {question.contentRevision}
                         </p>
                       ) : null}
-                      <PracticeV3Images images={question.images} label="题目配图" />
-                      <PracticeV3Images images={attempt?.answerImages ?? []} label="手写图" />
+                      <PracticeV3Images
+                        images={question.images}
+                        label="题目配图"
+                        resetKey={card.id}
+                      />
+                      <PracticeV3Images
+                        images={attempt?.answerImages ?? []}
+                        label="手写图"
+                        resetKey={card.id}
+                      />
 
                       {isChoice ? (
                         <ul className="pv3-board-options" aria-label="选项">

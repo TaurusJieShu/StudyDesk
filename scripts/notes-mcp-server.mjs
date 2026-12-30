@@ -12,6 +12,7 @@ import readline from 'node:readline';
 import { pathToFileURL, URLSearchParams } from 'node:url';
 import {
   renderStudyDeskGuideMarkdown,
+  STUDYDESK_SERVER_VERSION,
   STUDYDESK_CORE_TOOL_NAMES,
   STUDYDESK_GUIDE_URI,
   STUDYDESK_MCP_PROFILE,
@@ -19,6 +20,12 @@ import {
   TOOL_ANNOTATIONS,
   VIDEO_NOTES_URI
 } from './mcp-guide.mjs';
+import {
+  VIDEO_DISTILL_TOOLS,
+  createVideoDistillMcpTools,
+  isVideoDistillMcpTool,
+  validateTaskId
+} from './video-mcp-tools.mjs';
 import {
   FRAME_FEEDBACK_TOOL_NAMES,
   createVpmPackTools,
@@ -197,13 +204,19 @@ const videoNotesResources = ['SKILL.md', 'references/tools.md', 'references/note
   })
 );
 
-export const STUDYDESK_MCP_INSTRUCTIONS = `StudyDesk MCP：既是「已捕获素材」的 VPM 契约兼容 pack provider，也是 StudyDesk 成品笔记写回接口。
+export const STUDYDESK_MCP_INSTRUCTIONS = `StudyDesk MCP：既是「已捕获素材」的 VPM 契约兼容 pack provider，也是单视频蒸馏任务、成品笔记写回与状态诊断接口。
 
-一、VPM 兼容 pack 工具（${VPM_PACK_TOOL_NAMES.join(', ')}）
+一、单视频全自动蒸馏（get_app_status, start_video_distill, get_task, retry_task, cancel_task, read_note）
+- 工作流：先 get_app_status 检查版本/能力/依赖；用公开 http/https 单视频链接或案头网页视频 ID 调 start_video_distill；按 outcome 分流，再轮询 get_task；ready 后若有待转写/失败音频段，只调一次 retry_task(mode="asr")；随后核对同一 task/pack 的 manifest、覆盖、全量转录与原图，write_note 写一篇成品，read_note 复核落盘正文，最后 mark_task_distilled。确需停止才 cancel_task，保留已落盘素材。
+- 启动只接受公开单视频或案头可见网页视频，不读 cookie、不自动截图、不建整片队列；明确不提供 prepare_video / prepare_videos / get_job / get_queue / cancel_job / list_jobs / analyze_pages / list_videos。
+- read_note 只读 Vault 托管成品 notes/...md，rel_path 取 list_notes.notes[].relPath 或 write_note.path；按 Unicode 码点分页，offset 从 0 开始、limit 1–65536，正文含 frontmatter。旧版 App 无新路由时返回 FEATURE_ROUTE_UNAVAILABLE；401 提示重新配对，拒连 APP_UNREACHABLE，超时 REQUEST_TIMEOUT。
+- get_app_status 在响应中追加 mcp_version、version_match、compatible、missing_capabilities；依赖缺失仍成功返回诊断，can_start=false 只影响新下载，不影响读稿与复用。
+
+二、VPM 兼容 pack 工具（${VPM_PACK_TOOL_NAMES.join(', ')}）
 - pack 是 32 位小写十六进制 ID；list_packs（目录摘要，不返回 foreground_note 正文）→ get_manifest(pack)（该课完整清单 + 该课 foreground_note）→ list_scenes → get_transcript 全量分页（offset=0, limit=200，直到 next_offset=null）→ get_frame_at/get_frames/get_frame_region 真实看图 → record_evidence → report_issue。
 - get_transcript 的 segment_refs.index 是全局 0 基 index，分页/筛选不重新编号；segment_id 是内容寻址的不可变稳定标识（由卡片/时间/文本哈希生成，前插新句不会漂移），不用作位置序号；返回 transcript_version/cursor，翻页回传 cursor，若中途补录重排会返回 stale_cursor=true，此时请从 offset=0 重读；timing="chunk" 是块级区间，不是逐句精确时刻；time_estimated=true 表示该句时间字段缺失、起始秒为估计；不支持 max_chars。
 - get_frame_at/get_frames/get_frame_region 会返回原生 image/jpeg 或 image/png 内容（不是只有路径）；必须真实查看图片。同一时刻有多张采样帧平局（ties/candidate_card_ids）时，用 card_id 或 scene_index 分别取回。
-- 蒸馏看图时可顺手用 mark_frame_feedback 批量标记冗余帧（unnecessary，如纯人脸/仅滚动字幕/重复帧/糊帧）或有用关键帧（useful），可选白名单 reason 与 duplicate_of；get_frame_feedback(pack) 只读回读 summary/items。两者仅在 frameFeedbackEnabled 开启时出现在 tools/list（默认 46 个核心工具，开启后 48 个）；关闭时直接调用返回 enabled:false + hint 且不碰 feedback.sqlite；仅写入本机样本库、绝不删除原帧、绝不覆盖人类标注，演示模式下不落盘。
+- 蒸馏看图时可顺手用 mark_frame_feedback 批量标记冗余帧（unnecessary，如纯人脸/仅滚动字幕/重复帧/糊帧）或有用关键帧（useful），可选白名单 reason 与 duplicate_of；get_frame_feedback(pack) 只读回读 summary/items。两者仅在 frameFeedbackEnabled 开启时出现在 tools/list（默认 52 个核心工具，开启后 54 个）；关闭时直接调用返回 enabled:false + hint 且不碰 feedback.sqlite；仅写入本机样本库、绝不删除原帧、绝不覆盖人类标注，演示模式下不落盘。
 - 客户端只显示元数据时，可在运行 StudyDesk 的机器上用 node /路径/scripts/mcp.mjs --read-artifact <artifact.id> <artifact.sha256>（无宿主 Node 的打包版用 StudyDesk 可执行文件并设 ELECTRON_RUN_AS_NODE=1）把图片写入临时文件再打开查看。具体步骤见 studydesk://guide。没有实际看图时把画面依据留为待核查。
 - record_evidence 的 assessment=visual_supported 会校验图片真实 sampled_t 落在声明 [start,end] 内（±0.5s），否则拒绝；请降级 unverified / 改范围 / 用 missing_context 报缺口。
 - StudyDesk 只有用户按 S 框选的采样帧与最近音频窗口：manifest 的 coverage 与 limitations 如实说明未采样区间、未捕获音频区间、转录来源与缺口。先读 manifest，再决定哪些能证实、哪些标 [待证] 或 report_issue；不要写假装覆盖完整的笔记。
@@ -211,35 +224,40 @@ export const STUDYDESK_MCP_INSTRUCTIONS = `StudyDesk MCP：既是「已捕获素
 - export_review_bundle 默认不含用户私密随堂稿（foreground_note 正文不会进 manifest.json 或 transcript.txt）；只有用户明确同意时才传 include_foreground_note=true，包内会标注含私密原文。
 - 单点证据请省略 end（不要传 start=end，会被拒：有 end 时必须 start < end）；缺口类 issue（missing_context）请把 start/end 设为可引用证据所在的区间，并在 details 中写明实际缺失区间。旁白与画面/转录冲突时判 conflict 留 open issue，不越权二选一。
 
-二、明确不提供（VPM 备料平面，勿尝试）
-${VPM_UNAVAILABLE_TOOLS.join(', ')}；也没有 list_videos 工具。StudyDesk 不持有原视频文件，不备料、不下载视频、不跑整片队列。
+三、明确不提供（VPM 备料平面，勿尝试）
+${VPM_UNAVAILABLE_TOOLS.join(', ')}；也没有 list_videos 工具，也没有 delete_task。StudyDesk 只为用户明确给出的单条公开视频启动受限蒸馏，不提供批量任务、抽屉式全库删除或任意 Vault 文件读写。
 
-三、本地知识库检索（${KB_TOOL_NAMES.join(', ')}）
+四、本地知识库检索（${KB_TOOL_NAMES.join(', ')}）
 - search_knowledge_base 由 SQLite FTS5 + 中文 bigram/trigram 分词驱动（ASCII 按词元，可选向量混合召回，FTS5 不可用时回退关键词扫描）；检索跨课程 Vault 成品笔记、每节课前台 Markdown 笔记、课程转录与 PDF/PPT 摘录。返回 160 字片段与来源路径，PDF/PPT 摘录命中带 docId/page、转写/摘录带 anchorSeconds、matchedTerms 列出实际命中词。它用于回忆/引用，不能替代 pack 内证据核对。
 
-四、课程覆盖缺口分析（get_task_coverage）
+五、课程覆盖缺口分析（get_task_coverage）
 - get_task_coverage(task_id) 返回音频 coveredRanges、audioUncoveredRanges（含短缺口）、coveragePercent（总时长未知时为 null）、gaps 和 suggestedRanges（达到补录阈值的缺口及回跳建议）。转录缺口另查 get_manifest 的 coverage.transcript.missing_ranges。
 
-五、Obsidian 原生闪卡 + FSRS-4.5 复习引擎（get_flashcards_summary, list_due_flashcards, export_anki_tsv）
+六、Obsidian 原生闪卡 + FSRS-4.5 复习引擎（get_flashcards_summary, list_due_flashcards, export_anki_tsv）
 - 闪卡内容以 Vault Markdown 为唯一事实源（front :: back、双向 front ::: back、多行问答块、==cloze==），FSRS-4.5 调度状态在 sidecar SQLite。
 - get_flashcards_summary(sync?)：读取 Vault 闪卡总览与各牌组到期计数；sync=true 时先 POST /api/flashcards/sync 再 GET /api/flashcards/summary。
 - list_due_flashcards(deck?, limit?, include_new?, sync?)：列出当前到期可抽查的闪卡（含 front/back/sourceRelPath/sourceLine/anchorSeconds），适合直接做费曼抽查/苏格拉底式提问。
 - export_anki_tsv(deck?, include_source_anchor?)：返回可直接导入 Anki 的标准 TSV 文本与卡片数（默认在标签列附带来源路径/行号/time anchor）。
 - 新路由在精简演示服务器（--demo）或旧版后端返回 404 时，新工具会返回 {ok:false,status:404,code:"FEATURE_ROUTE_UNAVAILABLE",error} 的结构化错误，不会让 MCP stdio 进程崩溃。
 
-六、StudyDesk 成品笔记写回与任务协作（read_session_material, write_note, write_note_asset, list_notes, export_material_pack, list_distill_tasks, mark_task_distilled）
+七、StudyDesk 成品笔记写回与任务协作（read_session_material, write_note, write_note_asset, list_notes, export_material_pack, list_distill_tasks, mark_task_distilled）
 - 先通过 resources/read 加载 StudyDesk 随附的 video-notes 技能（${VIDEO_NOTES_URI}SKILL.md）及其 references。每讲写一篇可直接学习的 Markdown，按内容选择结构，证据留后台。影响理解的冲突、缺口与不确定性在相关内容旁如实说明。
 - 已指定任务或 pack 时，用 list_distill_tasks 按 taskId / packId 和 status=ready_for_agent 核对，找不到时请用户确认。只读取该 pack，再用 write_note(taskId, packId, subject, course, lesson, body) 写回一篇。成功后用相同 taskId 和 packId 调用 mark_task_distilled。相同正文重试返回原路径；只传 packId 时优先唯一就绪任务，也可重试唯一已完成任务。
 - export_material_pack 支持 pack_id / course_url 精准导出单个讲次；同一学习日有多门不同课程且未指明课程范围时会拒绝并返回当日课程列表（含 pack_id），需按返回选择，或显式传 include_all_day=true 才导出整日。默认不写入用户私密随堂笔记 foreground_note（session.json 与 transcript.md 均不含）；仅当用户明确同意时传 include_foreground_note=true。
 - MCP 服务由 scripts/mcp.mjs 启动，自动读取本机 config.json 的 receiverUrl/receiverToken，无需把 token 写进 MCP 配置。
 
-七、Agent 工作流指南资源与工具注解
+八、Agent 工作流指南资源与工具注解
 - resources/list 暴露 ${STUDYDESK_GUIDE_URI}，resources/read 返回 Markdown 指南（工具发现方式、证据流程、幂等重试、Vault 纯净与隐私边界）；开始工作前先读该指南。
 - tools/list 里每个工具都带 annotations（readOnlyHint / idempotentHint / destructiveHint / openWorldHint），先读注解判断只读、幂等与破坏性再调用。
 
 ${PRACTICE_MCP_GUIDE_SECTION}
 
-${DESK_MCP_GUIDE_SECTION}`;
+${DESK_MCP_GUIDE_SECTION}
+
+九、单视频链接全自动蒸馏工作流
+- 读 tools/list 与 get_app_status；用 start_video_distill({url} 或 {desk_item_id}) 启动/复用；2 秒后 get_task 轮询，长任务 5–10 秒；ready 且有 pending_audio_chunks/failed_audio_chunks 时只重试一次 retry_task(mode="asr")。
+- 核对同一 task/pack：get_manifest、get_task_coverage、get_transcript 全量分页、list_scenes 与 get_frames 原图；写 write_note 后用 read_note 分页复核，再 mark_task_distilled。任务失败或材料缺口如实报告，不无限收费重试、不静默重下。
+- 完整步骤与边界见 ${STUDYDESK_GUIDE_URI}。`;
 
 export function createNoteTools({
   apiUrl,
@@ -445,7 +463,13 @@ export function createNoteTools({
             enum: ['other', 'preview', 'review'],
             description: '默认 other；preview/review 为旧客户端保留，不用于待蒸馏任务'
           },
-          taskId: { type: 'string', minLength: 1, description: '待蒸馏任务 ID' },
+          taskId: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 128,
+            pattern: '^[A-Za-z0-9_-]{1,128}$',
+            description: '待蒸馏任务 ID（1–128 位字母、数字、下划线或短横线）'
+          },
           packId: { type: 'string', minLength: 1, description: '与 taskId 一起传入，核对素材归属' },
           body: { type: 'string', minLength: 1, description: '自由形式的 Markdown 正文' },
           strictLint: {
@@ -553,7 +577,13 @@ export function createNoteTools({
       inputSchema: {
         type: 'object',
         properties: {
-          taskId: { type: 'string', minLength: 1, description: '精确筛选一个任务 ID' },
+          taskId: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 128,
+            pattern: '^[A-Za-z0-9_-]{1,128}$',
+            description: '精确筛选一个任务 ID（1–128 位字母、数字、下划线或短横线）'
+          },
           packId: { type: 'string', minLength: 1, description: '精确筛选所属 pack ID' },
           status: {
             type: 'string',
@@ -584,7 +614,13 @@ export function createNoteTools({
       inputSchema: {
         type: 'object',
         properties: {
-          taskId: { type: 'string', minLength: 1, description: 'list_distill_tasks 返回的任务 id' },
+          taskId: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 128,
+            pattern: '^[A-Za-z0-9_-]{1,128}$',
+            description: 'list_distill_tasks 返回的任务 id（1–128 位字母、数字、下划线或短横线）'
+          },
           packId: { type: 'string', minLength: 1, description: '任务所属 pack ID' },
           note_path: {
             type: 'string',
@@ -605,7 +641,9 @@ export function createNoteTools({
           task_id: {
             type: 'string',
             minLength: 1,
-            description: 'list_distill_tasks 返回的任务 id'
+            maxLength: 128,
+            pattern: '^[A-Za-z0-9_-]{1,128}$',
+            description: 'list_distill_tasks 返回的任务 id（1–128 位字母、数字、下划线或短横线）'
           }
         },
         required: ['task_id'],
@@ -742,6 +780,7 @@ export function createNoteTools({
         for (const key of ['taskId', 'packId']) {
           if (Object.hasOwn(args, key) && !filters.has(key)) throw new Error(`${key} 不能为空`);
         }
+        if (filters.has('taskId')) validateTaskId(filters.get('taskId'));
         const receiverFilters = new URLSearchParams(filters);
         receiverFilters.delete('taskId');
         data = await request(
@@ -760,6 +799,7 @@ export function createNoteTools({
         const wantedPack = typeof args.packId === 'string' ? args.packId.trim() : '';
         if (Object.hasOwn(args, 'taskId') && !taskId) throw new Error('taskId 不能为空');
         if (Object.hasOwn(args, 'packId') && !wantedPack) throw new Error('packId 不能为空');
+        if (taskId) validateTaskId(taskId, 'taskId');
         if (!taskId && wantedPack) {
           const listed = await request('GET', '/api/tasks');
           const tasks = Array.isArray(listed.tasks) ? listed.tasks : [];
@@ -808,8 +848,10 @@ export function createNoteTools({
         };
         data = await request('PATCH', `/api/tasks/${encodeURIComponent(taskId)}`, patch);
       } else if (name === 'get_task_coverage') {
-        const taskId = typeof args.task_id === 'string' ? args.task_id.trim() : '';
-        if (!taskId) throw new Error('get_task_coverage 需要非空的 task_id');
+        const taskId = validateTaskId(
+          typeof args.task_id === 'string' ? args.task_id.trim() : '',
+          'get_task_coverage 的 task_id'
+        );
         const route = `/api/tasks/${encodeURIComponent(taskId)}/coverage`;
         const payload = await featureRequest('GET', route, undefined, '课程覆盖缺口分析');
         const report =
@@ -946,6 +988,7 @@ export function createNoteTools({
         throw new Error(
           `未知工具：${name}。本服务不提供 ${VPM_UNAVAILABLE_TOOLS.join(', ')}，也没有 list_videos；可用工具：${[
             ...tools.map((tool) => tool.name),
+            ...VIDEO_DISTILL_TOOLS.map((tool) => tool.name),
             ...VPM_PACK_TOOL_NAMES,
             ...KB_TOOL_NAMES
           ].join(', ')}`
@@ -988,18 +1031,31 @@ export function createNoteTools({
   }
 
   const vpm = createVpmPackTools({ apiUrl, token, fetchImpl });
+  const video = createVideoDistillMcpTools({
+    apiUrl,
+    token,
+    fetchImpl,
+    serverVersion: STUDYDESK_SERVER_VERSION
+  });
   const vpmNames = new Set(vpm.tools.map((tool) => tool.name));
   const noteCallTool = callTool;
   const textResult = (data) => ({
     content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
     structuredContent: data
   });
-  const allTools = [...tools, ...vpm.tools, ...PRACTICE_MCP_TOOLS, ...DESK_MCP_TOOLS].map(
-    (tool) => ({
-      ...tool,
-      annotations: tool.annotations ?? TOOL_ANNOTATIONS[tool.name]
-    })
-  );
+  const allTools = [
+    ...tools,
+    ...vpm.tools,
+    // Keep the public order stable: the six Issue #23 tools follow the
+    // existing VPM surface and precede practice/desk, so the catalog is
+    // append-only for established clients.
+    ...VIDEO_DISTILL_TOOLS,
+    ...PRACTICE_MCP_TOOLS,
+    ...DESK_MCP_TOOLS
+  ].map((tool) => ({
+    ...tool,
+    annotations: tool.annotations ?? TOOL_ANNOTATIONS[tool.name]
+  }));
   const frameFeedbackToolSet = new Set(FRAME_FEEDBACK_TOOL_NAMES);
   const visibleTools = () =>
     isFrameFeedbackEnabled()
@@ -1034,6 +1090,7 @@ export function createNoteTools({
       if (frameFeedbackToolSet.has(name) && !isFrameFeedbackEnabled()) {
         return disabledFrameFeedbackResult(name, args);
       }
+      if (isVideoDistillMcpTool(name)) return video.callTool(name, args);
       if (vpmNames.has(name)) return vpm.callTool(name, args);
       if (isDeskMcpTool(name)) return handleDeskMcpTool(name, args, { requestJson: request });
       if (isPracticeMcpTool(name)) {
@@ -1054,7 +1111,7 @@ export async function handleRequest(message, tools) {
     return reply({
       protocolVersion: params?.protocolVersion ?? '2024-11-05',
       capabilities: { tools: {}, resources: {} },
-      serverInfo: { name: 'studydesk-notes', version: '0.7.9' },
+      serverInfo: { name: 'studydesk-notes', version: STUDYDESK_SERVER_VERSION },
       ...(tools.instructions ? { instructions: tools.instructions } : {})
     });
   }
@@ -1102,9 +1159,11 @@ export async function handleRequest(message, tools) {
           text: renderStudyDeskGuideMarkdown(
             typeof tools.isFrameFeedbackEnabled === 'function'
               ? {
-                  availableTools: tools.isFrameFeedbackEnabled()
-                    ? STUDYDESK_TOOL_NAMES
-                    : STUDYDESK_CORE_TOOL_NAMES
+                  availableTools: Array.isArray(tools.tools)
+                    ? tools.tools.map((tool) => tool?.name).filter(Boolean)
+                    : tools.isFrameFeedbackEnabled()
+                      ? STUDYDESK_TOOL_NAMES
+                      : STUDYDESK_CORE_TOOL_NAMES
                 }
               : {}
           )

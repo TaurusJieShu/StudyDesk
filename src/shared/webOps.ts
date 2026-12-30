@@ -64,6 +64,8 @@ export interface WebAutoCaptureState {
   poolSize?: number;
   /** Item 284: one-for-one automatic replacements committed so far. */
   replacedFrames?: number;
+  /** True only when this session's frames go through the bounded pool. */
+  poolActive?: boolean;
   observedDurationSeconds?: number | null;
   contentProfile?: string;
   mediaKey?: string | null;

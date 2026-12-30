@@ -2,13 +2,26 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   VaultChangedEvent,
   VaultDocument,
+  VaultSaveDocumentResult,
   VaultWorkspaceApi,
   VaultPropertyPatchOp
 } from '../../../../shared/vaultWorkspace';
 import { VaultSaveQueue } from './vaultSaveQueue';
+import { isVaultCopyCloseEligible } from './vaultCopyRecovery';
 import {
+  consumeVaultFlashcardChanges,
+  consumeVaultFlashcardFullSync,
+  createVaultFlashcardSyncState,
   createVaultTabsState,
+  listVaultFlashcardChanges,
+  markVaultFlashcardFullSyncNeeded,
+  planVaultTabClose,
+  planTrashedTabs,
+  recordVaultFlashcardChange,
+  resolveMissingRestoreOutcome,
   vaultTabsReducer,
+  type VaultFlashcardChange,
+  type VaultFlashcardSyncState,
   type VaultTabsAction,
   type VaultTabsState,
   type VaultViewMode
@@ -57,13 +70,37 @@ export function useVaultWorkspaceHost(options: {
   const documentsRef = useRef<Record<string, VaultDocument | undefined>>({});
   const epochsRef = useRef<Record<string, number>>({});
   const saveStatusRef = useRef<Record<string, string>>({});
+  const failureRef = useRef<Record<string, Extract<VaultSaveDocumentResult, { ok: false }>>>({});
+  const copySnapshotRef = useRef<{
+    tabId: string;
+    body: string;
+    contentEpoch: number;
+    draftRevision: number;
+    failedContentEpoch: number | null;
+    failureCode: string;
+    failureError: string;
+    failureGeneration: number;
+  } | null>(null);
   const composingRef = useRef<Set<string>>(new Set());
   const externalNoticeShaRef = useRef<Record<string, string>>({});
   const recentWritesRef = useRef<Map<string, number>>(new Map());
+  const recentWriteOpIdsRef = useRef<Map<string, number>>(new Map());
+  const flashcardSyncRef = useRef<VaultFlashcardSyncState>(createVaultFlashcardSyncState());
+  const prevVaultPathRef = useRef<string>(options.vaultPath);
   const pendingNavigationRef = useRef<Array<() => void>>([]);
   const loadingPathsRef = useRef<Set<string>>(new Set());
   const [assetVersion, setAssetVersion] = useState(0);
   const assetVersionRef = useRef(0);
+
+  useEffect(() => {
+    if (prevVaultPathRef.current === options.vaultPath) return;
+    prevVaultPathRef.current = options.vaultPath;
+    recentWriteOpIdsRef.current.clear();
+    flashcardSyncRef.current = createVaultFlashcardSyncState({
+      nextRevision: flashcardSyncRef.current.nextRevision,
+      externalEpoch: flashcardSyncRef.current.externalEpoch + 1
+    });
+  }, [options.vaultPath]);
 
   const queueRef = useRef<VaultSaveQueue | null>(null);
   const applyAction = useCallback(
@@ -77,9 +114,24 @@ export function useVaultWorkspaceHost(options: {
           ? { ...action, protectedTabIds }
           : action;
       stateRef.current = vaultTabsReducer(previous, adjusted);
+      if (copySnapshotRef.current) {
+        const expected = copySnapshotRef.current;
+        const tabId = expected.tabId;
+        const tab = stateRef.current.tabs.find((item) => item.tabId === tabId);
+        if (
+          !tab ||
+          tab.body !== expected.body ||
+          tab.contentEpoch !== expected.contentEpoch ||
+          tab.draftRevision !== expected.draftRevision ||
+          tab.conflict?.code !== expected.failureCode ||
+          tab.conflict.error !== expected.failureError
+        )
+          copySnapshotRef.current = null;
+      }
       for (const tab of previous.tabs) {
         if (stateRef.current.tabs.some((item) => item.tabId === tab.tabId)) continue;
         queueRef.current?.remove(tab.tabId);
+        delete failureRef.current[tab.tabId];
         delete documentsRef.current[tab.tabId];
         delete epochsRef.current[tab.tabId];
         delete saveStatusRef.current[tab.tabId];
@@ -97,10 +149,29 @@ export function useVaultWorkspaceHost(options: {
       save: async (req) => {
         const api = getVaultWorkspaceApi();
         if (!api) return { ok: false, code: 'error', error: '当前环境未接入笔记库工作区' };
-        return api.saveDocument(req);
+        const now = Date.now();
+        for (const [opId, ts] of recentWriteOpIdsRef.current) {
+          if (now - ts > 30_000) recentWriteOpIdsRef.current.delete(opId);
+        }
+        if (req.opId) recentWriteOpIdsRef.current.set(req.opId, now);
+        try {
+          const result = await api.saveDocument(req);
+          if (!result.ok && req.opId) recentWriteOpIdsRef.current.delete(req.opId);
+          return result;
+        } catch (error) {
+          if (req.opId) recentWriteOpIdsRef.current.delete(req.opId);
+          throw error;
+        }
       },
       onSaved: (commit, result) => {
+        if (!result.unchanged) {
+          flashcardSyncRef.current = recordVaultFlashcardChange(
+            flashcardSyncRef.current,
+            commit.relPath
+          );
+        }
         if (epochsRef.current[commit.tabId] !== commit.epoch) return;
+        delete failureRef.current[commit.tabId];
         const tab = stateRef.current.tabs.find((t) => t.tabId === commit.tabId);
         const now = Date.now();
         if (result.opId)
@@ -143,10 +214,12 @@ export function useVaultWorkspaceHost(options: {
       },
       onPaused: (commit, result) => {
         if (epochsRef.current[commit.tabId] !== commit.epoch) return;
+        failureRef.current[commit.tabId] = result;
         if (result.code === 'conflict') {
           applyAction({ type: 'markTabConflict', tabId: commit.tabId, conflictPayload: result });
           saveStatusRef.current[commit.tabId] = '保存冲突';
         } else {
+          applyAction({ type: 'markTabFailure', tabId: commit.tabId, failure: result });
           saveStatusRef.current[commit.tabId] =
             result.code === 'locked' ? '只读锁定' : `保存失败：${result.error}`;
           onToastRef.current?.('error', `保存失败：${result.error}`);
@@ -158,6 +231,11 @@ export function useVaultWorkspaceHost(options: {
   }, [applyAction, rerender]);
 
   const updateDocumentMeta = useCallback((tabId: string, doc: VaultDocument) => {
+    const snapshot = copySnapshotRef.current;
+    if (snapshot?.tabId === tabId && snapshot.failedContentEpoch !== null) {
+      const tab = stateRef.current.tabs.find((item) => item.tabId === tabId);
+      if (tab && tab.contentEpoch !== snapshot.contentEpoch) copySnapshotRef.current = null;
+    }
     documentsRef.current[tabId] = doc;
     const nextVersion = Math.max(assetVersionRef.current, doc.assetVersion);
     if (nextVersion !== assetVersionRef.current) {
@@ -165,6 +243,13 @@ export function useVaultWorkspaceHost(options: {
       setAssetVersion(nextVersion);
     }
   }, []);
+
+  const bumpContentEpoch = useCallback(
+    (tabId: string) => {
+      applyAction({ type: 'markTabContentEpoch', tabId });
+    },
+    [applyAction]
+  );
 
   const loadDocumentIntoTab = useCallback(
     async (tabId: string, relPath: string, provided?: VaultDocument): Promise<boolean> => {
@@ -176,6 +261,14 @@ export function useVaultWorkspaceHost(options: {
         if (!res.ok) {
           if (res.code === 'missing') {
             applyAction({ type: 'markTabMissing', relPath });
+            failureRef.current[tabId] = {
+              ok: false,
+              code: 'missing',
+              error: '笔记文件已移除或移动'
+            };
+            const tab = stateRef.current.tabs.find((t) => t.tabId === tabId);
+            if (tab?.dirty) getQueue().pauseMissing(tabId, '笔记文件已移除或移动');
+            else getQueue().remove(tabId);
             onToastRef.current?.('error', `笔记不存在或已被移动：${relPath}`);
           } else {
             onToastRef.current?.('error', `读取笔记失败：${res.error}`);
@@ -186,8 +279,10 @@ export function useVaultWorkspaceHost(options: {
       }
       const tab = stateRef.current.tabs.find((t) => t.tabId === tabId);
       if (!tab) return false;
+      if (copySnapshotRef.current?.tabId === tabId) copySnapshotRef.current = null;
       updateDocumentMeta(tabId, doc);
       applyAction({ type: 'updateTabDraft', tabId, body: doc.body });
+      bumpContentEpoch(tabId);
       applyAction({
         type: 'markTabSaved',
         tabId,
@@ -203,10 +298,12 @@ export function useVaultWorkspaceHost(options: {
         sha256: doc.sha256
       });
       saveStatusRef.current[tabId] = '已加载';
+      delete failureRef.current[tabId];
+      getQueue().acceptDiskRevision(tabId, doc.body, doc.sha256);
       rerender();
       return true;
     },
-    [applyAction, getQueue, rerender, updateDocumentMeta]
+    [applyAction, bumpContentEpoch, getQueue, rerender, updateDocumentMeta]
   );
 
   const openDocument = useCallback(
@@ -309,20 +406,232 @@ export function useVaultWorkspaceHost(options: {
       const tab = stateRef.current.tabs.find((t) => t.tabId === tabId);
       if (!tab) return;
       const queue = getQueue();
-      {
-        const ok = await queue.flushTab(tabId);
-        if (!ok) {
+      if (!queue.entrySnapshot(tabId)) {
+        // V03: a restored/clean tab may have no queue entry; the reducer is the
+        // only authority for whether an ordinary close is allowed.
+        const planned = planVaultTabClose(stateRef.current, tabId);
+        if (!planned.closed) {
           onToastRef.current?.('info', '笔记有未保存更改，请先保存或解决冲突后再关闭标签');
           return;
         }
+        queue.remove(tabId);
+        delete failureRef.current[tabId];
+        delete documentsRef.current[tabId];
+        delete saveStatusRef.current[tabId];
+        delete epochsRef.current[tabId];
+        if (copySnapshotRef.current?.tabId === tabId) copySnapshotRef.current = null;
+        stateRef.current = planned.state;
+        rerender();
+        return;
       }
+      const ok = await queue.flushTab(tabId);
+      if (!ok) {
+        // V03: never delete the queue/failure/doc before the reducer accepted the close.
+        onToastRef.current?.('info', '笔记有未保存更改，请先保存或解决冲突后再关闭标签');
+        return;
+      }
+      const planned = planVaultTabClose(stateRef.current, tabId);
+      if (!planned.closed) {
+        onToastRef.current?.('info', '笔记有未保存更改，请先保存或解决冲突后再关闭标签');
+        return;
+      }
+      if (copySnapshotRef.current?.tabId === tabId) copySnapshotRef.current = null;
       queue.remove(tabId);
+      delete failureRef.current[tabId];
       delete documentsRef.current[tabId];
       delete saveStatusRef.current[tabId];
       delete epochsRef.current[tabId];
-      applyAction({ type: 'closeTab', tabId });
+      stateRef.current = planned.state;
+      rerender();
     },
-    [applyAction, getQueue]
+    [getQueue, rerender]
+  );
+
+  const retryTab = useCallback(
+    async (tabId: string): Promise<boolean> => {
+      const queue = getQueue();
+      const failure = queue.failure(tabId);
+      const missing =
+        failure?.code === 'missing' || failureRef.current[tabId]?.code === 'missing';
+      if (missing) {
+        const tab = stateRef.current.tabs.find((item) => item.tabId === tabId);
+        if (!tab) return false;
+        if (tab.dirty || failure?.code === 'missing') {
+          const res = await getVaultWorkspaceApi()
+            ?.readDocument(tab.relPath)
+            .catch(() => null);
+          if (!res?.ok) return false;
+          updateDocumentMeta(tabId, res.document);
+          const resumed = resolveMissingRestoreOutcome(
+            queue.expectedSha256(tabId) ?? '',
+            res.document.sha256
+          );
+          if (resumed === 'conflict') {
+            delete failureRef.current[tabId];
+            getQueue().conflictMissing(tabId, {
+              sha256: res.document.sha256,
+              mtimeMs: res.document.mtimeMs,
+              body: res.document.body
+            });
+            applyAction({
+              type: 'markTabConflict',
+              tabId,
+              conflictPayload: {
+                ok: false,
+                code: 'conflict',
+                error: '文件恢复后的内容与本地草稿所基于的版本不一致',
+                diskSha256: res.document.sha256,
+                diskMtimeMs: res.document.mtimeMs,
+                diskBody: res.document.body,
+                diskDocument: res.document
+              }
+            });
+            failureRef.current[tabId] = {
+              ok: false,
+              code: 'conflict',
+              error: '文件恢复后的内容与本地草稿所基于的版本不一致',
+              diskSha256: res.document.sha256,
+              diskMtimeMs: res.document.mtimeMs,
+              diskBody: res.document.body,
+              diskDocument: res.document
+            };
+            saveStatusRef.current[tabId] = '保存冲突';
+            onToastRef.current?.('info', '文件已恢复但内容不同，本地草稿已转为冲突');
+            rerender();
+            return false;
+          }
+          if (resumed === 'same') {
+            queue.resumeMissingIfSame(tabId, res.document.sha256);
+            delete failureRef.current[tabId];
+            applyAction({ type: 'clearTabMissing', tabId });
+            applyAction({ type: 'clearTabFailureIf', tabId, failureCode: 'missing', failureError: '笔记文件已移除或移动' });
+            saveStatusRef.current[tabId] = '正在续写已恢复的笔记…';
+            rerender();
+            const ok = await queue.flushTab(tabId);
+            if (ok) {
+              applyAction({ type: 'clearTabFailure', tabId });
+              saveStatusRef.current[tabId] = '已保存';
+            }
+            rerender();
+            return ok;
+          }
+          return false;
+        }
+        delete failureRef.current[tabId];
+        const ok = await loadDocumentIntoTab(tabId, tab.relPath);
+        if (ok) {
+          delete failureRef.current[tabId];
+          applyAction({ type: 'clearTabMissing', tabId });
+          rerender();
+        }
+        return ok;
+      }
+      if (!failure) {
+        const ok = await queue.flushTab(tabId);
+        rerender();
+        return ok;
+      }
+      if (failure.code === 'locked') {
+        saveStatusRef.current[tabId] = '正在重新检查锁定…';
+        rerender();
+        const tab = stateRef.current.tabs.find((item) => item.tabId === tabId);
+        if (tab) {
+          const doc = await getVaultWorkspaceApi()
+            ?.readDocument(tab.relPath)
+            .catch(() => null);
+          if (doc?.ok) updateDocumentMeta(tabId, doc.document);
+        }
+      }
+      const ok = await queue.retry(tabId);
+      if (ok) {
+        delete failureRef.current[tabId];
+        applyAction({ type: 'clearTabFailure', tabId });
+        saveStatusRef.current[tabId] = '已重试保存';
+        if (copySnapshotRef.current?.tabId === tabId) copySnapshotRef.current = null;
+      }
+      rerender();
+      return ok;
+    },
+    [applyAction, getQueue, loadDocumentIntoTab, rerender, updateDocumentMeta]
+  );
+
+  const markCopiedDraft = useCallback(
+    (
+      tabId: string,
+      copyRelPath: string,
+      snapshot: {
+        body: string;
+        contentEpoch: number;
+        draftRevision: number;
+        failedContentEpoch: number | null;
+        failureCode: string;
+        failureError: string;
+        failureGeneration: number;
+      }
+    ): void => {
+      copySnapshotRef.current = { tabId, ...snapshot };
+      void copyRelPath;
+    },
+    []
+  );
+
+  const clearCopiedDraft = useCallback((tabId: string): void => {
+    if (copySnapshotRef.current?.tabId === tabId) copySnapshotRef.current = null;
+  }, []);
+
+  const closeFailedTab = useCallback(
+    async (tabId: string): Promise<boolean> => {
+      const snapshot = copySnapshotRef.current;
+      const queue = getQueue();
+      const failureGeneration = queue.failureGeneration(tabId);
+      // Force the freshest in-memory draft to its final attempt so an in-flight
+      // save either commits it or surfaces its failure before we compare bodies.
+      await queue.settle(tabId);
+      if (queue.isBusy(tabId)) {
+        onToastRef.current?.('info', '笔记仍在写入，请稍后再关闭原草稿');
+        return false;
+      }
+      const current = stateRef.current.tabs.find((item) => item.tabId === tabId) ?? null;
+      const queueFailure = queue.failure(tabId);
+      const queueEntry = queue.entrySnapshot(tabId);
+      const eligible = isVaultCopyCloseEligible({
+        snapshot,
+        tab: current
+          ? {
+              tabId: current.tabId,
+              body: current.body,
+              contentEpoch: current.contentEpoch,
+              draftRevision: current.draftRevision,
+              failedContentEpoch: current.failedContentEpoch,
+              missing: current.missing,
+              ...(current.conflict
+                ? { conflictCode: current.conflict.code, conflictError: current.conflict.error }
+                : {})
+            }
+          : null,
+        queueFailure,
+        queueEntryBody: queueEntry?.body ?? null,
+        tabBody: current?.body ?? null,
+        failureGeneration,
+        busy: queue.isBusy(tabId)
+      });
+      if (!eligible) {
+        copySnapshotRef.current = null;
+        onToastRef.current?.(
+          'info',
+          '原笔记在另存副本后又有更改，已保留原草稿以免丢失新正文；请重新另存或保存'
+        );
+        rerender();
+        return false;
+      }
+      if (queue.hasPendingTab(tabId)) queue.remove(tabId);
+      delete failureRef.current[tabId];
+      copySnapshotRef.current = null;
+      stateRef.current = vaultTabsReducer(stateRef.current, { type: 'forceCloseTab', tabId });
+      rerender();
+      return true;
+    },
+    [getQueue, rerender]
   );
 
   const dispatchRef = useRef<(action: VaultTabsAction) => void>(() => {});
@@ -382,8 +691,13 @@ export function useVaultWorkspaceHost(options: {
       const ok = await getQueue().flushTab(tabId);
       if (!ok) {
         const tab = stateRef.current.tabs.find((t) => t.tabId === tabId);
-        if (tab?.dirty && !tab.conflict)
-          onToastRef.current?.('info', '笔记正在编辑组合输入或已锁定');
+        if (tab?.dirty && !tab.conflict) {
+          const failure = getQueue().failure(tabId);
+          onToastRef.current?.(
+            'info',
+            failure ? '保存未完成，可使用「重试保存」或「另存副本」' : '笔记正在编辑组合输入'
+          );
+        }
       } else {
         const tab = stateRef.current.tabs.find((t) => t.tabId === tabId);
         if (tab?.dirty) saveStatusRef.current[tabId] = '正在保存…';
@@ -412,6 +726,10 @@ export function useVaultWorkspaceHost(options: {
           operations
         });
         if (!result.ok) return result;
+        flashcardSyncRef.current = recordVaultFlashcardChange(
+          flashcardSyncRef.current,
+          tab.relPath
+        );
         const current = stateRef.current.tabs.find((item) => item.tabId === tabId);
         if (!current || current.relPath !== tab.relPath) return { ok: true };
         updateDocumentMeta(tabId, result.document);
@@ -439,6 +757,26 @@ export function useVaultWorkspaceHost(options: {
     return getQueue().flushAll();
   }, [getQueue]);
 
+  const getPendingFlashcardSync = useCallback(
+    () => ({
+      changes: listVaultFlashcardChanges(flashcardSyncRef.current),
+      needsFullSync: flashcardSyncRef.current.needsFullSync,
+      externalEpoch: flashcardSyncRef.current.externalEpoch
+    }),
+    []
+  );
+
+  const consumeFlashcardChanges = useCallback((synced: readonly VaultFlashcardChange[]) => {
+    flashcardSyncRef.current = consumeVaultFlashcardChanges(flashcardSyncRef.current, synced);
+  }, []);
+
+  const consumeFlashcardFullSync = useCallback(
+    (snapshot: { changes: readonly VaultFlashcardChange[]; externalEpoch: number }) => {
+      flashcardSyncRef.current = consumeVaultFlashcardFullSync(flashcardSyncRef.current, snapshot);
+    },
+    []
+  );
+
   const reloadTab = useCallback(
     async (tabId: string): Promise<void> => {
       const tab = stateRef.current.tabs.find((t) => t.tabId === tabId);
@@ -450,7 +788,8 @@ export function useVaultWorkspaceHost(options: {
 
   const overwriteTab = useCallback(
     async (tabId: string, diskSha256: string): Promise<void> => {
-      await getQueue().overwrite(tabId, diskSha256);
+      const ok = await getQueue().overwrite(tabId, diskSha256);
+      if (ok) delete failureRef.current[tabId];
       rerender();
     },
     [getQueue, rerender]
@@ -459,6 +798,7 @@ export function useVaultWorkspaceHost(options: {
   const removeTabImmediate = useCallback(
     (tabId: string) => {
       getQueue().remove(tabId);
+      delete failureRef.current[tabId];
       delete documentsRef.current[tabId];
       delete saveStatusRef.current[tabId];
       delete epochsRef.current[tabId];
@@ -477,6 +817,14 @@ export function useVaultWorkspaceHost(options: {
         setAssetVersion(event.assetVersion);
       }
       if (event.kind === 'asset') return;
+      const isLocalSaveEcho =
+        event.kind === 'document' &&
+        !event.fullRefresh &&
+        typeof event.opId === 'string' &&
+        recentWriteOpIdsRef.current.has(event.opId);
+      if (!isLocalSaveEcho) {
+        flashcardSyncRef.current = markVaultFlashcardFullSyncNeeded(flashcardSyncRef.current);
+      }
 
       const oldRelPath = event.oldRelPath;
       const newRelPath = event.newRelPath;
@@ -509,20 +857,22 @@ export function useVaultWorkspaceHost(options: {
       }
 
       if (event.kind === 'trashed') {
-        const paths = new Set(event.relPaths);
-        if (oldRelPath) paths.add(oldRelPath);
-        for (const tab of [...stateRef.current.tabs]) {
-          const hit =
-            paths.has(tab.relPath) ||
-            (event.isDirectory && oldRelPath && tab.relPath.startsWith(`${oldRelPath}/`));
-          if (!hit) continue;
-          if (tab.dirty || getQueue().isBusy(tab.tabId)) {
-            applyAction({ type: 'markTabMissing', relPath: tab.relPath });
-            onToastRef.current?.('error', `外部删除了已打开且有未保存更改的笔记：${tab.relPath}`);
-          } else {
-            removeTabImmediate(tab.tabId);
-          }
+        const plan = planTrashedTabs(stateRef.current.tabs, event, (tabId) =>
+          getQueue().isBusy(tabId)
+        );
+        for (const tabId of plan.missingTabIds) {
+          const tab = stateRef.current.tabs.find((item) => item.tabId === tabId);
+          if (!tab) continue;
+          applyAction({ type: 'markTabMissing', relPath: tab.relPath });
+          failureRef.current[tabId] = {
+            ok: false,
+            code: 'missing',
+            error: '外部删除了笔记文件'
+          };
+          getQueue().pauseMissing(tabId, '外部删除了笔记文件');
+          onToastRef.current?.('error', `外部删除了已打开且有未保存更改的笔记：${tab.relPath}`);
         }
+        for (const tabId of plan.removeTabIds) removeTabImmediate(tabId);
       }
 
       const api = getVaultWorkspaceApi();
@@ -549,8 +899,16 @@ export function useVaultWorkspaceHost(options: {
         const res = await api.readDocument(tab.relPath).catch(() => null);
         if (!res) continue;
         if (!res.ok) {
-          if (res.code === 'missing' && !tab.dirty) {
+          if (res.code === 'missing') {
             applyAction({ type: 'markTabMissing', relPath: tab.relPath });
+            if (tab.dirty || getQueue().isBusy(tab.tabId)) {
+              failureRef.current[tab.tabId] = {
+                ok: false,
+                code: 'missing',
+                error: '外部删除了笔记文件'
+              };
+              getQueue().pauseMissing(tab.tabId, '外部删除了笔记文件');
+            }
           }
           continue;
         }
@@ -568,6 +926,12 @@ export function useVaultWorkspaceHost(options: {
         if (writtenAt !== undefined && Date.now() - writtenAt < 30_000) continue;
         const current = stateRef.current.tabs.find((t) => t.tabId === tab.tabId);
         if (!current) continue;
+        if (current.missing) {
+          applyAction({ type: 'clearTabMissing', tabId: tab.tabId });
+          if (failureRef.current[tab.tabId]?.code === 'missing') {
+            delete failureRef.current[tab.tabId];
+          }
+        }
         updateDocumentMeta(tab.tabId, doc);
         if (doc.sha256 === current.sha256) {
           if (!current.dirty && !current.conflict)
@@ -582,6 +946,7 @@ export function useVaultWorkspaceHost(options: {
         }
         if (!current.dirty) {
           applyAction({ type: 'updateTabDraft', tabId: tab.tabId, body: doc.body });
+          bumpContentEpoch(tab.tabId);
           applyAction({
             type: 'markTabSaved',
             tabId: tab.tabId,
@@ -589,7 +954,8 @@ export function useVaultWorkspaceHost(options: {
             mtimeMs: doc.mtimeMs,
             savedBody: doc.body
           });
-          getQueue().reload(tab.tabId, doc.body, doc.sha256);
+          getQueue().acceptDiskRevision(tab.tabId, doc.body, doc.sha256);
+          delete failureRef.current[tab.tabId];
           saveStatusRef.current[tab.tabId] = '已同步外部修改';
           rerender();
         } else if (externalNoticeShaRef.current[tab.tabId] !== doc.sha256) {
@@ -603,7 +969,7 @@ export function useVaultWorkspaceHost(options: {
         }
       }
     },
-    [applyAction, getQueue, removeTabImmediate, rerender, updateDocumentMeta]
+    [applyAction, bumpContentEpoch, getQueue, removeTabImmediate, rerender, updateDocumentMeta]
   );
 
   useEffect(() => {
@@ -627,6 +993,9 @@ export function useVaultWorkspaceHost(options: {
       get saveStatus() {
         return saveStatusRef.current;
       },
+      get failures() {
+        return failureRef.current;
+      },
       assetVersion,
       dispatch,
       openDocument,
@@ -635,9 +1004,17 @@ export function useVaultWorkspaceHost(options: {
       updateDraft,
       setComposing,
       saveTab,
+      retryTab,
+      closeFailedTab,
+      markCopiedDraft,
+      clearCopiedDraft,
       patchProperties,
       flushAll,
+      getPendingFlashcardSync,
+      consumeFlashcardChanges,
+      consumeFlashcardFullSync,
       hasPending: () => getQueue().hasPending(),
+      failureGeneration: (tabId: string) => getQueue().failureGeneration(tabId),
       reloadTab,
       overwriteTab
     }),
@@ -650,8 +1027,15 @@ export function useVaultWorkspaceHost(options: {
       updateDraft,
       setComposing,
       saveTab,
+      retryTab,
+      closeFailedTab,
+      markCopiedDraft,
+      clearCopiedDraft,
       patchProperties,
       flushAll,
+      getPendingFlashcardSync,
+      consumeFlashcardChanges,
+      consumeFlashcardFullSync,
       reloadTab,
       overwriteTab
     ]

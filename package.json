@@ -1,10 +1,10 @@
 {
   "name": "studydesk",
   "productName": "StudyDesk",
-  "version": "0.7.9",
+  "version": "0.7.10",
   "private": false,
   "license": "GPL-3.0-only",
-  "description": "StudyDesk — Local-first study workbench for video courses, Markdown notes, video distillation, PDF/PPT excerpts, fast mistake practice, and a 46-tool local MCP server",
+  "description": "StudyDesk — Local-first study workbench for video courses, Markdown notes, single-video distillation, PDF/PPT excerpts, fast mistake practice, and a 52-tool local MCP server",
   "main": "dist/main/main.js",
   "scripts": {
     "build:helper": "node scripts/build-speech-helper.mjs",

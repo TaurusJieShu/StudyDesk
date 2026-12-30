@@ -1,6 +1,11 @@
 import type { VaultSaveDocumentResult } from '../../../../shared/vaultWorkspace';
 
 export type VaultViewMode = 'live' | 'reading' | 'source';
+export const DEFAULT_VAULT_HISTORY: Extract<VaultSaveDocumentResult, { ok: false }> = {
+  ok: false,
+  code: 'error',
+  error: '外部文件版本已变化'
+};
 export type VaultTab = {
   tabId: string;
   relPath: string;
@@ -11,7 +16,10 @@ export type VaultTab = {
   mtimeMs: number;
   dirty: boolean;
   missing: boolean;
+  contentEpoch: number;
+  draftRevision: number;
   conflict: Extract<VaultSaveDocumentResult, { ok: false }> | null;
+  failedContentEpoch: number | null;
   viewMode: VaultViewMode;
   lastAccess: number;
 };
@@ -36,11 +44,16 @@ export type VaultTabsAction =
       protectedTabIds?: string[];
     }
   | { type: 'closeTab'; tabId: string }
+  | { type: 'forceCloseTab'; tabId: string }
   | { type: 'setActiveTab'; tabId: string }
   | { type: 'reorderTabs'; fromId: string; toId: string }
   | { type: 'updateTabDraft'; tabId: string; body: string }
+  | { type: 'markTabContentEpoch'; tabId: string }
   | { type: 'markTabSaved'; tabId: string; sha256: string; mtimeMs: number; savedBody: string }
   | { type: 'markTabConflict'; tabId: string; conflictPayload: VaultTab['conflict'] }
+  | { type: 'markTabFailure'; tabId: string; failure: VaultTab['conflict'] }
+  | { type: 'clearTabFailure'; tabId: string }
+  | { type: 'clearTabFailureIf'; tabId: string; failureCode: string; failureError: string }
   | {
       type: 'applyExternalRelPathMove';
       oldRelPath: string;
@@ -48,8 +61,131 @@ export type VaultTabsAction =
       isDirectory: boolean;
     }
   | { type: 'markTabMissing'; relPath: string }
+  | { type: 'clearTabMissing'; tabId: string }
   | { type: 'goBack' | 'goForward'; protectedTabIds?: string[] }
   | { type: 'setTabViewMode'; tabId: string; viewMode: VaultViewMode };
+
+/**
+ * V03: a deleted file/directory must keep the dirty document visible, even after
+ * the external event drops it from disk. Only a true (non-dirty) file gets removed.
+ */
+export function planTrashedTabs(
+  tabs: readonly VaultTab[],
+  event: { relPaths: readonly string[]; oldRelPath?: string; isDirectory?: boolean },
+  isBusy: (tabId: string) => boolean
+): { missingTabIds: string[]; removeTabIds: string[] } {
+  const paths = new Set(event.relPaths);
+  if (event.oldRelPath) paths.add(event.oldRelPath);
+  const prefix = event.isDirectory && event.oldRelPath ? `${event.oldRelPath}/` : null;
+  const missingTabIds: string[] = [];
+  const removeTabIds: string[] = [];
+  for (const tab of tabs) {
+    const hit = paths.has(tab.relPath) || (prefix !== null && tab.relPath.startsWith(prefix));
+    if (!hit) continue;
+    if (tab.dirty || isBusy(tab.tabId)) missingTabIds.push(tab.tabId);
+    else removeTabIds.push(tab.tabId);
+  }
+  return { missingTabIds, removeTabIds };
+}
+
+/** V03: the reducer decides whether an ordinary close is legal before host cleanup runs. */
+export function planVaultTabClose(
+  state: VaultTabsState,
+  tabId: string
+): { closed: boolean; state: VaultTabsState } {
+  const next = vaultTabsReducer(state, { type: 'closeTab', tabId });
+  return { closed: !next.tabs.some((tab) => tab.tabId === tabId), state: next };
+}
+
+/** V03: the restore path only allows a same-summary continuation; any other disk version conflicts. */
+export function resolveMissingRestoreOutcome(
+  expectedSha256: string,
+  diskSha256: string
+): 'same' | 'conflict' {
+  return expectedSha256 === diskSha256 ? 'same' : 'conflict';
+}
+
+export type VaultFlashcardChange = {
+  path: string;
+  revision: number;
+};
+
+export type VaultFlashcardSyncState = {
+  nextRevision: number;
+  changes: Record<string, number>;
+  needsFullSync: boolean;
+  externalEpoch: number;
+};
+
+export function createVaultFlashcardSyncState(
+  initial: { nextRevision?: number; externalEpoch?: number } = {}
+): VaultFlashcardSyncState {
+  return {
+    nextRevision: initial.nextRevision ?? 0,
+    changes: {},
+    needsFullSync: false,
+    externalEpoch: initial.externalEpoch ?? 0
+  };
+}
+
+/** Records a persisted note write with a monotonic revision so flushAll never loses sync scope. */
+export function recordVaultFlashcardChange(
+  state: VaultFlashcardSyncState,
+  relPath: string
+): VaultFlashcardSyncState {
+  const normalized = relPath.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!normalized) return state;
+  const nextRevision = state.nextRevision + 1;
+  return {
+    ...state,
+    nextRevision,
+    changes: { ...state.changes, [normalized]: nextRevision }
+  };
+}
+
+export function listVaultFlashcardChanges(
+  state: VaultFlashcardSyncState
+): VaultFlashcardChange[] {
+  return Object.entries(state.changes)
+    .map(([path, revision]) => ({ path, revision }))
+    .sort((a, b) => a.revision - b.revision || a.path.localeCompare(b.path));
+}
+
+export function markVaultFlashcardFullSyncNeeded(
+  state: VaultFlashcardSyncState
+): VaultFlashcardSyncState {
+  return {
+    ...state,
+    needsFullSync: true,
+    externalEpoch: state.externalEpoch + 1
+  };
+}
+
+/** Consumes only entries whose recorded revision still matches the revision synced successfully. */
+export function consumeVaultFlashcardChanges(
+  state: VaultFlashcardSyncState,
+  synced: readonly VaultFlashcardChange[]
+): VaultFlashcardSyncState {
+  if (synced.length === 0) return state;
+  let nextChanges: Record<string, number> | null = null;
+  for (const item of synced) {
+    if (state.changes[item.path] !== item.revision) continue;
+    if (!nextChanges) nextChanges = { ...state.changes };
+    delete nextChanges[item.path];
+  }
+  return nextChanges ? { ...state, changes: nextChanges } : state;
+}
+
+/** Consumes a full sync snapshot without discarding edits or external events that arrived mid-flight. */
+export function consumeVaultFlashcardFullSync(
+  state: VaultFlashcardSyncState,
+  snapshot: { changes: readonly VaultFlashcardChange[]; externalEpoch: number }
+): VaultFlashcardSyncState {
+  const afterChanges = consumeVaultFlashcardChanges(state, snapshot.changes);
+  if (afterChanges.externalEpoch !== snapshot.externalEpoch) return afterChanges;
+  if (!afterChanges.needsFullSync) return afterChanges;
+  return { ...afterChanges, needsFullSync: false };
+}
 export const createVaultTabsState = (maxTabs = 12): VaultTabsState => ({
   tabs: [],
   activeTabId: null,
@@ -104,16 +240,20 @@ export function vaultTabsReducer(state: VaultTabsState, action: VaultTabsAction)
         mtimeMs: action.mtimeMs ?? 0,
         dirty: false,
         missing: false,
+        contentEpoch: 0,
+        draftRevision: 0,
         conflict: null,
+        failedContentEpoch: null,
         viewMode: 'live',
         lastAccess: state.clock + 1
       };
       return activate({ ...state, tabs: [...tabs, tab], nextId: state.nextId + 1 }, tabId);
     }
-    case 'closeTab': {
+    case 'closeTab':
+    case 'forceCloseTab': {
       const tab = state.tabs.find((t) => t.tabId === action.tabId);
       if (!tab) return state;
-      if (tab.dirty) return { ...state, notice: '请先保存更改' };
+      if (action.type === 'closeTab' && tab.dirty) return { ...state, notice: '请先保存更改' };
       const tabs = state.tabs.filter((t) => t.tabId !== action.tabId);
       const next = tabs.slice().sort((a, b) => b.lastAccess - a.lastAccess)[0];
       const result = {
@@ -140,8 +280,20 @@ export function vaultTabsReducer(state: VaultTabsState, action: VaultTabsAction)
         ...state,
         tabs: state.tabs.map((t) =>
           t.tabId === action.tabId
-            ? { ...t, body: action.body, dirty: action.body !== t.savedBody }
+            ? {
+                ...t,
+                body: action.body,
+                dirty: action.body !== t.savedBody,
+                draftRevision: t.body === action.body ? t.draftRevision : t.draftRevision + 1
+              }
             : t
+        )
+      };
+    case 'markTabContentEpoch':
+      return {
+        ...state,
+        tabs: state.tabs.map((t) =>
+          t.tabId === action.tabId ? { ...t, contentEpoch: t.contentEpoch + 1 } : t
         )
       };
     case 'markTabSaved':
@@ -155,7 +307,9 @@ export function vaultTabsReducer(state: VaultTabsState, action: VaultTabsAction)
                 mtimeMs: action.mtimeMs,
                 savedBody: action.savedBody,
                 dirty: t.body !== action.savedBody,
-                conflict: null
+                missing: false,
+                conflict: null,
+                failedContentEpoch: null
               }
             : t
         )
@@ -164,13 +318,51 @@ export function vaultTabsReducer(state: VaultTabsState, action: VaultTabsAction)
       return {
         ...state,
         tabs: state.tabs.map((t) =>
-          t.tabId === action.tabId ? { ...t, conflict: action.conflictPayload } : t
+          t.tabId === action.tabId
+            ? {
+                ...t,
+                conflict: action.conflictPayload,
+                failedContentEpoch: t.contentEpoch
+              }
+            : t
+        )
+      };
+    case 'markTabFailure':
+      return {
+        ...state,
+        tabs: state.tabs.map((t) =>
+          t.tabId === action.tabId
+            ? { ...t, conflict: action.failure, failedContentEpoch: t.contentEpoch }
+            : t
+        )
+      };
+    case 'clearTabFailure':
+      return {
+        ...state,
+        tabs: state.tabs.map((t) =>
+          t.tabId === action.tabId ? { ...t, conflict: null, failedContentEpoch: null } : t
+        )
+      };
+    case 'clearTabFailureIf':
+      return {
+        ...state,
+        tabs: state.tabs.map((t) =>
+          t.tabId === action.tabId &&
+          t.conflict?.code === action.failureCode &&
+          t.conflict.error === action.failureError
+            ? { ...t, conflict: null, failedContentEpoch: null }
+            : t
         )
       };
     case 'markTabMissing':
       return {
         ...state,
         tabs: state.tabs.map((t) => (t.relPath === action.relPath ? { ...t, missing: true } : t))
+      };
+    case 'clearTabMissing':
+      return {
+        ...state,
+        tabs: state.tabs.map((t) => (t.tabId === action.tabId ? { ...t, missing: false } : t))
       };
     case 'setTabViewMode':
       return {

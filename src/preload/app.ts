@@ -40,6 +40,7 @@ import type {
   EndpointTestKind,
   EnsureVideoGitignoreResult,
   ExportAnkiTsvOptions,
+  FocusNotePayload,
   FlashcardDeckSummary,
   FlashcardRecord,
   FlashcardReviewLog,
@@ -141,6 +142,7 @@ import type {
   ExcerptActionResult,
   ImportDocumentInput,
   PickDocumentResult,
+  PromoteExcerptToPracticeV3Result,
   SaveDocumentExcerptInput
 } from '../shared/pdfPpt';
 import type {
@@ -311,7 +313,7 @@ const api: StudyDeskApi = {
   onState: (listener) => subscribe(IPC.State, listener),
   onPlaybackTick: (listener) => subscribe(IPC.PlaybackTick, listener),
   onCards: (listener) => subscribe<CardsPayload>(IPC.Cards, listener),
-  onFocusNote: (listener) => subscribe<{ cardId: string }>(IPC.FocusNote, listener),
+  onFocusNote: (listener) => subscribe<FocusNotePayload>(IPC.FocusNote, listener),
   onToast: (listener) => subscribe<ToastPayload>(IPC.Toast, listener),
   onAudioGrabRequest: (listener) => subscribe<AudioGrabRequest>(IPC.AudioGrabRequest, listener),
   onOpenUrlEditor: (listener) => subscribe(IPC.OpenUrlEditor, () => listener()),
@@ -327,6 +329,7 @@ const api: StudyDeskApi = {
   revealVaultNote: (relPath: string) =>
     ipcRenderer.invoke(IPC.NotesRevealFile, relPath) as Promise<VaultNoteRevealResult>,
   startSelection: () => ipcRenderer.invoke(IPC.SelectionStart) as Promise<boolean>,
+  captureVideoFrame: () => ipcRenderer.invoke(IPC.CaptureVideoFrame) as Promise<boolean>,
   requestAudioGrab: () => ipcRenderer.invoke(IPC.AudioRequestGrab) as Promise<boolean>,
   saveNote: (cardId, note) =>
     ipcRenderer.invoke(IPC.CardSaveNote, { cardId, note }) as Promise<CardSaveNoteResult>,
@@ -564,7 +567,12 @@ const api: StudyDeskApi = {
         ok: boolean;
         taskId?: string;
         error?: string;
-      }>
+      }>,
+    promoteExcerptToPracticeV3: (excerptId: string) =>
+      ipcRenderer.invoke(
+        IPC.PdfPromoteExcerptV3,
+        excerptId
+      ) as Promise<PromoteExcerptToPracticeV3Result>
   },
   practiceV2: practiceV2,
   practiceV3,

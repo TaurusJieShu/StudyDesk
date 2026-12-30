@@ -86,6 +86,13 @@ export interface AutoVisualCardMeta {
   image: string;
   captureSource: string | null;
   autoFrameMeta: string | null;
+  /** True when the user marked this frame; never eligible for pool eviction. */
+  hasUserFrameValue: boolean;
+  /** True when this real visual card also carries an audio recording. */
+  hasAudio: boolean;
+  hasTranscript: boolean;
+  hasCaptions: boolean;
+  hasReferences?: boolean;
 }
 
 export interface ReplaceAutoVisualInput {
@@ -98,6 +105,12 @@ export interface ReplaceAutoVisualResult {
   newCard?: CardRecord;
   victimCardId?: string;
   taskCardIdsUpdated?: boolean;
+  /**
+   * Structured refusal reason (P1-10): the caller must only remove the victim
+   * from the pool when it was CONFIRMED deleted; protected / missing / I/O
+   * failures keep the pool intact.
+   */
+  reason?: 'victim_missing' | 'protected' | 'io_error' | 'conflict' | 'write_failed';
   error?: string;
 }
 
@@ -1356,14 +1369,11 @@ export class StudyStore {
     if (!trimmed) return [];
     const rows = this.database()
       .prepare(
-        'SELECT id, day, task_id, anchor_seconds, image, auto_frame_meta, capture_source, audio, audio_only, has_image FROM cards WHERE task_id = ? ORDER BY anchor_seconds ASC, created ASC, id ASC'
+        "SELECT id, day, task_id, anchor_seconds, image, auto_frame_meta, capture_source, audio, audio_only, has_image, user_frame_value, transcript, captions FROM cards WHERE task_id = ? ORDER BY anchor_seconds ASC, created ASC, id ASC"
       )
       .all(trimmed) as Row[];
     return rows
-      .filter(
-        (row) =>
-          Number(row.has_image) !== 0 && Number(row.audio_only) === 0 && !stringOrNull(row.audio)
-      )
+      .filter((row) => Number(row.has_image) !== 0 && Number(row.audio_only) === 0)
       .map((row) => ({
         cardId: String(row.id ?? ''),
         day: String(row.day ?? ''),
@@ -1374,7 +1384,11 @@ export class StudyStore {
         autoFrameMeta:
           typeof row.auto_frame_meta === 'string' && row.auto_frame_meta.trim()
             ? row.auto_frame_meta
-            : null
+            : null,
+        hasUserFrameValue: row.user_frame_value !== null && row.user_frame_value !== undefined,
+        hasAudio: Boolean(stringOrNull(row.audio)),
+        hasTranscript: parseList<unknown>(row.transcript).length > 0,
+        hasCaptions: parseList<unknown>(row.captions).length > 0
       }));
   }
 
@@ -1961,25 +1975,28 @@ export class StudyStore {
     options: ReplaceAutoVisualOptions = {}
   ): ReplaceAutoVisualResult {
     const victimId = typeof victimCardId === 'string' ? victimCardId.trim() : '';
-    if (!victimId) return { ok: false, error: '缺少待替换画面 ID' };
+    if (!victimId) return { ok: false, reason: 'victim_missing', error: '缺少待替换画面 ID' };
     const newInput = input?.newCard;
     if (!newInput || newInput.id === victimId) {
-      return { ok: false, error: '新画面 ID 非法' };
+      return { ok: false, reason: 'conflict', error: '新画面 ID 非法' };
     }
     if (!newInput.taskId || !newInput.taskId.trim()) {
-      return { ok: false, error: '新画面必须有明确的任务归属' };
+      return { ok: false, reason: 'conflict', error: '新画面必须有明确的任务归属' };
     }
     const autoFrameMeta = typeof input.autoFrameMeta === 'string' ? input.autoFrameMeta.trim() : '';
-    if (!autoFrameMeta) return { ok: false, error: '缺少 auto_frame_meta' };
+    if (!autoFrameMeta) return { ok: false, reason: 'conflict', error: '缺少 auto_frame_meta' };
     const taskId = newInput.taskId.trim();
     const victimBefore = this.readCardWithMeta(victimId);
-    if (!victimBefore) return { ok: false, error: '待替换画面不存在' };
+    if (!victimBefore) {
+      return { ok: false, reason: 'victim_missing', error: '待替换画面不存在' };
+    }
     let preparedImage: { day: string; relative: string; absolute: string };
     try {
       preparedImage = this.prepareCardImageFile(newInput);
     } catch (error) {
       return {
         ok: false,
+        reason: 'write_failed',
         error: `写入新画面失败：${error instanceof Error ? error.message : String(error)}`
       };
     }
@@ -2010,7 +2027,15 @@ export class StudyStore {
           victim.archived === true ||
           Boolean(victim.operationId)
         ) {
-          throw new Error('待替换画面带有音频、转写、字幕、归档或操作引用');
+          throw new Error('待替换画面带有音频、转写、字幕、归档、操作引用或人工标记');
+        }
+        // P0-3: the DELETE guard must independently re-check the human mark so
+        // even a stale in-memory victim snapshot can never evict a locked frame.
+        const markRow = db
+          .prepare('SELECT user_frame_value FROM cards WHERE id = ?')
+          .get(victimId) as Row | undefined;
+        if (markRow?.user_frame_value !== null && markRow?.user_frame_value !== undefined) {
+          throw new Error('待替换画面已被用户标记为有用/无用，自动替换已锁定');
         }
         const chunkRef = db
           .prepare(
@@ -2048,7 +2073,7 @@ export class StudyStore {
         this.insertPreparedCardRow(db, { ...newInput, autoFrameMeta }, preparedImage);
         const deleted = db
           .prepare(
-            "DELETE FROM cards WHERE id = ? AND task_id = ? AND capture_source = 'web-auto-sample' AND COALESCE(has_image, 1) = 1 AND COALESCE(audio_only, 0) = 0 AND (audio IS NULL OR TRIM(audio) = '') AND archived = 0 AND (operation_id IS NULL OR TRIM(operation_id) = '')"
+            "DELETE FROM cards WHERE id = ? AND task_id = ? AND capture_source = 'web-auto-sample' AND COALESCE(has_image, 1) = 1 AND COALESCE(audio_only, 0) = 0 AND (audio IS NULL OR TRIM(audio) = '') AND archived = 0 AND (operation_id IS NULL OR TRIM(operation_id) = '') AND user_frame_value IS NULL"
           )
           .run(victimId, taskId);
         if (Number(deleted.changes) !== 1) throw new Error('条件删除待替换画面失败');
@@ -2103,15 +2128,25 @@ export class StudyStore {
       }
     } catch (error) {
       this.removeAssetFile(preparedImage.relative);
-      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      const message = error instanceof Error ? error.message : String(error);
+      const reason: NonNullable<ReplaceAutoVisualResult['reason']> = message.startsWith(
+        '待替换画面'
+      )
+        ? message.includes('已不存在')
+          ? 'victim_missing'
+          : 'protected'
+        : /SQLITE|database|disk|ENOENT|EACCES|EBUSY|I\/O/i.test(message)
+          ? 'io_error'
+          : 'conflict';
+      return { ok: false, reason, error: message };
     }
     if (!committed) {
       this.removeAssetFile(preparedImage.relative);
-      return { ok: false, error: '事务未提交' };
+      return { ok: false, reason: 'io_error', error: '事务未提交' };
     }
     const newCard = this.readCardWithMeta(newCardId);
     if (!newCard) {
-      return { ok: false, error: '提交后未找到新画面' };
+      return { ok: false, reason: 'io_error', error: '提交后未找到新画面' };
     }
     if (victim && victim.image && victim.image.startsWith('assets/')) {
       try {

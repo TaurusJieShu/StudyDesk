@@ -40,6 +40,7 @@ import type {
   DistillTaskActionResult,
   EndpointTestDraft,
   EndpointTestKind,
+  FocusNotePayload,
   KbReindexResult,
   KbSearchResult,
   KbStatus,
@@ -105,7 +106,7 @@ export interface StudyDeskApi {
   onState(listener: (state: AppState) => void): () => void;
   onPlaybackTick?(listener: (payload: PlaybackTickPayload) => void): () => void;
   onCards(listener: (payload: CardsPayload) => void): () => void;
-  onFocusNote(listener: (payload: { cardId: string }) => void): () => void;
+  onFocusNote(listener: (payload: FocusNotePayload) => void): () => void;
   onToast(listener: (payload: ToastPayload) => void): () => void;
   onAudioGrabRequest(listener: (payload: AudioGrabRequest) => void): () => void;
   onOpenUrlEditor(listener: () => void): () => void;
@@ -116,6 +117,7 @@ export interface StudyDeskApi {
   readVaultNote?(relPath: string): Promise<VaultNoteReadResult>;
   revealVaultNote(relPath: string): Promise<VaultNoteRevealResult>;
   startSelection(): Promise<boolean>;
+  captureVideoFrame?(): Promise<boolean>;
   requestAudioGrab(): Promise<boolean>;
   saveNote(cardId: string, note: string): Promise<CardSaveNoteResult>;
   deleteCard(cardId: string, options?: CardDeleteOptions): Promise<CardDeleteResult>;

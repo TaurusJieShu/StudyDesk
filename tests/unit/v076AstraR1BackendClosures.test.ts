@@ -820,8 +820,9 @@ describe('Astra R1 P1-2: wall-clock audio duration vs playback-rate video timeli
       expect(chunk.endSec).toBe(70);
       expect(chunk.playbackRate).toBe(2);
 
-      // Offline ASR remaps raw 15s audio offset at 2x speed -> 30s video offset,
-      // while preserving 30s wall-clock audioDurationSeconds on the card!
+      // Item 310: offline ASR restores 2× audio to 1× via ffmpeg atempo before
+      // recognition, so the recognizer's own 15s timestamp is already in video
+      // seconds and must NOT be multiplied by 2 again.
       f.setTranscriber({
         name: 'whisper-cli',
         detail: 'whisper-cli · test',
@@ -835,7 +836,7 @@ describe('Astra R1 P1-2: wall-clock audio duration vs playback-rate video timeli
       const asr = await f.service.runOfflineAsr(promoted.task!.id);
       expect(asr.ok).toBe(true);
       const updatedCard = f.store.readCardWithMeta('rate_audio');
-      expect(updatedCard?.transcript[0]?.time).toBe(30);
+      expect(updatedCard?.transcript[0]?.time).toBe(15);
       expect(updatedCard?.audioDurationSeconds).toBe(30);
       expect(f.tasks.getTask(promoted.task!.id)?.audioRecordedSeconds).toBe(30);
     } finally {

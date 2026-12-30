@@ -82,12 +82,25 @@ export type SettingsYamlIssueCode =
   | 'duplicate-key'
   | 'unrecognized-line'
   | 'unterminated-quote'
-  | 'unterminated-flow';
+  | 'unterminated-flow'
+  | 'endpoint-damaged';
 
 export interface SettingsYamlIssue {
   line: number;
   code: SettingsYamlIssueCode;
   message: string;
+}
+
+export type SettingsEndpointPath = 'asr.openai' | 'llm' | 'embedding';
+
+export interface SettingsEndpointDamage {
+  line: number;
+  field: string;
+}
+
+export interface SettingsEndpointScan {
+  damaged: Map<SettingsEndpointPath, SettingsEndpointDamage>;
+  fieldLines: Map<SettingsEndpointPath, Map<string, number>>;
 }
 
 export interface SettingsYamlStrictResult {
@@ -201,6 +214,23 @@ function formatScalar(value: unknown): string {
   if (typeof value === 'number') return Number.isFinite(value) ? String(value) : 'null';
   if (typeof value === 'bigint') return String(value);
   return 'null';
+}
+
+function formatDiagnosticField(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return '(未知字段)';
+  return trimAscii(trimmed, 80) || '(未知字段)';
+}
+
+function trimAscii(value: string, max: number): string {
+  let out = '';
+  for (const char of value) {
+    const code = char.codePointAt(0) ?? 0;
+    if (code < 0x20 || code === 0x7f) continue;
+    out += char;
+    if (out.length >= max) break;
+  }
+  return out;
 }
 
 function appendSequence(lines: string[], items: unknown[], indent: number): void {
@@ -557,7 +587,7 @@ function parseInlineValue(
     for (const item of splitFlowItems(inner)) {
       const colon = findMappingColon(item);
       if (colon < 0) {
-        reportIssue(ctx, line, 'unrecognized-line', `无法解析的流式映射项：${item.slice(0, 40)}`);
+        reportIssue(ctx, line, 'unrecognized-line', '无法解析该流式映射项');
         continue;
       }
       const key = parseKey(item.slice(0, colon));
@@ -587,30 +617,20 @@ function parseMapping(
       continue;
     }
     if (isSequenceLine(line.text)) {
-      reportIssue(
-        ctx,
-        line.line,
-        'unrecognized-line',
-        `无法识别的列表项位置：${line.text.slice(0, 40)}`
-      );
+      reportIssue(ctx, line.line, 'unrecognized-line', '列表项出现在映射位置');
       index += 1;
       continue;
     }
     const colon = findMappingColon(line.text);
     if (colon < 0) {
-      reportIssue(ctx, line.line, 'unrecognized-line', `无法识别的行：${line.text.slice(0, 40)}`);
+      reportIssue(ctx, line.line, 'unrecognized-line', '无法识别该行');
       index += 1;
       continue;
     }
     const rawKey = line.text.slice(0, colon);
     const key = parseKey(rawKey);
     if (!key) {
-      reportIssue(
-        ctx,
-        line.line,
-        'unrecognized-line',
-        `无法识别的键：${rawKey.slice(0, 40) || '(空)'}`
-      );
+      reportIssue(ctx, line.line, 'unrecognized-line', '无法识别映射键');
       index += 1;
       continue;
     }
@@ -730,10 +750,78 @@ export function parseSettingsYamlStrict(content: string): SettingsYamlStrictResu
   return { value: isRecord(value) ? value : {}, issues: ctx.issues };
 }
 
+const ENDPOINT_PATH_BY_NAME = new Map<string, SettingsEndpointPath>([
+  ['llm', 'llm'],
+  ['embedding', 'embedding']
+]);
+
+/**
+ * Finds endpoint mapping sections touched by parser diagnostics. Diagnostics
+ * intentionally carry no raw source text; a syntax error inside an endpoint
+ * therefore invalidates that endpoint as a unit.
+ */
+export function inspectSettingsYamlEndpoints(
+  content: string,
+  issues: readonly SettingsYamlIssue[]
+): SettingsEndpointScan {
+  const damaged = new Map<SettingsEndpointPath, SettingsEndpointDamage>();
+  const fieldLines = new Map<SettingsEndpointPath, Map<string, number>>();
+  const addFieldLine = (path: SettingsEndpointPath, field: string, line: number): void => {
+    const fields = fieldLines.get(path) ?? new Map<string, number>();
+    if (!fields.has(field)) fields.set(field, line);
+    fieldLines.set(path, fields);
+  };
+  if (typeof content !== 'string') return { damaged, fieldLines };
+  const lines = tokenizeYaml(content, null);
+  const issueLines = new Set(issues.map((issue) => issue.line));
+  interface Section {
+    path: SettingsEndpointPath | null;
+    indent: number;
+    lastLine: number;
+  }
+  const stack: Section[] = [];
+  let topKey = '';
+  const nearestEndpoint = (indent: number): Section | null => {
+    for (let index = stack.length - 1; index >= 0; index -= 1) {
+      const section = stack[index]!;
+      if (section.path && indent >= section.indent) return section;
+    }
+    return null;
+  };
+  for (const line of lines) {
+    while (stack.length > 0 && line.indent <= stack[stack.length - 1]!.indent) stack.pop();
+    const colon = findMappingColon(line.text);
+    const section = nearestEndpoint(line.indent);
+    if (section) section.lastLine = line.line;
+    if (issueLines.has(line.line) && section?.path) {
+      const field =
+        colon >= 0 ? formatDiagnosticField(parseKey(line.text.slice(0, colon)) || '') : '(syntax)';
+      damaged.set(section.path, { line: line.line, field });
+      continue;
+    }
+    if (colon < 0) continue;
+    const key = parseKey(line.text.slice(0, colon));
+    if (!key) continue;
+    let endpoint: SettingsEndpointPath | null = null;
+    const direct = ENDPOINT_PATH_BY_NAME.get(key);
+    if (direct && line.indent === 0) endpoint = direct;
+    if (key === 'openai' && line.indent > 0) {
+      if (topKey === 'asr') endpoint = 'asr.openai';
+    }
+    if (line.indent === 0) {
+      topKey = key;
+    }
+    if (endpoint) addFieldLine(endpoint, '(block)', line.line);
+    if (section?.path && !endpoint) addFieldLine(section.path, key, line.line);
+    stack.push({ path: endpoint, indent: line.indent, lastLine: line.line });
+  }
+  return { damaged, fieldLines };
+}
+
 export function parseSettingsYaml(content: string): Record<string, unknown> {
   return parseSettingsYamlStrict(content).value;
 }
 
 export function formatSettingsYamlIssues(issues: SettingsYamlIssue[]): string {
-  return issues.map((issue) => `第 ${issue.line} 行：${issue.message}`).join('；');
+  return issues.map((issue) => `第 ${issue.line} 行 · ${issue.code}：${issue.message}`).join('；');
 }

@@ -129,6 +129,8 @@ export interface FramePoolEntry {
   hasCaptions?: boolean;
   hasReferences?: boolean;
   manuallyEdited?: boolean;
+  /** True when the user explicitly marked this frame (any value locks it). */
+  userFrameValue?: 'useful' | 'unnecessary' | null;
   captureSource?: string | null;
   operationId?: string | null;
 }
@@ -187,6 +189,7 @@ export interface RebuildFrameCard {
   hasTranscript?: boolean;
   hasCaptions?: boolean;
   manuallyEdited?: boolean;
+  userFrameValue?: 'useful' | 'unnecessary' | null;
   captureSource?: string | null;
   operationId?: string | null;
 }
@@ -249,6 +252,7 @@ export function isFramePoolEntryLocked(
     | 'hasCaptions'
     | 'hasReferences'
     | 'manuallyEdited'
+    | 'userFrameValue'
     | 'captureSource'
     | 'operationId'
   >
@@ -259,6 +263,7 @@ export function isFramePoolEntryLocked(
     return true;
   }
   if (entry.manuallyEdited === true) return true;
+  if (entry.userFrameValue !== null && entry.userFrameValue !== undefined) return true;
   if (entry.operationId !== null && entry.operationId !== undefined && entry.operationId !== '') {
     return true;
   }
@@ -369,9 +374,21 @@ export class BoundedFramePool {
   }
 
   /** Update the dynamic budget K and the independently observed duration. */
-  updateOptions(options: { capacity?: number; durationMs?: number | null }): void {
+  updateOptions(options: {
+    capacity?: number;
+    durationMs?: number | null;
+    targetGapSeconds?: number;
+  }): void {
     if (options.capacity !== undefined) this.updateCapacity(options.capacity);
     if (options.durationMs !== undefined) this.updateDuration(options.durationMs);
+    if (options.targetGapSeconds !== undefined) {
+      this.targetGapSecondsValue = normalizeTargetGap(options.targetGapSeconds);
+    }
+  }
+
+  /** True when no free slot remains (replacements are still allowed). */
+  get isFull(): boolean {
+    return this.capacityValue > 0 && this.entries.size >= this.capacityValue;
   }
 
   /** Apply a newly reliable duration once; invalid input leaves geometry intact. */

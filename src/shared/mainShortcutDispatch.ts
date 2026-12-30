@@ -18,6 +18,7 @@ export type ShortcutMainAction =
   | { kind: 'ui-command'; commandId: ShortcutCommandId }
   | { kind: 'toggle-mute' }
   | { kind: 'zoom'; target: 'course' | 'ui' | 'auto'; action: 'in' | 'out' | 'reset' }
+  | { kind: 'capture-frame' }
   | { kind: 'capture-selection' }
   | { kind: 'audio-grab' };
 
@@ -59,6 +60,8 @@ const MODAL_SENSITIVE_COMMANDS: ReadonlySet<ShortcutCommandId> = new Set([
   'workbench.toggleBackgroundDistill',
   'workbench.toggleSplitOrientation',
   'workbench.captureFrame',
+  'notes.captureVideoFrame',
+  'notes.selectCaptureFrame',
   'workbench.grabAudioTranscript',
   'workbench.toggleOutputMute',
   'workbench.courseZoomIn',
@@ -108,7 +111,9 @@ export function checkShortcutCommandGate(
   }
   if (
     commandId === 'workbench.toggleBackgroundDistill' ||
-    commandId === 'workbench.toggleSplitOrientation'
+    commandId === 'workbench.toggleSplitOrientation' ||
+    commandId === 'notes.captureVideoFrame' ||
+    commandId === 'notes.selectCaptureFrame'
   ) {
     const source = context.source ?? 'dom';
     const moduleInWorkbench =
@@ -117,13 +122,16 @@ export function checkShortcutCommandGate(
       source === 'web-contents-view' ||
       context.courseFocused === true ||
       context.standaloneModule === 'video';
+    const notesCaptureAllowed =
+      (commandId === 'notes.captureVideoFrame' || commandId === 'notes.selectCaptureFrame') &&
+      context.standaloneModule === 'notes';
 
     if (source === 'dom' || source === 'main-window') {
       if (context.activeModule != null && !moduleInWorkbench) {
         return { allowed: false, reason: 'context' };
       }
     } else if (source === 'module-window') {
-      if (!moduleInWorkbench && context.standaloneModule !== 'video') {
+      if (!moduleInWorkbench && context.standaloneModule !== 'video' && !notesCaptureAllowed) {
         return { allowed: false, reason: 'context' };
       }
     } else if (source === 'menu') {
@@ -316,6 +324,12 @@ export function resolveCourseViewShortcut(
       action: { kind: 'ui-command', commandId: 'workbench.toggleBackgroundDistill' }
     };
   }
+  if (bindingMatches('notes.captureVideoFrame')) {
+    return { commandId: 'notes.captureVideoFrame', action: { kind: 'capture-frame' } };
+  }
+  if (bindingMatches('notes.selectCaptureFrame')) {
+    return { commandId: 'notes.selectCaptureFrame', action: { kind: 'capture-selection' } };
+  }
   if (bindingMatches('workbench.toggleOutputMute')) {
     return { commandId: 'workbench.toggleOutputMute', action: { kind: 'toggle-mute' } };
   }
@@ -378,6 +392,8 @@ export function resolveShellWindowShortcut(
 
   const candidates: ShortcutCommandId[] = [
     'workbench.toggleBackgroundDistill',
+    'notes.captureVideoFrame',
+    'notes.selectCaptureFrame',
     'workbench.toggleOutputMute',
     'workbench.courseZoomIn',
     'workbench.courseZoomOut',
@@ -399,6 +415,12 @@ export function resolveShellWindowShortcut(
     if (!binding || !hasCommandModifier(binding)) continue;
     if (!validateShortcutRecording(id, binding, platform).ok) continue;
     if (!matchesMainInputShortcut(input, binding, platform)) continue;
+    if (id === 'notes.captureVideoFrame') {
+      return { commandId: id, action: { kind: 'capture-frame' } };
+    }
+    if (id === 'notes.selectCaptureFrame') {
+      return { commandId: id, action: { kind: 'capture-selection' } };
+    }
     if (id === 'workbench.toggleOutputMute') {
       return { commandId: id, action: { kind: 'toggle-mute' } };
     }

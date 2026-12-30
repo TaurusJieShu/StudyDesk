@@ -661,7 +661,7 @@ describe('main-process wiring for P1-02 / P1-03', () => {
     const failureBranch = pdfSource.slice(
       pdfSource.indexOf('const failure = describeExcerptSaveFailure(res);'),
       pdfSource.indexOf(
-        'setSavingExcerpt(false);',
+        'setSavingExcerpt(saveInFlightCountRef.current > 0);',
         pdfSource.indexOf('const failure = describeExcerptSaveFailure')
       )
     );

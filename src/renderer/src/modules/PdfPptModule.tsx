@@ -19,10 +19,7 @@ import type {
   SaveDocumentExcerptInput
 } from '../../../shared/pdfPpt';
 import type { CreateQuestionInput } from '../../../shared/practice';
-import {
-  clampRestoredPage,
-  type PdfSessionState
-} from '../features/studyDesk/moduleSessionCache';
+import { clampRestoredPage, type PdfSessionState } from '../features/studyDesk/moduleSessionCache';
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
@@ -36,9 +33,11 @@ import {
   TrashIcon
 } from '../ui/Icons';
 import { StableActionButton } from '../ui/StableActionButton';
-import { trapTabKey } from '../ui/topModalStack';
+import { getTopModalCount, trapTabKey } from '../ui/topModalStack';
 import { desktopShortcutLabels } from '../../../shared/shortcutLabels';
 import {
+  anchoredScrollFromImageRect,
+  canStartPdfCrop,
   EXCERPTS_WIDTH_MAX,
   EXCERPTS_WIDTH_MIN,
   SHELF_WIDTH_MAX,
@@ -46,17 +45,25 @@ import {
   clampExcerptsWidth,
   clampShelfWidth,
   clearPendingDelete,
+  consumeNonceOnce,
+  describePdfDeleteConfirm,
   documentKindLabel,
   filterDocuments,
   isDocDeletePending,
   isExcerptDeletePending,
+  isPdfTextDrawerVisible,
   isSupportedDocumentPath,
   loadPaneWidths,
+  normalizeCropPoint,
   nudgePaneWidth,
+  PdfDraftStore,
+  pdfDraftKey,
   requestDocDelete,
   requestExcerptDelete,
   resetPaneWidth,
-  savePaneWidths
+  resolveCurrentPageText,
+  savePaneWidths,
+  shouldApplyExcerptReceipt
 } from './pdf/pdfWorkspaceState';
 import type { PdfPaneSide, PdfPaneWidths, PdfPendingDelete } from './pdf/pdfWorkspaceState';
 import '../styles/pdf-reader.css';
@@ -155,6 +162,11 @@ interface PdfPptModuleProps {
   zoomCommand?: { action: 'in' | 'out' | 'reset'; nonce: number } | null;
   openDocRequest?: { docId: string; page?: number | null; nonce: number } | null;
   onToast: (tone: 'info' | 'success' | 'error', text: string) => void;
+  /**
+   * Legacy compatibility hook retained for WorkbenchPage. The actual conversion
+   * always goes through the narrow `excerptId` IPC (D02); presence of this hook
+   * only signals that Practice V3 is visible/enabled.
+   */
   onCreateQuestionFromExcerpt?: (input: CreateQuestionInput) => Promise<boolean>;
   onDetachWindow?: () => void;
   sessionCache?: { pdf?: PdfSessionState };
@@ -165,6 +177,11 @@ const MAX_PDF_ZOOM = 2.5;
 const clampPdfZoom = (value: number): number =>
   Math.round(Math.min(MAX_PDF_ZOOM, Math.max(MIN_PDF_ZOOM, value)) * 100) / 100;
 const PANE_KEY_STEP = 16;
+
+// D05: nonce consumption must survive a module unmount/remount. WorkbenchPage
+// keeps the old request prop, so a component-local set would replay it.
+const consumedPdfOpenNonces = new Set<number>();
+const consumedPdfZoomNonces = new Set<number>();
 
 function PanelLeftIcon({ size = 15 }: { size?: number }): ReactElement {
   return (
@@ -339,12 +356,14 @@ export function placePdfDeleteConfirm(
 }
 
 function PdfDeleteConfirm({
+  confirm,
   onConfirm,
   onCancel,
   placement,
   popoverRef,
   cancelRef
 }: {
+  confirm: { title: string; detail: string };
   onConfirm: () => void;
   onCancel: () => void;
   placement: { left: number; top: number; placement: 'below' | 'above' } | null;
@@ -367,8 +386,8 @@ function PdfDeleteConfirm({
       }}
     >
       <div className="pdf-inline-confirm-copy">
-        <strong>确认移除？</strong>
-        <span>仅从文档库移除记录，不删除原文件</span>
+        <strong>{confirm.title}</strong>
+        <span>{confirm.detail}</span>
       </div>
       <div className="pdf-inline-confirm-actions">
         <button
@@ -440,9 +459,7 @@ export function PdfPptModule({
   );
   const pdfCache = initialPdfCacheRef.current;
   const [docs, setDocs] = useState<DocumentRecord[]>([]);
-  const [activeDocId, setActiveDocId] = useState<string | null>(
-    pdfCache?.activeDocId ?? null
-  );
+  const [activeDocId, setActiveDocId] = useState<string | null>(pdfCache?.activeDocId ?? null);
   const [page, setPage] = useState(pdfCache?.page ?? 1);
   const [rendered, setRendered] = useState<DocumentPageRender | null>(null);
   const [loadingPage, setLoadingPage] = useState(false);
@@ -450,9 +467,7 @@ export function PdfPptModule({
   const [cropMode, setCropMode] = useState(true);
   const [showText, setShowText] = useState(false);
   const [pdfZoom, setPdfZoom] = useState(pdfCache?.pdfZoom ?? 1);
-  const [fitMode, setFitMode] = useState<'width' | 'page' | 'custom'>(
-    pdfCache?.fitMode ?? 'width'
-  );
+  const [fitMode, setFitMode] = useState<'width' | 'page' | 'custom'>(pdfCache?.fitMode ?? 'width');
   const [showShelf, setShowShelf] = useState(true);
   const [showExcerpts, setShowExcerpts] = useState(true);
   const [paneWidths, setPaneWidths] = useState<PdfPaneWidths>(() => loadPaneWidths());
@@ -494,12 +509,36 @@ export function PdfPptModule({
   const escLayerSeqCounterRef = useRef(0);
   const dragDepthRef = useRef(0);
   const paneDragCleanupRef = useRef<(() => void) | null>(null);
+  const pageImageRef = useRef<HTMLImageElement>(null);
   const activeDocIdRef = useRef<string | null>(activeDocId);
   activeDocIdRef.current = activeDocId;
+  const pageRef = useRef<number>(page);
+  pageRef.current = page;
+  const latestRenderedRef = useRef<DocumentPageRender | null>(rendered);
+  latestRenderedRef.current = rendered;
+  const loadingPageRef = useRef<boolean>(loadingPage);
+  loadingPageRef.current = loadingPage;
+  const totalPagesRef = useRef<number>(1);
+  const saveInFlightCountRef = useRef(0);
   // Per-document sequence counters so finishing a save on Doc A NEVER invalidates an in-flight refresh for Doc B (P09).
   const excerptsReqSeqByDocRef = useRef<Map<string, number>>(new Map());
   const draftRevRef = useRef(0);
   const lastRenderKeyRef = useRef<string | null>(null);
+  const draftStoreRef = useRef<PdfDraftStore>(new PdfDraftStore());
+  const pendingDeleteDocRef = useRef<DocumentRecord | null>(null);
+  const pendingDeleteExcerptRef = useRef<DocumentExcerpt | null>(null);
+  const mouseAnchorRef = useRef<{ x: number; y: number; clientX: number; clientY: number } | null>(
+    null
+  );
+  const pendingZoomAnchorRef = useRef<{
+    nx: number;
+    ny: number;
+    pointerClientX: number;
+    pointerClientY: number;
+  } | null>(null);
+  const wheelZoomPendingRef = useRef<WheelEvent | null>(null);
+  const wheelZoomRafRef = useRef<number | null>(null);
+  const persistCurrentDraftRef = useRef<() => void>(() => undefined);
 
   const markEscLayerOpened = useCallback((layer: PdfEscLayer): void => {
     escLayerSeqCounterRef.current += 1;
@@ -508,6 +547,8 @@ export function PdfPptModule({
 
   const dismissPendingDelete = useCallback((): void => {
     deleteTriggerRef.current = null;
+    pendingDeleteDocRef.current = null;
+    pendingDeleteExcerptRef.current = null;
     setDeleteAnchor(null);
     setPendingDelete(clearPendingDelete());
   }, []);
@@ -515,6 +556,8 @@ export function PdfPptModule({
   const cancelPendingDelete = useCallback((): void => {
     const trigger = deleteTriggerRef.current;
     deleteTriggerRef.current = null;
+    pendingDeleteDocRef.current = null;
+    pendingDeleteExcerptRef.current = null;
     setDeleteAnchor(null);
     setPendingDelete(clearPendingDelete());
     if (trigger && trigger.isConnected !== false) {
@@ -532,6 +575,12 @@ export function PdfPptModule({
         cancelPendingDelete();
         return;
       }
+      pendingDeleteDocRef.current =
+        next.kind === 'doc' ? (docs.find((doc) => doc.id === next.docId) ?? null) : null;
+      pendingDeleteExcerptRef.current =
+        next.kind === 'excerpt'
+          ? (excerpts.find((excerpt) => excerpt.id === next.excerptId) ?? null)
+          : null;
       deleteTriggerRef.current = trigger;
       if (trigger && typeof trigger.getBoundingClientRect === 'function') {
         const rect = trigger.getBoundingClientRect();
@@ -547,12 +596,17 @@ export function PdfPptModule({
       markEscLayerOpened('deleteConfirm');
       setPendingDelete(next);
     },
-    [cancelPendingDelete, markEscLayerOpened]
+    [cancelPendingDelete, docs, excerpts, markEscLayerOpened]
   );
 
   const activeDoc = docs.find((doc) => doc.id === activeDocId) ?? null;
   const visibleDocs = useMemo(() => filterDocuments(docs, docQuery), [docs, docQuery]);
   const totalPages = rendered?.pageCount ?? activeDoc?.pageCount ?? 1;
+  totalPagesRef.current = totalPages;
+  const currentPageText = resolveCurrentPageText(loadingPage, rendered, activeDocId, page);
+  const pageTextReady = currentPageText.ready;
+  const textVisible = !loadingPage && isPdfTextDrawerVisible(rendered, activeDocId, page);
+  const cropAvailable = canStartPdfCrop(rendered);
 
   const refreshDocs = useCallback(async (): Promise<string | null> => {
     if (!window.studydesk?.pdf) return null;
@@ -614,7 +668,6 @@ export function PdfPptModule({
       const clamped = clampRestoredPage(page, maxPages);
       if (clamped !== page) setPage(clamped);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [docs]);
 
   const latestPdfCacheRef = useRef<PdfSessionState>({
@@ -633,19 +686,34 @@ export function PdfPptModule({
 
   useEffect(() => {
     if (!openDocRequest?.docId) return;
+    if (!consumeNonceOnce(consumedPdfOpenNonces, openDocRequest.nonce)) return;
     const requestedPage =
       typeof openDocRequest.page === 'number' && openDocRequest.page >= 1
         ? Math.floor(openDocRequest.page)
         : 1;
     setMoreMenuOpen(false);
     dismissPendingDelete();
-    setActiveDocId(openDocRequest.docId);
-    setPage(requestedPage);
+    setShowText(false);
+    setKbdCropOpen(false);
+    if (openDocRequest.docId === activeDocId) {
+      setPage(requestedPage);
+    } else {
+      setActiveDocId(openDocRequest.docId);
+      setPage(
+        typeof openDocRequest.page === 'number' && openDocRequest.page >= 1
+          ? requestedPage
+          : Math.max(
+              1,
+              docs.find((doc) => doc.id === openDocRequest.docId)?.lastPage ?? requestedPage
+            )
+      );
+    }
     void refreshDocs();
-  }, [openDocRequest, refreshDocs, dismissPendingDelete]);
+  }, [activeDocId, docs, openDocRequest, refreshDocs, dismissPendingDelete]);
 
   useEffect(() => {
     if (!openDocRequest?.docId || activeDocId !== openDocRequest.docId) return;
+    if (!consumedPdfOpenNonces.has(openDocRequest.nonce)) return;
     const requestedPage =
       typeof openDocRequest.page === 'number' && openDocRequest.page >= 1
         ? Math.floor(openDocRequest.page)
@@ -667,18 +735,21 @@ export function PdfPptModule({
   }, [activeDocId, refreshExcerpts, dismissPendingDelete]);
 
   useEffect(() => {
+    pendingZoomAnchorRef.current = null;
     if (!activeDocId || !activeDoc || !window.studydesk?.pdf) {
       setRendered(null);
       lastRenderKeyRef.current = null;
       return;
     }
     const renderKey = `${activeDocId}:${page}`;
+    const previousRenderKey = lastRenderKeyRef.current;
     const draftTransition = excerptDraftTransition(lastRenderKeyRef.current, renderKey);
     lastRenderKeyRef.current = renderKey;
     let alive = true;
     setLoadingPage(true);
-    // Switching page/document clears both fields; a same-page reload keeps
-    // the note but clears the old selection box (P08 + Astra #06 P2-02).
+    // D07: session drafts are keyed by docId/page/version. Switching back to
+    // an earlier page restores the unsubmitted box + note; explicit save or
+    // cancel clears both. A same-page reload keeps the note but must re-frame.
     draftRevRef.current += 1;
     setPendingBox(null);
     if (!draftTransition.preserveNote) setExcerptNote('');
@@ -688,7 +759,26 @@ export function PdfPptModule({
     void window.studydesk.pdf
       .renderPage(activeDocId, page)
       .then((res) => {
-        if (alive) setRendered(res);
+        if (!alive) return;
+        setRendered(res);
+        if (res.ok && res.docId === activeDocId && res.page === page) {
+          // D05: only a shown page advances local lastPage, so switching to
+          // document B and back to A restores the real reading position.
+          setDocs((previous) =>
+            previous.map((doc) => (doc.id === activeDocId ? { ...doc, lastPage: page } : doc))
+          );
+          const draft = draftStoreRef.current.get(
+            pdfDraftKey(activeDocId, page, res.sourceVersion ?? '')
+          );
+          if (draft) {
+            draftRevRef.current += 1;
+            setPendingBox(draft.box);
+            setExcerptNote(draft.note);
+          } else if (previousRenderKey === renderKey) {
+            // Same-page reload: preserve the note but require re-framing.
+            setExcerptNote((current) => current);
+          }
+        }
       })
       .catch((error: unknown) => {
         if (alive) {
@@ -727,6 +817,7 @@ export function PdfPptModule({
   }, []);
 
   const closeDocument = useCallback((): void => {
+    persistCurrentDraftRef.current();
     draftRevRef.current += 1;
     setActiveDocId(null);
     setRendered(null);
@@ -741,10 +832,12 @@ export function PdfPptModule({
   }, [dismissPendingDelete]);
 
   const openDocument = (doc: DocumentRecord): void => {
+    persistCurrentDraftRef.current();
     setMoreMenuOpen(false);
     dismissPendingDelete();
     setShowText(false);
     setKbdCropOpen(false);
+    if (doc.id === activeDocId) return;
     setActiveDocId(doc.id);
     setPage(Math.max(1, doc.lastPage || 1));
   };
@@ -961,18 +1054,17 @@ export function PdfPptModule({
   const normalizedPoint = (
     event: ReactPointerEvent<HTMLDivElement>
   ): { x: number; y: number } | null => {
-    const el = stageRef.current;
+    const el = pageImageRef.current;
     if (!el) return null;
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return null;
-    return {
-      x: Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width)),
-      y: Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height))
-    };
+    return normalizeCropPoint({
+      clientX: event.clientX,
+      clientY: event.clientY,
+      rect: el.getBoundingClientRect()
+    });
   };
 
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>): void => {
-    if (!cropMode || !rendered?.ok) return;
+    if (!cropMode || !rendered?.ok || !cropAvailable) return;
     const pt = normalizedPoint(event);
     if (!pt) return;
     try {
@@ -1002,11 +1094,41 @@ export function PdfPptModule({
     setDragStart(null);
     if (pendingBox && (pendingBox.width < 0.02 || pendingBox.height < 0.02)) {
       setPendingBox(null);
+    } else if (
+      activeDocId &&
+      pendingBox &&
+      renderedSnapshotMatchesTarget(rendered, activeDocId, page)
+    ) {
+      draftStoreRef.current.save(pdfDraftKey(activeDocId, page, rendered?.sourceVersion ?? ''), {
+        box: pendingBox,
+        note: excerptNote,
+        rev: draftRevRef.current
+      });
     }
+  };
+
+  const persistCurrentDraft = (): void => {
+    if (!activeDocId) return;
+    if (!renderedSnapshotMatchesTarget(rendered, activeDocId, page)) return;
+    draftStoreRef.current.save(pdfDraftKey(activeDocId, page, rendered?.sourceVersion ?? ''), {
+      box: pendingBox,
+      note: excerptNote,
+      rev: draftRevRef.current
+    });
+  };
+  persistCurrentDraftRef.current = persistCurrentDraft;
+
+  const goToPage = (next: number): void => {
+    persistCurrentDraftRef.current();
+    setPage(Math.max(1, Math.min(totalPagesRef.current, Math.floor(next) || 1)));
   };
 
   const handleSaveExcerpt = async (): Promise<void> => {
     if (!activeDoc || !pendingBox || !window.studydesk?.pdf) return;
+    if (!cropAvailable) {
+      onToast('error', rendered?.canCropReason || '当前页只渲染出文本卡片，无法保存裁切摘录');
+      return;
+    }
     const savedRev = draftRevRef.current;
     const targetDocId = activeDoc.id;
     const targetPage = page;
@@ -1022,6 +1144,15 @@ export function PdfPptModule({
     }
     setExcerptSaveNotice(null);
     setExcerptReloadRequired(false);
+    const targetDraftKey = pdfDraftKey(targetDocId, targetPage, expectedSourceVersion ?? '');
+    // Persist the in-flight draft with its submission revision so a late
+    // receipt can never wipe a newer edit saved under the same key.
+    draftStoreRef.current.save(targetDraftKey, {
+      box: boxSnapshot,
+      note: excerptNote,
+      rev: savedRev
+    });
+    saveInFlightCountRef.current += 1;
     setSavingExcerpt(true);
     try {
       // NEVER fabricate page-top 300 chars as bbox quoteText (P01): let backend extract bbox text or keep empty.
@@ -1034,19 +1165,27 @@ export function PdfPptModule({
           note: noteSnapshot
         })
       );
+      const applyReceipt = shouldApplyExcerptReceipt({
+        currentRendered: latestRenderedRef.current,
+        target: {
+          docId: targetDocId,
+          page: targetPage,
+          sourceVersion: expectedSourceVersion
+        },
+        currentDraftRev: draftRevRef.current,
+        submittedDraftRev: savedRev
+      });
       if (res.ok) {
-        setSavedExcerpt(true);
-        setExcerptSaveNotice(null);
-        setExcerptReloadRequired(false);
-        window.setTimeout(() => setSavedExcerpt(false), 1600);
-        onToast('success', `已保存 P.${targetPage} 框选摘录`);
-        // Only clear draft if the user has NOT edited the selection or note while saving (P08).
-        if (draftRevRef.current === savedRev) {
+        draftStoreRef.current.clear(targetDraftKey, savedRev);
+        if (applyReceipt) {
+          setSavedExcerpt(true);
+          setExcerptSaveNotice(null);
+          setExcerptReloadRequired(false);
+          window.setTimeout(() => setSavedExcerpt(false), 1600);
           setPendingBox(null);
           setExcerptNote('');
-          setExcerptReloadRequired(false);
-          setExcerptSaveNotice(null);
         }
+        onToast('success', `已保存 P.${targetPage} 框选摘录`);
         // Only refresh the sidebar for targetDocId if it is still the active document (P09).
         if (activeDocIdRef.current === targetDocId) {
           await refreshExcerpts(targetDocId);
@@ -1056,17 +1195,32 @@ export function PdfPptModule({
         // P0-01: keep the draft and surface a clear reload hint instead of
         // clearing the selection/note that the user just framed.
         const failure = describeExcerptSaveFailure(res);
-        setExcerptSaveNotice(failure.message);
-        setExcerptReloadRequired(failure.reloadRequired);
+        if (applyReceipt) {
+          setExcerptSaveNotice(failure.message);
+          setExcerptReloadRequired(failure.reloadRequired);
+        }
         onToast('error', failure.message);
       }
     } catch (error) {
       const message = `保存摘录异常：${error instanceof Error ? error.message : String(error)}`;
-      setExcerptSaveNotice(message);
-      setExcerptReloadRequired(false);
+      const applyReceipt = shouldApplyExcerptReceipt({
+        currentRendered: latestRenderedRef.current,
+        target: {
+          docId: targetDocId,
+          page: targetPage,
+          sourceVersion: expectedSourceVersion
+        },
+        currentDraftRev: draftRevRef.current,
+        submittedDraftRev: savedRev
+      });
+      if (applyReceipt) {
+        setExcerptSaveNotice(message);
+        setExcerptReloadRequired(false);
+      }
       onToast('error', message);
     } finally {
-      setSavingExcerpt(false);
+      saveInFlightCountRef.current = Math.max(0, saveInFlightCountRef.current - 1);
+      setSavingExcerpt(saveInFlightCountRef.current > 0);
     }
   };
 
@@ -1089,33 +1243,36 @@ export function PdfPptModule({
     }
   };
 
-  const handleConvertExcerptToQuestion = async (excerpt: DocumentExcerpt): Promise<void> => {
-    if (!onCreateQuestionFromExcerpt) return;
+  const handleConvertExcerptToQuestion = async (
+    excerpt: DocumentExcerpt
+  ): Promise<string | null> => {
+    if (!onCreateQuestionFromExcerpt) return null;
+    if (!window.studydesk?.pdf?.promoteExcerptToPracticeV3) {
+      onToast('error', '当前版本未提供转错题接口，请重启应用后重试');
+      return null;
+    }
     try {
-      const ok = await onCreateQuestionFromExcerpt({
-        subject: excerpt.subject || activeDoc?.subject || '未分类',
-        chapter: activeDoc?.title || '',
-        type: 'essay',
-        stem:
-          excerpt.note ||
-          `【文档摘录 P.${excerpt.page}】${excerpt.quoteText.slice(0, 120) || excerpt.docTitle}`,
-        answer: '待补充参考答案',
-        analysis: '',
-        imageRelPath: excerpt.imageRelPath,
-        sourceAnchor: {
-          kind: 'pdf_excerpt',
-          refId: excerpt.id,
-          label: `${excerpt.docTitle} P.${excerpt.page}`,
-          page: excerpt.page
-        }
-      });
-      if (ok) onToast('success', `已将 P.${excerpt.page} 摘录加入「错题复练」`);
+      const res = await window.studydesk.pdf.promoteExcerptToPracticeV3(excerpt.id);
+      if (!res.ok) {
+        onToast('error', res.error || '转错题失败');
+        return null;
+      }
+      const suffix = res.questionId ? `（题号 ${res.questionId}）` : '';
+      onToast(
+        'success',
+        res.duplicate
+          ? `P.${excerpt.page} 摘录已在 Practice V3 题库中${suffix}`
+          : `已将 P.${excerpt.page} 摘录转为 Practice V3 错题${suffix}`
+      );
+      return res.questionId ?? null;
     } catch (error) {
       onToast('error', `转错题失败：${error instanceof Error ? error.message : String(error)}`);
+      return null;
     }
   };
 
   const applyKeyboardBox = (next: NormalizedBBox): void => {
+    if (!cropAvailable) return;
     draftRevRef.current += 1;
     const x = Math.min(0.95, Math.max(0, next.x));
     const y = Math.min(0.95, Math.max(0, next.y));
@@ -1130,6 +1287,16 @@ export function PdfPptModule({
   };
 
   const toggleKbdCrop = (): void => {
+    if (!cropAvailable) {
+      if (rendered?.ok) {
+        onToast(
+          'info',
+          rendered.canCropReason ||
+            '当前页只渲染出文本卡片，无法框选裁切；可先复制页文本或安装依赖后重试'
+        );
+      }
+      return;
+    }
     setKbdCropOpen((open) => {
       const next = !open;
       if (next && !pendingBox) {
@@ -1151,6 +1318,7 @@ export function PdfPptModule({
 
   useEffect(() => {
     if (!zoomCommand) return;
+    if (!consumeNonceOnce(consumedPdfZoomNonces, zoomCommand.nonce)) return;
     if (zoomCommand.action === 'in') stepPdfZoom(0.15);
     else if (zoomCommand.action === 'out') stepPdfZoom(-0.15);
     else resetPdfZoom();
@@ -1161,11 +1329,13 @@ export function PdfPptModule({
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.defaultPrevented) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.isComposing || event.keyCode === 229 || pdfComposingRef.current) return;
       if (
+        getTopModalCount() > 0 ||
         isPdfPagingSuspended({
           deleteConfirm: pendingDelete !== null,
           moreMenu: moreMenuOpen,
-          text: showText
+          text: showText && textVisible
         })
       ) {
         return;
@@ -1182,10 +1352,10 @@ export function PdfPptModule({
       }
       if (event.key === 'ArrowLeft' || event.key === 'PageUp') {
         event.preventDefault();
-        setPage((current) => Math.max(1, current - 1));
+        goToPage(page - 1);
       } else if (event.key === 'ArrowRight' || event.key === 'PageDown') {
         event.preventDefault();
-        setPage((current) => Math.min(totalPages, current + 1));
+        goToPage(page + 1);
       } else if (event.key === '[') {
         event.preventDefault();
         setShowShelf((visible) => !visible);
@@ -1196,7 +1366,7 @@ export function PdfPptModule({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeDoc, totalPages, pendingDelete, moreMenuOpen, showText]);
+  }, [activeDoc, totalPages, pendingDelete, moreMenuOpen, showText, textVisible, page]);
 
   // Esc closes exactly the most recently opened layer (delete confirm →
   // page text → more menu → keyboard crop), never all layers at once (B07).
@@ -1289,14 +1459,94 @@ export function PdfPptModule({
   useEffect(() => {
     const stage = readerStageRef.current;
     if (!stage || !activeDoc) return;
+    const applyWheelZoom = (event: WheelEvent): void => {
+      const zoomBefore = pdfZoom;
+      const delta = event.deltaY < 0 ? 0.1 : -0.1;
+      const zoomAfter = clampPdfZoom(zoomBefore + delta);
+      if (zoomAfter === zoomBefore) return;
+      const image = pageImageRef.current;
+      if (image) {
+        const rect = image.getBoundingClientRect();
+        const inside =
+          rect.width > 0 &&
+          rect.height > 0 &&
+          event.clientX >= rect.left &&
+          event.clientX <= rect.right &&
+          event.clientY >= rect.top &&
+          event.clientY <= rect.bottom;
+        if (inside) {
+          const point = normalizeCropPoint({
+            clientX: event.clientX,
+            clientY: event.clientY,
+            rect
+          });
+          if (point) {
+            mouseAnchorRef.current = {
+              ...point,
+              clientX: event.clientX,
+              clientY: event.clientY
+            };
+            pendingZoomAnchorRef.current = {
+              nx: point.x,
+              ny: point.y,
+              pointerClientX: event.clientX,
+              pointerClientY: event.clientY
+            };
+          } else {
+            pendingZoomAnchorRef.current = null;
+          }
+        } else {
+          pendingZoomAnchorRef.current = null;
+        }
+      } else {
+        pendingZoomAnchorRef.current = null;
+      }
+      setFitMode('custom');
+      setPdfZoom(zoomAfter);
+    };
     const onWheel = (event: WheelEvent): void => {
       if (!event.ctrlKey && !event.metaKey) return;
       event.preventDefault();
-      stepPdfZoom(event.deltaY < 0 ? 0.1 : -0.1);
+      // Coalesce high-frequency trackpad wheel events to one zoom per frame.
+      wheelZoomPendingRef.current = event;
+      if (wheelZoomRafRef.current !== null) return;
+      wheelZoomRafRef.current = requestAnimationFrame(() => {
+        wheelZoomRafRef.current = null;
+        const pending = wheelZoomPendingRef.current;
+        wheelZoomPendingRef.current = null;
+        if (pending) applyWheelZoom(pending);
+      });
     };
     stage.addEventListener('wheel', onWheel, { passive: false });
-    return () => stage.removeEventListener('wheel', onWheel);
-  }, [activeDoc, stepPdfZoom]);
+    return () => {
+      stage.removeEventListener('wheel', onWheel);
+      if (wheelZoomRafRef.current !== null) {
+        cancelAnimationFrame(wheelZoomRafRef.current);
+        wheelZoomRafRef.current = null;
+      }
+      wheelZoomPendingRef.current = null;
+    };
+  }, [activeDoc, pdfZoom]);
+
+  useEffect(() => {
+    const anchor = pendingZoomAnchorRef.current;
+    if (!anchor) return;
+    pendingZoomAnchorRef.current = null;
+    const stage = readerStageRef.current;
+    const image = pageImageRef.current;
+    if (!stage || !image) return;
+    const next = anchoredScrollFromImageRect({
+      scrollLeft: stage.scrollLeft,
+      scrollTop: stage.scrollTop,
+      pointerClientX: anchor.pointerClientX,
+      pointerClientY: anchor.pointerClientY,
+      imageRectAfter: image.getBoundingClientRect(),
+      normalizedX: anchor.nx,
+      normalizedY: anchor.ny
+    });
+    stage.scrollLeft = next.scrollLeft;
+    stage.scrollTop = next.scrollTop;
+  }, [pdfZoom, fitMode]);
 
   const startPaneDrag = (side: PdfPaneSide, event: ReactPointerEvent<HTMLDivElement>): void => {
     if (event.button !== 0) return;
@@ -1352,6 +1602,11 @@ export function PdfPptModule({
   };
 
   const layoutClass = `pdf-layout${!showShelf && !showExcerpts ? ' no-both' : !showShelf ? ' no-left' : !showExcerpts ? ' no-right' : ''}`;
+  const deleteConfirmCopy = describePdfDeleteConfirm(
+    pendingDelete,
+    pendingDeleteDocRef.current,
+    pendingDeleteExcerptRef.current
+  );
   const deleteConfirmPlacement =
     pendingDelete && deleteAnchor && typeof window !== 'undefined'
       ? placePdfDeleteConfirm(
@@ -1422,7 +1677,7 @@ export function PdfPptModule({
                 type="button"
                 className="icon-button pdf-page-step"
                 disabled={page <= 1}
-                onClick={() => setPage((current) => Math.max(1, current - 1))}
+                onClick={() => goToPage(page - 1)}
                 aria-label="上一页"
                 title="上一页（←）"
               >
@@ -1435,7 +1690,7 @@ export function PdfPptModule({
                 type="button"
                 className="icon-button pdf-page-step"
                 disabled={page >= totalPages}
-                onClick={() => setPage((current) => Math.min(totalPages, current + 1))}
+                onClick={() => goToPage(page + 1)}
                 aria-label="下一页"
                 title="下一页（→）"
               >
@@ -1572,22 +1827,65 @@ export function PdfPptModule({
                       }}
                     >
                       <CrosshairIcon size={14} strokeWidth={1.6} />
-                      <span>键盘框选</span>
-                      {kbdCropOpen ? <span className="pdf-more-meta">已开启</span> : null}
+                      <span>{cropAvailable ? '键盘框选' : '键盘框选（不可用）'}</span>
+                      {kbdCropOpen && cropAvailable ? (
+                        <span className="pdf-more-meta">已开启</span>
+                      ) : null}
                     </button>
                     <button
                       type="button"
                       role="menuitem"
                       className="pdf-more-item"
+                      disabled={!pageTextReady}
                       onClick={() => {
                         setMoreMenuOpen(false);
-                        if (!showText) markEscLayerOpened('text');
-                        setShowText((visible) => !visible);
+                        const current = resolveCurrentPageText(
+                          loadingPageRef.current,
+                          latestRenderedRef.current,
+                          activeDocIdRef.current,
+                          pageRef.current
+                        );
+                        if (!current.ready) {
+                          onToast('info', '正在加载当前页，暂不可查看文本');
+                        } else if (!current.text) {
+                          onToast('info', '本页无可提取文字');
+                          setShowText(false);
+                        } else {
+                          if (!showText) markEscLayerOpened('text');
+                          setShowText((visible) => !visible);
+                        }
                         moreTriggerRef.current?.focus();
                       }}
                     >
                       <EyeIcon size={14} strokeWidth={1.6} />
-                      <span>{showText ? '隐藏页文本' : '查看页文本'}</span>
+                      <span>{showText && textVisible ? '隐藏页文本' : '查看页文本'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="pdf-more-item"
+                      disabled={!pageTextReady}
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        const current = resolveCurrentPageText(
+                          loadingPageRef.current,
+                          latestRenderedRef.current,
+                          activeDocIdRef.current,
+                          pageRef.current
+                        );
+                        if (!current.ready) {
+                          onToast('info', '正在加载当前页，暂不可复制文本');
+                        } else if (!current.text) {
+                          onToast('info', '本页无可提取文字');
+                        } else {
+                          void window.studydesk?.copyText?.(current.text);
+                          onToast('info', '已复制本页文本');
+                        }
+                        moreTriggerRef.current?.focus();
+                      }}
+                    >
+                      <EyeIcon size={14} strokeWidth={1.6} />
+                      <span>复制页文本</span>
                     </button>
                     <div className="pdf-more-sep" role="separator" />
                     <button
@@ -1744,59 +2042,86 @@ export function PdfPptModule({
                   role="region"
                   aria-label="键盘坐标框选"
                 >
-                  <span className="filter-label">区域(%)</span>
-                  {(
-                    [
-                      ['X', 'x'],
-                      ['Y', 'y'],
-                      ['宽', 'width'],
-                      ['高', 'height']
-                    ] as const
-                  ).map(([label, key]) => (
-                    <label key={key} className="inline-label">
-                      {label}
-                      <input
-                        className="paper-input narrow mono"
-                        type="number"
-                        min={0}
-                        max={100}
-                        value={Math.round(((pendingBox?.[key] ?? 0.1) as number) * 100)}
-                        onChange={(e) => {
-                          const val = Math.min(100, Math.max(0, Number(e.target.value) || 0)) / 100;
-                          applyKeyboardBox({
-                            x: pendingBox?.x ?? 0.08,
-                            y: pendingBox?.y ?? 0.1,
-                            width: pendingBox?.width ?? 0.84,
-                            height: pendingBox?.height ?? 0.4,
-                            [key]: val
-                          });
-                        }}
-                      />
-                    </label>
-                  ))}
-                  <button
-                    type="button"
-                    className="ghost-button compact"
-                    onClick={() => applyKeyboardBox({ x: 0.05, y: 0.05, width: 0.9, height: 0.45 })}
-                  >
-                    上半页
-                  </button>
-                  <button
-                    type="button"
-                    className="ghost-button compact"
-                    onClick={() => applyKeyboardBox({ x: 0.05, y: 0.5, width: 0.9, height: 0.45 })}
-                  >
-                    下半页
-                  </button>
-                  <button
-                    type="button"
-                    className="ghost-button compact"
-                    onClick={() =>
-                      applyKeyboardBox({ x: 0.02, y: 0.02, width: 0.96, height: 0.96 })
-                    }
-                  >
-                    整页
-                  </button>
+                  {!cropAvailable ? (
+                    <>
+                      <span>
+                        {rendered.canCropReason || '当前页不可框选：只渲染出文本卡片，无法裁切截图'}
+                      </span>
+                      {rendered.dependencyHint ? (
+                        <button
+                          type="button"
+                          className="ghost-button compact"
+                          onClick={() =>
+                            void window.studydesk?.copyText?.(rendered.dependencyHint ?? '')
+                          }
+                          title={rendered.dependencyHint}
+                        >
+                          复制安装命令
+                        </button>
+                      ) : null}
+                    </>
+                  ) : (
+                    <>
+                      <span className="filter-label">区域(%)</span>
+                      {(
+                        [
+                          ['X', 'x'],
+                          ['Y', 'y'],
+                          ['宽', 'width'],
+                          ['高', 'height']
+                        ] as const
+                      ).map(([label, key]) => (
+                        <label key={key} className="inline-label">
+                          {label}
+                          <input
+                            className="paper-input narrow mono"
+                            type="number"
+                            min={0}
+                            max={100}
+                            value={Math.round(((pendingBox?.[key] ?? 0.1) as number) * 100)}
+                            onChange={(e) => {
+                              const val =
+                                Math.min(100, Math.max(0, Number(e.target.value) || 0)) / 100;
+                              applyKeyboardBox({
+                                x: pendingBox?.x ?? 0.08,
+                                y: pendingBox?.y ?? 0.1,
+                                width: pendingBox?.width ?? 0.84,
+                                height: pendingBox?.height ?? 0.4,
+                                [key]: val
+                              });
+                            }}
+                          />
+                        </label>
+                      ))}
+                      <button
+                        type="button"
+                        className="ghost-button compact"
+                        onClick={() =>
+                          applyKeyboardBox({ x: 0.05, y: 0.05, width: 0.9, height: 0.45 })
+                        }
+                      >
+                        上半页
+                      </button>
+                      <button
+                        type="button"
+                        className="ghost-button compact"
+                        onClick={() =>
+                          applyKeyboardBox({ x: 0.05, y: 0.5, width: 0.9, height: 0.45 })
+                        }
+                      >
+                        下半页
+                      </button>
+                      <button
+                        type="button"
+                        className="ghost-button compact"
+                        onClick={() =>
+                          applyKeyboardBox({ x: 0.02, y: 0.02, width: 0.96, height: 0.96 })
+                        }
+                      >
+                        整页
+                      </button>
+                    </>
+                  )}
                 </div>
               ) : null}
               <div className="pdf-canvas-wrap">
@@ -1805,7 +2130,7 @@ export function PdfPptModule({
                 ) : rendered?.ok && rendered.imageUrl ? (
                   <div
                     ref={stageRef}
-                    className={`pdf-page-frame${cropMode ? ' is-cropping' : ''}${fitMode === 'page' ? ' is-fit-page' : ''}`}
+                    className={`pdf-page-frame${cropMode && cropAvailable ? ' is-cropping' : ''}${fitMode === 'page' ? ' is-fit-page' : ''}${fitMode === 'custom' ? ' is-custom' : ''}`}
                     style={
                       fitMode === 'custom'
                         ? { width: `${Math.round(pdfZoom * 100)}%`, maxWidth: 'none' }
@@ -1817,11 +2142,61 @@ export function PdfPptModule({
                     onPointerCancel={() => setDragStart(null)}
                   >
                     <img
+                      ref={pageImageRef}
                       src={rendered.imageUrl}
                       alt={`${activeDoc.title} 第 ${page} 页`}
                       draggable={false}
                     />
-                    {pendingBox ? (
+                    {!cropAvailable ? (
+                      <div
+                        className="pdf-crop-unavailable-note"
+                        role="status"
+                        data-testid="pdf-crop-unavailable"
+                      >
+                        <span>
+                          {rendered.canCropReason || '当前页只渲染出文本卡片，无法框选裁切'}
+                        </span>
+                        {currentPageText.text ? (
+                          <button
+                            type="button"
+                            className="ghost-button compact"
+                            disabled={!pageTextReady}
+                            onClick={() => {
+                              const current = resolveCurrentPageText(
+                                loadingPageRef.current,
+                                latestRenderedRef.current,
+                                activeDocIdRef.current,
+                                pageRef.current
+                              );
+                              if (!current.ready || !current.text) {
+                                onToast('info', '正在加载当前页，暂不可复制文本');
+                                return;
+                              }
+                              void window.studydesk?.copyText?.(current.text);
+                              onToast('info', '已复制本页文本');
+                            }}
+                          >
+                            复制页文本
+                          </button>
+                        ) : (
+                          <span className="pdf-crop-unavailable-note-muted">本页无可提取文字</span>
+                        )}
+                        {rendered.dependencyHint ? (
+                          <button
+                            type="button"
+                            className="ghost-button compact"
+                            title={rendered.dependencyHint}
+                            onClick={() => {
+                              void window.studydesk?.copyText?.(rendered.dependencyHint ?? '');
+                              onToast('info', '已复制安装命令');
+                            }}
+                          >
+                            复制安装命令
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
+                    {pendingBox && cropAvailable ? (
                       <div
                         className="pdf-crop-box"
                         style={{
@@ -1859,7 +2234,7 @@ export function PdfPptModule({
                 )}
               </div>
 
-              {pendingBox ? (
+              {pendingBox && cropAvailable ? (
                 <div className="pdf-excerpt-composer sa-floating-composer">
                   {excerptSaveNotice ? (
                     <div
@@ -1892,12 +2267,22 @@ export function PdfPptModule({
                     value={excerptNote}
                     onChange={(e) => {
                       draftRevRef.current += 1;
-                      setExcerptNote(e.target.value);
+                      const nextNote = e.target.value;
+                      setExcerptNote(nextNote);
+                      if (
+                        activeDocId &&
+                        renderedSnapshotMatchesTarget(rendered, activeDocId, page)
+                      ) {
+                        draftStoreRef.current.save(
+                          pdfDraftKey(activeDocId, page, rendered?.sourceVersion ?? ''),
+                          { box: pendingBox, note: nextNote, rev: draftRevRef.current }
+                        );
+                      }
                     }}
                   />
                   <StableActionButton
                     className="paper-button primary compact pdf-excerpt-save"
-                    idleLabel={`保存 P.${page} 摘录`}
+                    idleLabel={cropAvailable ? `保存 P.${page} 摘录` : '当前页不可框选'}
                     busyLabel="保存中…"
                     doneLabel="已保存"
                     phase={savingExcerpt ? 'busy' : savedExcerpt ? 'done' : 'idle'}
@@ -1910,7 +2295,7 @@ export function PdfPptModule({
                       '已保存'
                     ]}
                     spinner
-                    disabled={savingExcerpt}
+                    disabled={savingExcerpt || !cropAvailable}
                     onClick={() => void handleSaveExcerpt()}
                   />
                   <StableActionButton
@@ -1918,6 +2303,14 @@ export function PdfPptModule({
                     idleLabel="取消"
                     onClick={() => {
                       draftRevRef.current += 1;
+                      if (
+                        activeDocId &&
+                        renderedSnapshotMatchesTarget(rendered, activeDocId, page)
+                      ) {
+                        draftStoreRef.current.clear(
+                          pdfDraftKey(activeDocId, page, rendered?.sourceVersion ?? '')
+                        );
+                      }
                       setPendingBox(null);
                       setExcerptNote('');
                     }}
@@ -1925,7 +2318,7 @@ export function PdfPptModule({
                 </div>
               ) : null}
 
-              {showText && rendered?.pageText ? (
+              {showText && textVisible && rendered ? (
                 <div
                   className="sa-side-panel pdf-text-drawer"
                   role="dialog"
@@ -1943,6 +2336,24 @@ export function PdfPptModule({
                     />
                   </div>
                   <pre className="agent-code">{rendered.pageText}</pre>
+                </div>
+              ) : null}
+              {showText &&
+              !loadingPage &&
+              !textVisible &&
+              renderedSnapshotMatchesTarget(rendered, activeDocId, page) ? (
+                <div
+                  className="pdf-text-empty-note sa-floating-notice"
+                  role="status"
+                  data-testid="pdf-text-empty-note"
+                >
+                  本页无可提取文字
+                  <StableActionButton
+                    className="ghost-button compact"
+                    idleLabel="知道了"
+                    reserveLabels={['知道了']}
+                    onClick={() => setShowText(false)}
+                  />
                 </div>
               ) : null}
             </div>
@@ -1992,7 +2403,7 @@ export function PdfPptModule({
                             <button
                               type="button"
                               className="thumb-button"
-                              onClick={() => setPage(item.page)}
+                              onClick={() => goToPage(item.page)}
                               title={`跳回第 ${item.page} 页`}
                             >
                               <img
@@ -2010,7 +2421,7 @@ export function PdfPptModule({
                                 <button
                                   type="button"
                                   className="anchor-button"
-                                  onClick={() => setPage(item.page)}
+                                  onClick={() => goToPage(item.page)}
                                 >
                                   P.{item.page}
                                 </button>
@@ -2019,7 +2430,21 @@ export function PdfPptModule({
                                     className="ghost-button compact pdf-excerpt-question-btn"
                                     idleLabel="转错题"
                                     icon={<CheckListIcon size={12} strokeWidth={1.6} />}
-                                    onClick={() => void handleConvertExcerptToQuestion(item)}
+                                    onClick={() => {
+                                      void handleConvertExcerptToQuestion(item).then(
+                                        (questionId) => {
+                                          if (!questionId) return;
+                                          try {
+                                            window.sessionStorage.setItem(
+                                              'studydesk.practice.v3.focusQuestion',
+                                              questionId
+                                            );
+                                          } catch {
+                                            // The question id is still in the success toast.
+                                          }
+                                        }
+                                      );
+                                    }}
                                     title="转成错题进入复练池"
                                   />
                                 ) : null}
@@ -2196,6 +2621,7 @@ export function PdfPptModule({
           }}
         >
           <PdfDeleteConfirm
+            confirm={deleteConfirmCopy}
             placement={deleteConfirmPlacement}
             popoverRef={confirmRef}
             cancelRef={confirmCancelRef}

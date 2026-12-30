@@ -162,6 +162,12 @@ export function registerVaultWorkspaceIpc(
         const result = await handler(args[0] as never);
         if (writes && obj(result) && result.ok === true && result.unchanged !== true) {
           const request = obj(args[0]) ? args[0] : {};
+          const deletedRelPath =
+            channel === VAULT_WORKSPACE_IPC.Trash && string(result.relPath) ? result.relPath : null;
+          const deletedDirectory =
+            channel === VAULT_WORKSPACE_IPC.Trash && typeof result.isDirectory === 'boolean'
+              ? result.isDirectory
+              : undefined;
           const relPaths = [
             result.relPath,
             result.assetRelPath,
@@ -194,6 +200,8 @@ export function registerVaultWorkspaceIpc(
               ...(isMove && typeof result.isDirectory === 'boolean'
                 ? { isDirectory: result.isDirectory }
                 : {}),
+              ...(deletedRelPath ? { oldRelPath: deletedRelPath } : {}),
+              ...(typeof deletedDirectory === 'boolean' ? { isDirectory: deletedDirectory } : {}),
               ...(string(request.opId) ? { opId: request.opId } : {})
             });
           } catch {

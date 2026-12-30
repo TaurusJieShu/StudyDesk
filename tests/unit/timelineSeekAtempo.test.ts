@@ -674,20 +674,34 @@ describe('timeline range algebra', () => {
     expect(computeRangeOverlapRatio(0, 10, [])).toBe(0);
   });
 
-  it('shouldSkipRevisitAudio uses the 0.8 overlap threshold and custom thresholds', () => {
+  it('shouldSkipRevisitAudio skips only when the uncovered tail is below tolerance', () => {
+    // 100–118 covered, 2s new tail: keep the whole chunk (P0-2) so the tail
+    // is never silently lost.
     expect(shouldSkipRevisitAudio(100, 120, [[100, 118]])).toEqual({
-      skip: true,
-      overlapRatio: 0.9
+      skip: false,
+      overlapRatio: 0.9,
+      uncoveredSeconds: 2
     });
     expect(shouldSkipRevisitAudio(100, 120, [[100, 110]])).toEqual({
       skip: false,
-      overlapRatio: 0.5
+      overlapRatio: 0.5,
+      uncoveredSeconds: 10
     });
-    expect(shouldSkipRevisitAudio(0, 10, [[0, 8]])).toEqual({ skip: true, overlapRatio: 0.8 });
-    expect(shouldSkipRevisitAudio(100, 120, [[100, 110]], 0.5)).toEqual({
-      skip: true,
-      overlapRatio: 0.5
+    expect(shouldSkipRevisitAudio(0, 10, [[0, 8]])).toEqual({
+      skip: false,
+      overlapRatio: 0.8,
+      uncoveredSeconds: 2
     });
+    // A full repeat (only sample-error residue) is skipped.
+    const residue = shouldSkipRevisitAudio(0, 10, [[0, 9.8]]);
+    expect(residue.skip).toBe(true);
+    expect(residue.overlapRatio).toBeCloseTo(0.98, 5);
+    expect(residue.uncoveredSeconds).toBeCloseTo(0.2, 5);
+    // Custom tail tolerance (1s) applies to the uncovered remainder.
+    const tolerant = shouldSkipRevisitAudio(100, 120, [[100, 119.5]], 1);
+    expect(tolerant.skip).toBe(true);
+    expect(tolerant.overlapRatio).toBeCloseTo(0.975, 5);
+    expect(tolerant.uncoveredSeconds).toBeCloseTo(0.5, 5);
     expect(
       shouldSkipRevisitAudio(
         100,
@@ -695,23 +709,36 @@ describe('timeline range algebra', () => {
         [
           [90, 110],
           [110, 125]
-        ],
-        0.8
+        ]
       )
     ).toEqual({
       skip: true,
-      overlapRatio: 1
+      overlapRatio: 1,
+      uncoveredSeconds: 0
     });
   });
 
   it('shouldSkipRevisitAudio never skips short or invalid ranges', () => {
-    expect(shouldSkipRevisitAudio(10, 10, [[0, 20]])).toEqual({ skip: false, overlapRatio: 0 });
-    expect(shouldSkipRevisitAudio(12, 10, [[0, 20]])).toEqual({ skip: false, overlapRatio: 0 });
+    expect(shouldSkipRevisitAudio(10, 10, [[0, 20]])).toEqual({
+      skip: false,
+      overlapRatio: 0,
+      uncoveredSeconds: 0
+    });
+    expect(shouldSkipRevisitAudio(12, 10, [[0, 20]])).toEqual({
+      skip: false,
+      overlapRatio: 0,
+      uncoveredSeconds: 0
+    });
     expect(shouldSkipRevisitAudio(Number.NaN, 10, [[0, 20]])).toEqual({
       skip: false,
-      overlapRatio: 0
+      overlapRatio: 0,
+      uncoveredSeconds: 0
     });
-    expect(shouldSkipRevisitAudio(10, 20, [])).toEqual({ skip: false, overlapRatio: 0 });
+    expect(shouldSkipRevisitAudio(10, 20, [])).toEqual({
+      skip: false,
+      overlapRatio: 0,
+      uncoveredSeconds: 10
+    });
   });
 
   it('computeMissingRanges finds gaps for continuous, skipped-gap and rewind-revisit coverage', () => {

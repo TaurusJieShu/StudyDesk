@@ -1,4 +1,6 @@
 import {
+  memo,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -15,7 +17,12 @@ import { desktopShortcutLabels } from '../../../../shared/shortcutLabels';
 import { resolveNoteEditorShortcutCommand } from '../../../../shared/shortcutRegistry';
 import { useEffectiveShortcuts } from '../../features/shortcuts/effectiveShortcuts';
 import { VaultOutlinePanel, type VaultHeading } from './VaultOutlinePanel';
+import { StableActionButton } from '../../ui/StableActionButton';
 import type { VaultTabsAction, VaultTabsState } from './vaultTabsState';
+import {
+  isVaultCopyTabUnchanged,
+  type VaultCloseEligibilitySnapshot
+} from './vaultCopyRecovery';
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
@@ -67,8 +74,130 @@ export type VaultEditorPaneProps = {
   onClickWikilink?: (target: string) => void;
   saveStatus?: Record<string, string>;
   notice?: string;
+  conflictTabId?: string;
+  conflictReasons?: string[];
+  failureReasons?: Record<string, string>;
+  copySnapshot?: VaultCloseEligibilitySnapshot | null;
+  onRetry?: (tabId: string) => void;
+  onCloseFailedTab?: (tabId: string) => void | Promise<unknown>;
+  flashcardEntry?: {
+    dueCount: number;
+    open: boolean;
+    onToggle: () => void;
+  };
   assetVersion?: number;
 };
+
+type VaultEditorTabProps = {
+  tabId: string;
+  title: string;
+  body: string;
+  viewMode: 'live' | 'reading' | 'source';
+  contentEpoch: number;
+  doc?: VaultDocument;
+  assetVersion: number;
+  showReaderClass: boolean;
+  onPatchProperties: (
+    tabId: string,
+    ops: VaultPropertyPatchOp[]
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onClickWikilink?: (target: string) => void;
+  onDraftChange: (tabId: string, body: string) => void;
+  onSave: (tabId: string) => void;
+  onToggleSourceMode: (tabId: string) => void;
+  onCompositionChange: (tabId: string, composing: boolean) => void;
+  onPasteImage: (tabId: string, file: File) => Promise<string | null>;
+  onEditorReady: (tabId: string, editor: LiveMarkdownEditorHandle | null) => void;
+  onPasteImageFallback: (tabId: string, snippet: string) => void;
+};
+
+export const VaultEditorTab = memo(
+  function VaultEditorTab({
+    tabId,
+    title,
+    body,
+    viewMode,
+    contentEpoch,
+    doc,
+    assetVersion,
+    showReaderClass,
+    onPatchProperties,
+    onClickWikilink,
+    onDraftChange,
+    onSave,
+    onToggleSourceMode,
+    onCompositionChange,
+    onPasteImage,
+    onEditorReady,
+    onPasteImageFallback
+  }: VaultEditorTabProps) {
+    const locked = Boolean(doc?.readOnly || doc?.protection.locked);
+    return (
+      <>
+        {doc ? (
+          <>
+            <h1>{title}</h1>
+            <VaultPropertiesPanel
+              properties={doc.properties}
+              editable={!doc.readOnly && !doc.protection.locked}
+              onPatchProperties={(ops) => onPatchProperties(tabId, ops)}
+            />
+            <div className={showReaderClass ? 'vault-reader-body' : undefined}>
+              {viewMode === 'reading' || locked ? (
+                renderPaperMarkdown(body, {
+                  stripYamlFrontmatter: false,
+                  headingIdPrefix: `vault-outline-${tabId}-`,
+                  resolveImageSrc: (src) => resolveAsset(doc, src, assetVersion),
+                  ...(onClickWikilink ? { onClickWikilink } : {})
+                })
+              ) : (
+                <LiveMarkdownEditor
+                  key={`${tabId}-${contentEpoch}`}
+                  ref={(editor) => onEditorReady(tabId, editor)}
+                  value={body}
+                  onChange={(next) => onDraftChange(tabId, next)}
+                  onSave={() => onSave(tabId)}
+                  onToggleSourceMode={() => onToggleSourceMode(tabId)}
+                  onCompositionStateChange={(composing) => onCompositionChange(tabId, composing)}
+                  onPasteImageFile={async (file) => {
+                    const snippet = await onPasteImage(tabId, file);
+                    if (snippet) onPasteImageFallback(tabId, snippet);
+                  }}
+                  disableTimestampShortcut
+                  readOnly={locked}
+                  resolveImageSrc={(src) => resolveAsset(doc, src, assetVersion)}
+                  {...(onClickWikilink ? { onClickWikilink } : {})}
+                  headingIdPrefix={`vault-outline-${tabId}-`}
+                  sourceMode={viewMode === 'source'}
+                />
+              )}
+            </div>
+          </>
+        ) : (
+          <p className="vault-missing-loading">笔记文件已失效，请从目录恢复后重试</p>
+        )}
+      </>
+    );
+  },
+  (prev, next) =>
+    prev.tabId === next.tabId &&
+    prev.title === next.title &&
+    prev.body === next.body &&
+    prev.viewMode === next.viewMode &&
+    prev.contentEpoch === next.contentEpoch &&
+    prev.doc === next.doc &&
+    prev.assetVersion === next.assetVersion &&
+    prev.showReaderClass === next.showReaderClass &&
+    prev.onPatchProperties === next.onPatchProperties &&
+    prev.onDraftChange === next.onDraftChange &&
+    prev.onSave === next.onSave &&
+    prev.onToggleSourceMode === next.onToggleSourceMode &&
+    prev.onCompositionChange === next.onCompositionChange &&
+    prev.onPasteImage === next.onPasteImage &&
+    prev.onEditorReady === next.onEditorReady &&
+    prev.onPasteImageFallback === next.onPasteImageFallback &&
+    prev.onClickWikilink === next.onClickWikilink
+);
 
 function resolveAsset(doc: VaultDocument, raw: string, assetVersion: number): string | null {
   const trimmed = raw.trim();
@@ -96,6 +225,106 @@ function resolveAsset(doc: VaultDocument, raw: string, assetVersion: number): st
   }
 }
 
+function VaultDocumentStatus({
+  visible,
+  tone,
+  doc,
+  tab,
+  notice,
+  conflictReasons,
+  failureReason,
+  locked,
+  onReload,
+  onSaveCopy,
+  onClearStaleLock,
+  onOverwrite,
+  onRetry,
+  onCloseFailedTab
+}: {
+  visible: boolean;
+  tone: string;
+  doc?: VaultDocument;
+  tab: VaultTabsState['tabs'][number];
+  notice?: string;
+  conflictReasons?: string[];
+  failureReason?: string;
+  locked: boolean;
+  onReload: (tabId: string) => void;
+  onSaveCopy: (tabId: string) => void;
+  onClearStaleLock?: (tabId: string) => void;
+  onOverwrite: (tabId: string, diskSha256: string) => void;
+  onRetry?: (tabId: string) => void;
+  onCloseFailedTab?: (tabId: string) => void | Promise<unknown>;
+}) {
+  if (!visible) return null;
+  return (
+    <div className={`vault-status-overlay ${tone}`} role="status">
+      <span className="vault-status-icon" aria-hidden="true">
+        <WarningIcon size={15} />
+      </span>
+      <div className="vault-status-messages">
+        {locked && <span>{doc?.readOnlyReason || doc?.protection.reason || '此笔记已锁定'}</span>}
+        {tab.missing && <span>文件已移除</span>}
+        {tab.conflict?.code === 'conflict' && <span>{tab.conflict.error}</span>}
+        {conflictReasons?.map((reason) => (
+          <span key={reason}>{reason}</span>
+        ))}
+        {failureReason && tab.conflict?.code !== 'conflict' && <span>{failureReason}</span>}
+        {notice && <span>{notice}</span>}
+      </div>
+      <div className="vault-status-actions">
+        {onRetry && (
+          <StableActionButton
+            className="ghost-button compact"
+            idleLabel="重试"
+            onClick={() => onRetry(tab.tabId)}
+          />
+        )}
+        {onCloseFailedTab && (
+          <button type="button" onClick={() => onCloseFailedTab(tab.tabId)}>
+            关闭原草稿
+          </button>
+        )}
+        {tab.conflict?.code === 'conflict' && (
+          <button type="button" onClick={() => onReload(tab.tabId)}>
+            重新加载磁盘版本
+          </button>
+        )}
+        {(locked || tab.conflict || tab.missing || failureReason) && (
+          <StableActionButton
+            className="ghost-button compact"
+            idleLabel={`另存为${locked ? '无绑定' : ''}副本`}
+            onClick={() => onSaveCopy(tab.tabId)}
+          />
+        )}
+        {tab.missing && (
+          <button type="button" onClick={() => onReload(tab.tabId)}>
+            重新读取
+          </button>
+        )}
+        {doc?.protection.canClearStaleLock && onClearStaleLock && (
+          <button type="button" onClick={() => onClearStaleLock(tab.tabId)}>
+            解除过期锁定
+          </button>
+        )}
+        {tab.conflict?.code === 'conflict' && (
+          <button
+            type="button"
+            onClick={() =>
+              onOverwrite(
+                tab.tabId,
+                tab.conflict?.code === 'conflict' ? tab.conflict.diskSha256 : ''
+              )
+            }
+          >
+            用当前内容覆盖
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function VaultEditorPane(p: VaultEditorPaneProps) {
   const shortcuts = desktopShortcutLabels();
   const outline = p.outline;
@@ -103,7 +332,59 @@ export function VaultEditorPane(p: VaultEditorPaneProps) {
   const containers = useRef<Record<string, HTMLDivElement | null>>({});
   const [moreOpen, setMoreOpen] = useState(false);
   const active = p.state.tabs.find((t) => t.tabId === p.state.activeTabId);
+  const copyCloseReady =
+    p.copySnapshot !== undefined &&
+    p.copySnapshot !== null &&
+    isVaultCopyTabUnchanged(
+      p.copySnapshot,
+      p.state.tabs.find((tab) => tab.tabId === p.copySnapshot?.tabId) ?? null
+    );
   const effectiveBindings = useEffectiveShortcuts();
+  const pRef = useRef(p);
+  pRef.current = p;
+
+  const setContainer = useCallback((tabId: string, el: HTMLDivElement | null): void => {
+    containers.current[tabId] = el;
+  }, []);
+  const setEditor = useCallback((tabId: string, editor: LiveMarkdownEditorHandle | null): void => {
+    editors.current[tabId] = editor;
+  }, []);
+  const handleToggleSourceMode = useCallback((tabId: string) => {
+    const current = pRef.current;
+    const tab = current.state.tabs.find((item) => item.tabId === tabId);
+    if (!tab) return;
+    current.dispatch({
+      type: 'setTabViewMode',
+      tabId,
+      viewMode: tab.viewMode === 'source' ? 'live' : 'source'
+    });
+  }, []);
+  const handlePasteImageFallback = useCallback((tabId: string, snippet: string) => {
+    if (editors.current[tabId]?.insertSnippet(snippet, { immediate: true })) {
+      pRef.current.onSave(tabId);
+    }
+  }, []);
+  const handlePatchProperties = useCallback(
+    (tabId: string, operations: VaultPropertyPatchOp[]) =>
+      pRef.current.onPatchProperties(tabId, operations),
+    []
+  );
+  const handleDraftChange = useCallback((tabId: string, body: string) => {
+    pRef.current.onDraftChange(tabId, body);
+  }, []);
+  const handleSave = useCallback((tabId: string) => {
+    pRef.current.onSave(tabId);
+  }, []);
+  const handleCompositionChange = useCallback((tabId: string, composing: boolean) => {
+    pRef.current.onCompositionChange(tabId, composing);
+  }, []);
+  const handlePasteImage = useCallback((tabId: string, file: File) => {
+    return pRef.current.onPasteImage(tabId, file);
+  }, []);
+  const stableOnClickWikilink = useCallback((target: string) => {
+    pRef.current.onClickWikilink?.(target);
+  }, []);
+  const hasOnClickWikilink = Boolean(p.onClickWikilink);
 
   // Pane-level keyboard owner (bubbling phase): editor textareas stop propagation on
   // matched shortcuts, while non-text areas / toolbar buttons still trigger effective save
@@ -145,8 +426,11 @@ export function VaultEditorPane(p: VaultEditorPaneProps) {
     setMoreOpen(false);
   }, [active?.tabId]);
 
-  // The shared editor currently emits fixed test IDs; isolate IDs in retained hidden panes.
+  // The shared editor emits fixed test IDs; production keeps stable IDs, while tests
+  // isolate retained hidden panes so querySelector always targets the active editor.
   useLayoutEffect(() => {
+    const env = (import.meta as ImportMeta & { env?: { MODE?: string } }).env;
+    if (env?.MODE !== 'test') return undefined;
     const observers: MutationObserver[] = [];
     for (const tab of p.state.tabs) {
       const container = containers.current[tab.tabId];
@@ -167,19 +451,21 @@ export function VaultEditorPane(p: VaultEditorPaneProps) {
       observers.push(observer);
     }
     return () => observers.forEach((observer) => observer.disconnect());
-  });
+  }, [p.active, p.state.activeTabId, p.state.tabs]);
 
   const activeDoc = active && p.documents[active.tabId];
   const pathParts = active?.relPath.split('/') ?? [];
   const assetVersion = p.assetVersion ?? activeDoc?.assetVersion ?? 0;
   const headingPrefix = active ? `vault-outline-${active.tabId}-` : '';
   const outlineHeadings: VaultHeading[] = active
-    ? extractMarkdownHeadings(active.body, headingPrefix).map((h, index) => ({
-        level: h.level,
-        text: h.text,
-        id: h.id,
-        index
-      }))
+    ? !p.outline
+      ? []
+      : extractMarkdownHeadings(active.body, headingPrefix).map((h, index) => ({
+          level: h.level,
+          text: h.text,
+          id: h.id,
+          index
+        }))
     : [];
   const navigateHeading = (h: VaultHeading) => {
     const container = active ? containers.current[active.tabId] : null;
@@ -376,6 +662,21 @@ export function VaultEditorPane(p: VaultEditorPaneProps) {
                 <FolderOpenIcon size={15} />
                 <span>打开 Vault 目录</span>
               </button>
+              {p.flashcardEntry ? (
+                <button
+                  type="button"
+                  className="vault-secondary-button vault-welcome-flashcards"
+                  onClick={p.flashcardEntry.onToggle}
+                  data-testid="vault-welcome-flashcards"
+                >
+                  <span>闪卡复习</span>
+                  {p.flashcardEntry.dueCount > 0 ? (
+                    <span className="vault-flashcard-count">
+                      {p.flashcardEntry.dueCount > 99 ? '99+' : p.flashcardEntry.dueCount}
+                    </span>
+                  ) : null}
+                </button>
+              ) : null}
             </div>
             {(p.recent?.length ?? 0) > 0 && (
               <section className="vault-welcome-recent" aria-label="最近打开">
@@ -416,7 +717,15 @@ export function VaultEditorPane(p: VaultEditorPaneProps) {
             const testActive = isActive && p.active !== false;
             const locked = Boolean(doc?.readOnly || doc?.protection.locked);
             const hasStatus =
-              isActive && Boolean(locked || tab.conflict || tab.missing || p.notice);
+              isActive &&
+              Boolean(
+                locked ||
+                tab.conflict ||
+                tab.missing ||
+                p.failureReasons?.[tab.tabId] ||
+                (p.conflictTabId === tab.tabId && p.conflictReasons?.length) ||
+                p.notice
+              );
             const statusTone = tab.conflict || tab.missing ? 'is-danger' : 'is-warning';
             return (
               <div
@@ -424,117 +733,60 @@ export function VaultEditorPane(p: VaultEditorPaneProps) {
                 hidden={!isActive}
                 inert={!isActive}
                 className="vault-document"
-                ref={(el) => {
-                  containers.current[tab.tabId] = el;
-                }}
+                ref={(el) => setContainer(tab.tabId, el)}
                 {...(testActive ? { 'data-testid': 'vault-reader' } : {})}
               >
-                {doc ? (
-                  <>
-                    {hasStatus && (
-                      <div className={`vault-status-overlay ${statusTone}`} role="status">
-                        <span className="vault-status-icon" aria-hidden="true">
-                          <WarningIcon size={15} />
-                        </span>
-                        <div className="vault-status-messages">
-                          {locked && (
-                            <span>
-                              {doc.readOnlyReason || doc.protection.reason || '此笔记已锁定'}
-                            </span>
-                          )}
-                          {tab.missing && <span>文件已移除</span>}
-                          {tab.conflict && <span>{tab.conflict.error}</span>}
-                          {p.notice && <span>{p.notice}</span>}
-                        </div>
-                        <div className="vault-status-actions">
-                          {tab.conflict?.code === 'conflict' && (
-                            <button type="button" onClick={() => p.onReload(tab.tabId)}>
-                              重新加载磁盘版本
-                            </button>
-                          )}
-                          {(locked || tab.conflict || tab.missing) && (
-                            <button type="button" onClick={() => p.onSaveCopy(tab.tabId)}>
-                              另存为{locked ? '无绑定' : ''}副本
-                            </button>
-                          )}
-                          {doc.protection.canClearStaleLock && p.onClearStaleLock && (
-                            <button type="button" onClick={() => p.onClearStaleLock?.(tab.tabId)}>
-                              解除过期锁定
-                            </button>
-                          )}
-                          {tab.conflict?.code === 'conflict' && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                p.onOverwrite(
-                                  tab.tabId,
-                                  tab.conflict!.code === 'conflict' ? tab.conflict!.diskSha256 : ''
-                                )
-                              }
-                            >
-                              用当前内容覆盖
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    )}
+                <VaultDocumentStatus
+                  visible={hasStatus}
+                  tone={statusTone}
+                  doc={doc}
+                  tab={tab}
+                  notice={p.notice}
+                  conflictReasons={p.conflictTabId === tab.tabId ? p.conflictReasons : undefined}
+                  failureReason={p.failureReasons?.[tab.tabId]}
+                  locked={locked}
+                  onReload={p.onReload}
+                  onSaveCopy={p.onSaveCopy}
+                  onClearStaleLock={p.onClearStaleLock}
+                  onOverwrite={p.onOverwrite}
+                  onRetry={
+                    p.failureReasons?.[tab.tabId] && tab.conflict?.code !== 'conflict'
+                      ? p.onRetry
+                      : undefined
+                  }
+                  onCloseFailedTab={
+                    copyCloseReady && p.copySnapshot?.tabId === tab.tabId
+                      ? p.onCloseFailedTab
+                      : undefined
+                  }
+                />
+                <div className="vault-document-scroll">
+                  {doc ? (
+                    <VaultEditorTab
+                      tabId={tab.tabId}
+                      title={tab.title}
+                      body={tab.body}
+                      viewMode={tab.viewMode}
+                      contentEpoch={tab.contentEpoch}
+                      doc={doc}
+                      assetVersion={assetVersion}
+                      showReaderClass={isActive}
+                      onPatchProperties={handlePatchProperties}
+                      onClickWikilink={hasOnClickWikilink ? stableOnClickWikilink : undefined}
+                      onDraftChange={handleDraftChange}
+                      onSave={handleSave}
+                      onToggleSourceMode={handleToggleSourceMode}
+                      onCompositionChange={handleCompositionChange}
+                      onPasteImage={handlePasteImage}
+                      onEditorReady={setEditor}
+                      onPasteImageFallback={handlePasteImageFallback}
+                    />
+                  ) : isActive ? (
                     <div className="vault-document-scroll">
-                      <h1>{tab.title}</h1>
-                      <VaultPropertiesPanel
-                        properties={doc.properties}
-                        editable={!doc.readOnly && !doc.protection.locked}
-                        onPatchProperties={(ops) => p.onPatchProperties(tab.tabId, ops)}
-                      />
-                      <div className={isActive ? 'vault-reader-body' : undefined}>
-                        {tab.viewMode === 'reading' || locked ? (
-                          renderPaperMarkdown(tab.body, {
-                            stripYamlFrontmatter: false,
-                            headingIdPrefix: `vault-outline-${tab.tabId}-`,
-                            resolveImageSrc: (src) => resolveAsset(doc, src, assetVersion),
-                            ...(p.onClickWikilink ? { onClickWikilink: p.onClickWikilink } : {})
-                          })
-                        ) : (
-                          <LiveMarkdownEditor
-                            ref={(editor) => {
-                              editors.current[tab.tabId] = editor;
-                            }}
-                            onPasteImageFile={async (file) => {
-                              const snippet = await p.onPasteImage(tab.tabId, file);
-                              if (
-                                snippet &&
-                                editors.current[tab.tabId]?.insertSnippet(snippet, {
-                                  immediate: true
-                                })
-                              )
-                                p.onSave(tab.tabId);
-                            }}
-                            value={tab.body}
-                            onChange={(body) => p.onDraftChange(tab.tabId, body)}
-                            onSave={() => p.onSave(tab.tabId)}
-                            onToggleSourceMode={() =>
-                              p.dispatch({
-                                type: 'setTabViewMode',
-                                tabId: tab.tabId,
-                                viewMode: tab.viewMode === 'source' ? 'live' : 'source'
-                              })
-                            }
-                            onCompositionStateChange={(composing) =>
-                              p.onCompositionChange(tab.tabId, composing)
-                            }
-                            disableTimestampShortcut
-                            readOnly={locked}
-                            resolveImageSrc={(src) => resolveAsset(doc, src, assetVersion)}
-                            {...(p.onClickWikilink ? { onClickWikilink: p.onClickWikilink } : {})}
-                            headingIdPrefix={`vault-outline-${tab.tabId}-`}
-                            sourceMode={tab.viewMode === 'source'}
-                          />
-                        )}
-                      </div>
+                      {tab.missing ? '笔记文件已移除，请从目录恢复后重试' : '正在加载笔记…'}
                     </div>
-                  </>
-                ) : (
-                  <div className="vault-document-scroll">正在加载笔记…</div>
-                )}
+                  ) : null}
+                </div>
               </div>
             );
           })}

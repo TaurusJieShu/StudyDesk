@@ -16,6 +16,7 @@ import {
   type PracticeV3Overview,
   type PracticeV3Prefs,
   type PracticeV3QuestionListResult,
+  type PracticeV3Result,
   type PracticeV3SavePreferencesInput,
   type PracticeV3SaveTagInput,
   type PracticeV3Tab,
@@ -27,6 +28,9 @@ import {
 import { createPracticeV3Client, type PracticeV3Client } from './client';
 import {
   PracticeV3ArenaView,
+  acceptAnswerImages,
+  clampQuestionIndex,
+  createAnswerImageUploadTracker,
   type ArenaItemPatch,
   type UploadedAnswerImage
 } from './PracticeV3ArenaView';
@@ -210,12 +214,164 @@ export function applyResolvedIssueToOverview(
   };
 }
 
+export const PRACTICE_V3_ISSUE_PAGE_SIZE = 200;
+const PAPER_INDICES_STORAGE_KEY = 'practice-v3-paper-indices';
+
+export interface PracticeV3FlushHandle {
+  flush: () => Promise<boolean>;
+  hasPending: () => boolean;
+}
+
+export function shouldRefreshBlackboardForPath(path: string): boolean {
+  return (
+    path.startsWith('/issues') ||
+    path.startsWith('/blackboard') ||
+    path.startsWith('/papers') ||
+    path.startsWith('/questions')
+  );
+}
+
+function readPaperIndexMap(): Record<string, number> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(PAPER_INDICES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const map: Record<string, number> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+        map[key] = Math.floor(value);
+      }
+    }
+    return map;
+  } catch {
+    return {};
+  }
+}
+
+export function readSavedPaperIndex(paperId: string): number {
+  if (typeof window === 'undefined' || !paperId) return 0;
+  try {
+    const map = readPaperIndexMap();
+    if (Object.prototype.hasOwnProperty.call(map, paperId)) {
+      return Math.max(0, Math.floor(map[paperId] ?? 0));
+    }
+    if (window.localStorage.getItem('practice-v3-last-draft') === paperId) {
+      const legacy = Number(window.localStorage.getItem('practice-v3-last-index'));
+      return Number.isFinite(legacy) && legacy >= 0 ? Math.floor(legacy) : 0;
+    }
+  } catch {
+    return 0;
+  }
+  return 0;
+}
+
+export function writeSavedPaperIndex(paperId: string, index: number): void {
+  if (typeof window === 'undefined' || !paperId) return;
+  const safe = Math.max(0, Math.floor(Number.isFinite(index) ? index : 0));
+  try {
+    const map = readPaperIndexMap();
+    map[paperId] = safe;
+    window.localStorage.setItem(PAPER_INDICES_STORAGE_KEY, JSON.stringify(map));
+    if (window.localStorage.getItem('practice-v3-last-draft') === paperId) {
+      window.localStorage.setItem('practice-v3-last-index', String(safe));
+    }
+  } catch {
+    /* ignore storage quota failures */
+  }
+}
+
+export function removeSavedPaperIndex(paperId: string): void {
+  if (typeof window === 'undefined' || !paperId) return;
+  try {
+    const map = readPaperIndexMap();
+    if (Object.prototype.hasOwnProperty.call(map, paperId)) {
+      delete map[paperId];
+      window.localStorage.setItem(PAPER_INDICES_STORAGE_KEY, JSON.stringify(map));
+    }
+    if (window.localStorage.getItem('practice-v3-last-draft') === paperId) {
+      window.localStorage.removeItem('practice-v3-last-index');
+    }
+  } catch {
+    /* ignore storage failures */
+  }
+}
+
+export function mergeIssuesById(
+  base: readonly IssueWithContextV3[],
+  incoming: readonly IssueWithContextV3[]
+): IssueWithContextV3[] {
+  const byId = new Map<string, IssueWithContextV3>();
+  const ordered: IssueWithContextV3[] = [];
+  for (const item of base) {
+    if (byId.has(item.id)) continue;
+    byId.set(item.id, item);
+    ordered.push(item);
+  }
+  for (const item of incoming) {
+    const existingIndex = ordered.findIndex((entry) => entry.id === item.id);
+    if (existingIndex >= 0) {
+      ordered[existingIndex] = item;
+      byId.set(item.id, item);
+    } else {
+      byId.set(item.id, item);
+      ordered.push(item);
+    }
+  }
+  return ordered;
+}
+
+/**
+ * Loads issues for the flow view while keeping accurate `total` and making sure
+ * `pending` items are never pushed out of reach by 200+ `answered` items.
+ */
+export async function loadIssuesForFlow(
+  client: Pick<PracticeV3Client, 'listIssues'>,
+  options: { pageSize?: number; pages?: number } = {}
+): Promise<
+  PracticeV3Result<{
+    items: IssueWithContextV3[];
+    total: number;
+    page: number;
+    hasMore: boolean;
+  }>
+> {
+  const pageSize = options.pageSize ?? PRACTICE_V3_ISSUE_PAGE_SIZE;
+  const maxPages = Math.max(1, options.pages ?? 1);
+  const first = await client.listIssues({ page: 1, pageSize });
+  if (!first.ok) return first;
+  let items: IssueWithContextV3[] = first.data.items;
+  const total = first.data.total;
+  let loadedPage = 1;
+  if (total > items.length) {
+    const pendingRes = await client.listIssues({ status: 'pending', page: 1, pageSize });
+    if (pendingRes.ok && pendingRes.data.items.length > 0) {
+      items = mergeIssuesById(items, pendingRes.data.items);
+    }
+    for (let nextPage = 2; nextPage <= maxPages; nextPage += 1) {
+      if ((nextPage - 1) * pageSize >= total) break;
+      const pageRes = await client.listIssues({ page: nextPage, pageSize });
+      if (!pageRes.ok) break;
+      items = mergeIssuesById(items, pageRes.data.items);
+      loadedPage = nextPage;
+      if (items.length >= total || pageRes.data.items.length < pageSize) break;
+    }
+  }
+  const hasMore = loadedPage * pageSize < total && items.length < total;
+  return {
+    ok: true,
+    data: { items, total, page: loadedPage, hasMore }
+  };
+}
+
 export interface PracticeV3RootProps {
   client?: PracticeV3Client;
   initialTab?: PracticeV3Tab;
   initialPaperId?: string;
   initialBankFilter?: Partial<BankFilterState>;
   onSwitchLegacy?: () => void;
+  onRegisterFlush?: (handle: PracticeV3FlushHandle | null) => void;
   onToast?: PracticeV3ToastHandler;
   className?: string;
 }
@@ -232,6 +388,7 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
     initialPaperId,
     initialBankFilter,
     onSwitchLegacy,
+    onRegisterFlush,
     onToast,
     className
   } = props;
@@ -240,12 +397,16 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
     () => injectedClient ?? createPracticeV3Client(),
     [injectedClient]
   );
+  const uploadTracker = useMemo(() => createAnswerImageUploadTracker(), []);
 
   const [tab, setTab] = useState<PracticeV3Tab>(initialTab ?? 'arena');
   const [overview, setOverview] = useState<PracticeV3Overview | null>(null);
   const [tags, setTags] = useState<TagV3[]>([]);
   const [studySets, setStudySets] = useState<StudySetV3[]>([]);
   const [issues, setIssues] = useState<IssueWithContextV3[]>([]);
+  const [issuesTotal, setIssuesTotal] = useState(0);
+  const [issuesHasMore, setIssuesHasMore] = useState(false);
+  const [issuesLoadingMore, setIssuesLoadingMore] = useState(false);
   const [blackboard, setBlackboard] = useState<BlackboardSnapshotV3 | null>(null);
   const [analytics, setAnalytics] = useState<PracticeAnalyticsV3 | null>(null);
   const [prefs, setPrefs] = useState<PracticeV3Prefs>(DEFAULT_PRACTICE_V3_PREFS);
@@ -253,11 +414,11 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
   const [resumeId, setResumeId] = useState<string | null>(() =>
     typeof window === 'undefined' ? null : window.localStorage.getItem('practice-v3-last-draft')
   );
-  const [questionIndex, setQuestionIndex] = useState(() =>
-    typeof window === 'undefined'
-      ? 0
-      : Number(window.localStorage.getItem('practice-v3-last-index')) || 0
-  );
+  const [questionIndex, setQuestionIndex] = useState(() => {
+    if (typeof window === 'undefined') return 0;
+    const lastDraftId = window.localStorage.getItem('practice-v3-last-draft');
+    return lastDraftId ? readSavedPaperIndex(lastDraftId) : 0;
+  });
   const [issueId, setIssueId] = useState<string | null>(null);
   const [flaggedByQuestion, setFlaggedByQuestion] = useState<Record<string, boolean>>({});
   const [bankFilter, setBankFilter] = useState<BankFilterState>(() => ({
@@ -291,42 +452,162 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
   tagsRef.current = tags;
   const issuesRef = useRef<IssueWithContextV3[]>([]);
   issuesRef.current = issues;
+  const issuesPageRef = useRef(1);
+  const issuesTotalRef = useRef(0);
+  issuesTotalRef.current = issuesTotal;
+  const issuesHasMoreRef = useRef(false);
+  issuesHasMoreRef.current = issuesHasMore;
+  const issuesRequestSeqRef = useRef(0);
   const blackboardRef = useRef<BlackboardSnapshotV3 | null>(null);
   blackboardRef.current = blackboard;
+  const blackboardRequestSeqRef = useRef(0);
   const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const draftInFlightRef = useRef<Promise<boolean> | null>(null);
+  const dirtyRef = useRef(false);
+  const draftMutationSeqRef = useRef(0);
   const flushRef = useRef<() => Promise<boolean>>(async () => true);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const notify = useCallback(
-    (tone: PracticeV3ToastTone, text: string) => {
-      onToast?.(tone, text);
-      setToast({ tone, text });
-      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = setTimeout(() => {
-        if (mountedRef.current) setToast(null);
-      }, 2600);
-    },
-    [onToast]
-  );
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
+
+  const notify = useCallback((tone: PracticeV3ToastTone, text: string) => {
+    onToastRef.current?.(tone, text);
+    if (!mountedRef.current) return;
+    setToast({ tone, text });
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) setToast(null);
+    }, 2600);
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
+      const shouldFlush = Boolean(dirtyRef.current || draftTimerRef.current);
+      if (draftTimerRef.current) {
+        clearTimeout(draftTimerRef.current);
+        draftTimerRef.current = null;
+      }
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
       mountedRef.current = false;
-      if (draftTimerRef.current) clearTimeout(draftTimerRef.current);
-      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (shouldFlush) {
+        void flushRef.current();
+      }
     };
   }, []);
 
+  useEffect(() => {
+    if (!onRegisterFlush) return;
+    onRegisterFlush({
+      flush: () => flushRef.current(),
+      hasPending: () =>
+        Boolean(dirtyRef.current || draftTimerRef.current || draftInFlightRef.current)
+    });
+    return () => onRegisterFlush(null);
+  }, [onRegisterFlush]);
+
+  const refreshBlackboard = useCallback(
+    async (targetBatchId?: string | null): Promise<boolean> => {
+      const requestedBatchId =
+        targetBatchId !== undefined
+          ? targetBatchId
+          : (blackboardRef.current?.currentBatchId ?? null);
+      const seq = ++blackboardRequestSeqRef.current;
+      const result = await client.getBlackboard(
+        requestedBatchId ? { batchId: requestedBatchId } : undefined
+      );
+      if (!mountedRef.current || seq !== blackboardRequestSeqRef.current) return false;
+      if (!result.ok) {
+        setRegionError('blackboard', result.error.message);
+        return false;
+      }
+      setRegionError('blackboard');
+      if (
+        targetBatchId !== undefined ||
+        (blackboardRef.current?.currentBatchId ?? null) === requestedBatchId
+      ) {
+        blackboardRef.current = result.data;
+        setBlackboard(result.data);
+        return true;
+      }
+      return false;
+    },
+    [client, setRegionError]
+  );
+
+  const refreshIssues = useCallback(async (): Promise<void> => {
+    const seq = ++issuesRequestSeqRef.current;
+    const result = await loadIssuesForFlow(client, {
+      pageSize: PRACTICE_V3_ISSUE_PAGE_SIZE,
+      pages: issuesPageRef.current
+    });
+    if (!mountedRef.current || seq !== issuesRequestSeqRef.current) return;
+    if (result.ok) {
+      issuesRef.current = result.data.items;
+      issuesPageRef.current = result.data.page;
+      issuesTotalRef.current = result.data.total;
+      issuesHasMoreRef.current = result.data.hasMore;
+      setIssues(result.data.items);
+      setIssuesTotal(result.data.total);
+      setIssuesHasMore(result.data.hasMore);
+      setRegionError('issues');
+    } else {
+      setRegionError('issues', result.error.message);
+    }
+  }, [client, setRegionError]);
+
+  const loadMoreIssues = useCallback(async (): Promise<IssueWithContextV3[]> => {
+    if (!issuesHasMoreRef.current || issuesLoadingMore) return [];
+    const nextPage = issuesPageRef.current + 1;
+    const seq = ++issuesRequestSeqRef.current;
+    setIssuesLoadingMore(true);
+    const result = await client.listIssues({
+      page: nextPage,
+      pageSize: PRACTICE_V3_ISSUE_PAGE_SIZE
+    });
+    if (!mountedRef.current || seq !== issuesRequestSeqRef.current) {
+      if (mountedRef.current) setIssuesLoadingMore(false);
+      return [];
+    }
+    setIssuesLoadingMore(false);
+    if (!result.ok) {
+      notify('error', result.error.message);
+      return [];
+    }
+    const existingIds = new Set(issuesRef.current.map((item) => item.id));
+    const appended = result.data.items.filter((item) => !existingIds.has(item.id));
+    const merged = mergeIssuesById(issuesRef.current, result.data.items);
+    const hasMore =
+      nextPage * PRACTICE_V3_ISSUE_PAGE_SIZE < result.data.total &&
+      merged.length < result.data.total;
+    issuesRef.current = merged;
+    issuesPageRef.current = nextPage;
+    issuesTotalRef.current = result.data.total;
+    issuesHasMoreRef.current = hasMore;
+    setIssues(merged);
+    setIssuesTotal(result.data.total);
+    setIssuesHasMore(hasMore);
+    setRegionError('issues');
+    return appended;
+  }, [client, issuesLoadingMore, notify, setRegionError]);
+
   const refreshShared = useCallback(async (): Promise<void> => {
-    const requestedBatchId = blackboardRef.current?.currentBatchId;
+    const requestedBatchId = blackboardRef.current?.currentBatchId ?? null;
+    const boardSeq = ++blackboardRequestSeqRef.current;
+    const issuesSeq = ++issuesRequestSeqRef.current;
     const [overviewRes, tagsRes, setsRes, issuesRes, boardRes, analyticsRes, prefsRes] =
       await Promise.all([
         client.getOverview(),
         client.listTags({ includeArchived: true }),
         client.listStudySets({ includeArchived: true }),
-        client.listIssues({ pageSize: 200 }),
+        loadIssuesForFlow(client, {
+          pageSize: PRACTICE_V3_ISSUE_PAGE_SIZE,
+          pages: issuesPageRef.current
+        }),
         client.getBlackboard(requestedBatchId ? { batchId: requestedBatchId } : undefined),
         client.getAnalytics(),
         client.getPreferences()
@@ -345,18 +626,28 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
     setError(failed && !failed.ok ? failed.error.message : null);
     if (tagsRes.ok) setTags(tagsRes.data.items);
     if (setsRes.ok) setStudySets(setsRes.data.items);
-    if (issuesRes.ok) {
-      setIssues(issuesRes.data.items);
-      setRegionError('issues');
-    } else setRegionError('issues', issuesRes.error.message);
-    if (
-      boardRes.ok &&
-      (blackboardRef.current?.currentBatchId ?? null) === (requestedBatchId ?? null)
-    ) {
-      blackboardRef.current = boardRes.data;
-      setBlackboard(boardRes.data);
-      setRegionError('blackboard');
-    } else if (!boardRes.ok) setRegionError('blackboard', boardRes.error.message);
+    if (issuesSeq === issuesRequestSeqRef.current) {
+      if (issuesRes.ok) {
+        issuesRef.current = issuesRes.data.items;
+        issuesPageRef.current = issuesRes.data.page;
+        issuesTotalRef.current = issuesRes.data.total;
+        issuesHasMoreRef.current = issuesRes.data.hasMore;
+        setIssues(issuesRes.data.items);
+        setIssuesTotal(issuesRes.data.total);
+        setIssuesHasMore(issuesRes.data.hasMore);
+        setRegionError('issues');
+      } else setRegionError('issues', issuesRes.error.message);
+    }
+    if (boardSeq === blackboardRequestSeqRef.current) {
+      if (
+        boardRes.ok &&
+        (blackboardRef.current?.currentBatchId ?? null) === requestedBatchId
+      ) {
+        blackboardRef.current = boardRes.data;
+        setBlackboard(boardRes.data);
+        setRegionError('blackboard');
+      } else if (!boardRes.ok) setRegionError('blackboard', boardRes.error.message);
+    }
     if (analyticsRes.ok) setAnalytics(analyticsRes.data);
     if (prefsRes.ok) setPrefs(prefsRes.data);
     setLoading(false);
@@ -374,11 +665,19 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
         notify('error', result.error.message);
         return;
       }
+      const restoredIndex = result.data.paper.judged
+        ? 0
+        : clampQuestionIndex(readSavedPaperIndex(paperId), result.data.items.length);
+      dirtyRef.current = false;
+      setQuestionIndex(restoredIndex);
       setPaper(result.data);
       setDraftConflict(false);
-      if (result.data.paper.judged && localStorage.getItem('practice-v3-last-draft') === paperId) {
-        localStorage.removeItem('practice-v3-last-draft');
-        setResumeId(null);
+      if (result.data.paper.judged) {
+        removeSavedPaperIndex(paperId);
+        if (localStorage.getItem('practice-v3-last-draft') === paperId) {
+          localStorage.removeItem('practice-v3-last-draft');
+          setResumeId(null);
+        }
       }
       setFlaggedByQuestion(
         Object.fromEntries(
@@ -446,30 +745,10 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
         path.startsWith('/blackboard') ||
         path.startsWith('/papers')
       ) {
-        void client.listIssues({ pageSize: 200 }).then((result) => {
-          if (result.ok) {
-            setIssues(result.data.items);
-            setRegionError('issues');
-          } else setRegionError('issues', result.error.message);
-        });
+        void refreshIssues();
       }
-      if (
-        path.startsWith('/blackboard') ||
-        path.startsWith('/papers') ||
-        path.startsWith('/questions')
-      ) {
-        const batchId = blackboardRef.current?.currentBatchId;
-        void client.getBlackboard(batchId ? { batchId } : undefined).then((result) => {
-          if (!result.ok) {
-            setRegionError('blackboard', result.error.message);
-            return;
-          }
-          setRegionError('blackboard');
-          if ((blackboardRef.current?.currentBatchId ?? null) === (batchId ?? null)) {
-            blackboardRef.current = result.data;
-            setBlackboard(result.data);
-          }
-        });
+      if (shouldRefreshBlackboardForPath(path)) {
+        void refreshBlackboard();
       }
       const current = paperRef.current;
       if (path.startsWith('/papers') && current?.paper.judged) {
@@ -484,7 +763,7 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
         });
       }
     });
-  }, [client, refreshShared, setRegionError]);
+  }, [client, refreshBlackboard, refreshIssues, refreshShared, setRegionError]);
 
   const saveDraftNow = useCallback(
     async (target?: PaperDetailV3 | null): Promise<boolean> => {
@@ -497,45 +776,64 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
         const saved = await draftInFlightRef.current;
         if (!saved) return false;
       }
-      const current = target ?? paperRef.current;
-      if (!current || current.paper.judged) return true;
-      const operation = client.saveDraft(current.paper.id, {
-        expectedDraftVersion: current.paper.draftVersion,
-        items: toDraftItems(current.items, flaggedRef.current)
-      });
-      let finish!: (saved: boolean) => void;
-      const pending = new Promise<boolean>((resolve) => {
-        finish = resolve;
-      });
-      draftInFlightRef.current = pending;
-      const result = await operation;
-      if (!result.ok) {
-        notify('error', result.error.message);
+      if (target === undefined && !dirtyRef.current) {
+        return true;
+      }
+      let forceSave = target !== undefined;
+      while (true) {
+        const current = target ?? paperRef.current;
+        if (!current || current.paper.judged) {
+          dirtyRef.current = false;
+          return true;
+        }
+        if (!forceSave && !dirtyRef.current) {
+          return true;
+        }
+        const saveSeq = draftMutationSeqRef.current;
+        forceSave = false;
+        const operation = client.saveDraft(current.paper.id, {
+          expectedDraftVersion: current.paper.draftVersion,
+          items: toDraftItems(current.items, flaggedRef.current)
+        });
+        let finish!: (saved: boolean) => void;
+        const pending = new Promise<boolean>((resolve) => {
+          finish = resolve;
+        });
+        draftInFlightRef.current = pending;
+        const result = await operation;
+        if (!result.ok) {
+          notify('error', result.error.message);
+          draftInFlightRef.current = null;
+          finish(false);
+          return false;
+        }
+        if (paperRef.current?.paper.id === result.data.paperId) {
+          paperRef.current = {
+            ...paperRef.current,
+            paper: { ...paperRef.current.paper, draftVersion: result.data.draftVersion },
+            items: adoptServerNoteIds(paperRef.current.items, result.data.items)
+          };
+        }
+        if (draftMutationSeqRef.current === saveSeq) {
+          dirtyRef.current = false;
+        }
         draftInFlightRef.current = null;
-        finish(false);
-        return false;
+        finish(true);
+        if (mountedRef.current) {
+          setPaper((previous) =>
+            previous && previous.paper.id === result.data.paperId
+              ? {
+                  ...previous,
+                  paper: { ...previous.paper, draftVersion: result.data.draftVersion },
+                  items: adoptServerNoteIds(previous.items, result.data.items)
+                }
+              : previous
+          );
+        }
+        if (target !== undefined || !dirtyRef.current) {
+          return true;
+        }
       }
-      if (paperRef.current?.paper.id === result.data.paperId) {
-        paperRef.current = {
-          ...paperRef.current,
-          paper: { ...paperRef.current.paper, draftVersion: result.data.draftVersion },
-          items: adoptServerNoteIds(paperRef.current.items, result.data.items)
-        };
-      }
-      draftInFlightRef.current = null;
-      finish(true);
-      if (mountedRef.current) {
-        setPaper((previous) =>
-          previous && previous.paper.id === result.data.paperId
-            ? {
-                ...previous,
-                paper: { ...previous.paper, draftVersion: result.data.draftVersion },
-                items: adoptServerNoteIds(previous.items, result.data.items)
-              }
-            : previous
-        );
-      }
-      return true;
     },
     [client, notify]
   );
@@ -549,6 +847,8 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
   }, [paper?.paper.id, paper?.paper.judged]);
 
   const scheduleDraftSave = useCallback(() => {
+    dirtyRef.current = true;
+    draftMutationSeqRef.current += 1;
     if (draftTimerRef.current) clearTimeout(draftTimerRef.current);
     draftTimerRef.current = setTimeout(() => {
       draftTimerRef.current = null;
@@ -578,6 +878,7 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
       const timestamp = new Date().toISOString();
       const previous = paperRef.current;
       if (!previous || previous.paper.judged) return;
+      if (patch.paperId !== undefined && patch.paperId !== previous.paper.id) return;
       {
         const items = previous.items.map((item) => {
           if (item.questionId !== questionId) return item;
@@ -594,6 +895,13 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
           }
           if (patch.answerImages !== undefined) {
             next.answerImages = patch.answerImages.slice(0, ANSWER_IMAGE_MAX_COUNT);
+          }
+          if (patch.appendAnswerImages !== undefined && patch.appendAnswerImages.length > 0) {
+            next.answerImages = acceptAnswerImages(
+              next.answerImages,
+              patch.appendAnswerImages,
+              ANSWER_IMAGE_MAX_COUNT
+            ).images;
           }
           if (patch.activeSeconds !== undefined) next.activeSeconds = patch.activeSeconds;
           if (patch.timingCoverage !== undefined) next.timingCoverage = patch.timingCoverage;
@@ -628,9 +936,11 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
         notify('error', result.error.message);
         return;
       }
+      dirtyRef.current = false;
       setPaper(result.data);
       setDraftConflict(false);
       setQuestionIndex(0);
+      writeSavedPaperIndex(result.data.paper.id, 0);
       setFlaggedByQuestion({});
       setTab('arena');
     },
@@ -675,24 +985,33 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
         return;
       }
       setBusy(true);
+      if (uploadTracker.hasPending(submitted.paper.id)) {
+        const uploadOutcome = await uploadTracker.waitForPaper(submitted.paper.id);
+        if (!mountedRef.current) return;
+        if (!uploadOutcome.ok) {
+          setBusy(false);
+          notify('error', '有手写图上传失败，已取消交卷，请检查后重试');
+          return;
+        }
+      }
+      window.dispatchEvent(new Event('practice-v3:flush-time'));
       if (draftTimerRef.current) {
         clearTimeout(draftTimerRef.current);
         draftTimerRef.current = null;
       }
       while (draftInFlightRef.current) {
         if (!(await draftInFlightRef.current)) {
-          setBusy(false);
+          if (mountedRef.current) setBusy(false);
           return;
         }
       }
-      const draftItems = toDraftItems(submitted.items, flaggedRef.current);
-      const currentVersion =
-        paperRef.current?.paper.id === submitted.paper.id
-          ? paperRef.current.paper.draftVersion
-          : submitted.paper.draftVersion;
+      const latestPaper =
+        paperRef.current?.paper.id === submitted.paper.id ? paperRef.current : submitted;
+      const draftItems = toDraftItems(latestPaper.items, flaggedRef.current);
+      const currentVersion = latestPaper.paper.draftVersion;
       const result = await saveAndSubmitPracticeV3Paper(
         client,
-        submitted.paper.id,
+        latestPaper.paper.id,
         currentVersion,
         draftItems
       );
@@ -703,16 +1022,18 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
         return;
       }
       if (!mountedRef.current) return;
+      dirtyRef.current = false;
       setBusy(false);
       setDraftConflict(false);
       setPaper(result.paper);
+      removeSavedPaperIndex(latestPaper.paper.id);
       localStorage.removeItem('practice-v3-last-draft');
       setResumeId(null);
       setFlaggedByQuestion({});
       await refreshShared();
       notify('success', '已交卷，正确率与解析已生成');
     },
-    [client, draftConflict, notify, refreshShared]
+    [client, draftConflict, notify, refreshShared, uploadTracker]
   );
 
   const retryWrong = useCallback(
@@ -755,11 +1076,14 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
       const result = await client.manageBlackboard({
         action: 'pin',
         batchId: resolved.batchId,
-        items: input.questionIds.map((questionId) => ({
-          questionId,
-          compareNote: input.compareNotes?.[questionId] ?? '',
-          pinnedBy: 'user'
-        })),
+        items: input.questionIds.map((questionId) => {
+          const compareNote = input.compareNotes?.[questionId]?.trim();
+          return {
+            questionId,
+            ...(compareNote ? { compareNote } : {}),
+            pinnedBy: 'user' as const
+          };
+        }),
         pinnedBy: 'user'
       });
       if (!mountedRef.current) return false;
@@ -768,6 +1092,7 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
         notify('error', result.error.message);
         return false;
       }
+      blackboardRequestSeqRef.current += 1;
       blackboardRef.current = result.data.view;
       setBlackboard(result.data.view);
       void refreshShared();
@@ -817,6 +1142,7 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
         if (mountedRef.current) setBusy(false);
         return null;
       }
+      const compareNote = input.compareNote?.trim();
       const result = await client.manageBlackboard({
         action: 'pin',
         batchId: resolved.batchId,
@@ -824,7 +1150,7 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
           {
             questionId: input.questionId,
             issueId: input.issueId,
-            compareNote: input.compareNote ?? '',
+            ...(compareNote ? { compareNote } : {}),
             pinnedBy: 'user'
           }
         ],
@@ -836,6 +1162,7 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
         notify('error', result.error.message);
         return null;
       }
+      blackboardRequestSeqRef.current += 1;
       blackboardRef.current = result.data.view;
       setBlackboard(result.data.view);
       void refreshShared();
@@ -855,9 +1182,11 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
         notify('error', result.error.message);
         return;
       }
+      dirtyRef.current = false;
       setPaper(result.data);
       setDraftConflict(false);
       setQuestionIndex(0);
+      writeSavedPaperIndex(result.data.paper.id, 0);
       setFlaggedByQuestion({});
       setTab('arena');
     },
@@ -882,6 +1211,7 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
         notify('error', result.error.message);
         return;
       }
+      blackboardRequestSeqRef.current += 1;
       blackboardRef.current = result.data.view;
       setBlackboard(result.data.view);
       void refreshShared();
@@ -891,35 +1221,44 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
 
   const selectBlackboardBatch = useCallback(
     async (batchId: string): Promise<void> => {
-      const result = await client.getBlackboard({ batchId });
-      if (!mountedRef.current) return;
-      if (result.ok) {
-        blackboardRef.current = result.data;
-        setBlackboard(result.data);
-      } else notify('error', result.error.message);
+      const ok = await refreshBlackboard(batchId);
+      if (!ok && mountedRef.current) {
+        /* refreshBlackboard already recorded region error */
+      }
     },
-    [client, notify]
+    [refreshBlackboard]
   );
 
   const clearResolved = useCallback(
-    async (batchId: string): Promise<void> => {
+    async (batchId: string, expectedVersion?: number): Promise<void> => {
+      const resolvedExpectedVersion =
+        expectedVersion ??
+        blackboardRef.current?.batches.find((batch) => batch.id === batchId)?.version;
       setBusy(true);
       const result = await client.manageBlackboard({
         action: 'clear_resolved',
-        batchId
+        batchId,
+        ...(resolvedExpectedVersion !== undefined ? { expectedVersion: resolvedExpectedVersion } : {})
       });
       if (!mountedRef.current) return;
       setBusy(false);
       if (!result.ok) {
+        if (result.error.code === 'VERSION_CONFLICT') {
+          await refreshBlackboard(batchId);
+          notify('error', '黑板批次已更新，已刷新最新状态，请核对后重新确认清空');
+          return;
+        }
         notify('error', result.error.message);
         return;
       }
+      const seq = ++blackboardRequestSeqRef.current;
       let nextView = result.data.view;
       if (!nextView.cards.length) {
         for (const batch of nextView.batches.filter(
           (entry) => entry.id !== batchId && entry.status === 'active'
         )) {
           const candidate = await client.getBlackboard({ batchId: batch.id });
+          if (!mountedRef.current || seq !== blackboardRequestSeqRef.current) return;
           if (!candidate.ok) {
             setError(candidate.error.message);
             break;
@@ -930,11 +1269,12 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
           }
         }
       }
+      if (!mountedRef.current || seq !== blackboardRequestSeqRef.current) return;
       blackboardRef.current = nextView;
       setBlackboard(nextView);
       notify('success', '已清空本批已解决题目');
     },
-    [client, notify]
+    [client, notify, refreshBlackboard]
   );
 
   const createBatch = useCallback(
@@ -953,6 +1293,8 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
         notify('error', result.error.message);
         return null;
       }
+      blackboardRequestSeqRef.current += 1;
+      blackboardRef.current = result.data.view;
       setBlackboard(result.data.view);
       notify('success', '已新建黑板批次');
       return result.data.batch.id;
@@ -1055,6 +1397,7 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
         notify('error', result.error.message);
         return;
       }
+      blackboardRequestSeqRef.current += 1;
       blackboardRef.current = result.data.view;
       setBlackboard(result.data.view);
       void refreshShared();
@@ -1201,10 +1544,14 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
             loading={loading}
             busy={busy}
             flaggedByQuestion={flaggedByQuestion}
+            uploadTracker={uploadTracker}
             initialQuestionIndex={questionIndex}
             onQuestionIndexChange={(index) => {
-              setQuestionIndex(index);
-              localStorage.setItem('practice-v3-last-index', String(index));
+              const current = paperRef.current;
+              if (!current || current.paper.judged || current.items.length === 0) return;
+              const clamped = clampQuestionIndex(index, current.items.length);
+              setQuestionIndex(clamped);
+              writeSavedPaperIndex(current.paper.id, clamped);
             }}
             resumeAvailable={Boolean(resumeId)}
             onResume={() => {
@@ -1224,6 +1571,10 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
         {tab === 'issues' ? (
           <PracticeV3IssuesFlowView
             issues={issues}
+            totalCount={issuesTotal}
+            hasMore={issuesHasMore}
+            loadingMore={issuesLoadingMore}
+            onLoadMore={loadMoreIssues}
             initialSelectedIssueId={issueId}
             initialBatchId={blackboard?.currentBatchId ?? null}
             onSelectedIssueChange={setIssueId}
@@ -1246,7 +1597,9 @@ export function PracticeV3Root(props: PracticeV3RootProps): ReactElement {
             onSelectBatch={selectBlackboardBatch}
             onPracticeBatch={(batchId) => void practiceBatch(batchId)}
             onResolveCards={(cardIds) => void resolveCards(cardIds)}
-            onClearResolved={(batchId) => void clearResolved(batchId)}
+            onClearResolved={(batchId, expectedVersion) =>
+              void clearResolved(batchId, expectedVersion)
+            }
             onCreateBatch={(input) => createBatch(input)}
             onToast={notify}
           />

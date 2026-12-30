@@ -177,3 +177,82 @@ export function regionImageFresh({
   if (Number(entry.tabId) !== Number(tabId)) return false;
   return sameLessonUrl(entry.url, pageUrl);
 }
+
+/**
+ * P1-7: a caption snapshot may only be attached to the lesson it was
+ * extracted for. Both sides must have the same canonical URL, plus matching
+ * player/track identity and generation when either side reports one.
+ */
+export function captionSnapshotMatches(expected, snapshot) {
+  const left = expected && typeof expected === 'object' ? expected : {};
+  const right = snapshot && typeof snapshot === 'object' ? snapshot : {};
+  const expectedUrl = normalizeLessonUrl(left.url || '');
+  const snapshotUrl = normalizeLessonUrl(right.url || '');
+  if (expectedUrl && snapshotUrl && expectedUrl !== snapshotUrl) return false;
+  if (expectedUrl && !snapshotUrl) return false;
+  const expectedTrack = typeof left.trackId === 'string' ? left.trackId.trim() : '';
+  const snapshotTrack = typeof right.trackId === 'string' ? right.trackId.trim() : '';
+  if (expectedTrack && snapshotTrack && expectedTrack !== snapshotTrack) return false;
+  if (expectedTrack && !snapshotTrack) return false;
+  const expectedGeneration =
+    left.generation === null || left.generation === undefined || left.generation === ''
+      ? Number.NaN
+      : Number(left.generation);
+  const snapshotGeneration =
+    right.generation === null || right.generation === undefined || right.generation === ''
+      ? Number.NaN
+      : Number(right.generation);
+  if (
+    Number.isFinite(expectedGeneration) &&
+    Number.isFinite(snapshotGeneration) &&
+    expectedGeneration !== snapshotGeneration
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * P1-6: shared captureVisibleTab pre/post verification. The fixed tab,
+ * window, activity and canonical lesson URL must all still match; any drift
+ * means the captured pixels do not belong to the requesting page and must be
+ * discarded.
+ */
+export function captureTargetMatches(expected, tab) {
+  const target = expected && typeof expected === 'object' ? expected : {};
+  const current = tab && typeof tab === 'object' ? tab : null;
+  if (!current) return false;
+  if (
+    target.tabId !== undefined &&
+    target.tabId !== null &&
+    Number(current.id) !== Number(target.tabId)
+  ) {
+    return false;
+  }
+  if (
+    target.windowId !== undefined &&
+    target.windowId !== null &&
+    Number.isFinite(Number(current.windowId)) &&
+    Number(current.windowId) !== Number(target.windowId)
+  ) {
+    return false;
+  }
+  if (current.active === false) return false;
+  const expectedLesson = normalizeLessonUrl(target.lessonUrl || target.url || '');
+  const currentLesson = normalizeLessonUrl(current.url || '');
+  if (expectedLesson && currentLesson && expectedLesson !== currentLesson) return false;
+  if (expectedLesson && !currentLesson) return false;
+  return true;
+}
+
+/** P2-1: selection viewport/zoom must stay frozen between pointerup and capture. */
+export function viewportFrozenMatches(before, after, tolerance = 1) {
+  if (!before || !after) return false;
+  const same = (a, b) =>
+    Math.abs(Number(a) - Number(b)) <= Math.max(0, Number(tolerance) || 0);
+  return (
+    same(before.width, after.width) &&
+    same(before.height, after.height) &&
+    Math.abs(Number(before.dpr) - Number(after.dpr)) <= 0.001
+  );
+}

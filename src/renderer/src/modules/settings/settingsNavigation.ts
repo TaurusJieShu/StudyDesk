@@ -122,11 +122,11 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
     groupId: 'connections-system',
     groupLabel: '连接与系统',
     label: '外部连接',
-    subtitle: '连接 Codex / Claude / Cursor 等外部 Agent（MCP 46 核心工具）与 Chrome 扩展联动。',
+    subtitle: '连接 Codex / Claude / Cursor 等外部 Agent（MCP 核心工具集动态自检）与 Chrome 扩展联动。',
     icon: 'link',
-    keywords: ['外部连接', 'mcp', 'agent', 'chrome', '扩展', 'cookie', '令牌', 'token', '46', '48', '工具', '联动', '连接'],
+    keywords: ['外部连接', 'mcp', 'agent', 'chrome', '扩展', 'cookie', '令牌', 'token', '46', '48', '52', '54', '工具', '联动', '连接'],
     entries: [
-      { title: '本机 MCP · 46 核心工具', keywords: ['Codex', 'Claude', 'Cursor', 'mcpServers', '自检', '48'] },
+      { title: '本机 MCP · 核心工具与自检', keywords: ['Codex', 'Claude', 'Cursor', 'mcpServers', '自检', '46', '48', '52', '54'] },
       { title: 'Chrome 扩展联动', keywords: ['Cookie', '配对令牌', '同步登录态', '扩展目录'] }
     ]
   },

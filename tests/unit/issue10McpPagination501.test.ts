@@ -121,6 +121,41 @@ async function startRpcHttpBridge(vpm: VpmService, token: string) {
         if (req.headers[tokenHeaderName()] !== token) {
           return send(401, { ok: false, error: 'unauthorized' });
         }
+        if (url.pathname === '/api/app/status') {
+          return send(200, {
+            ok: true,
+            app_version: '0.7.9',
+            platform: process.platform,
+            protocol: 'studydesk-receiver-v1',
+            video_api: 1,
+            plugins: {},
+            capabilities: [
+              'start_video_distill',
+              'get_task',
+              'retry_task',
+              'cancel_task',
+              'read_note',
+              'get_task_coverage',
+              'write_note',
+              'mark_task_distilled',
+              'vpm_pack'
+            ],
+            dependencies: {
+              yt_dlp: { state: 'ready' },
+              ffmpeg: { state: 'ready' },
+              ffprobe: { state: 'ready' },
+              asr: {
+                state: 'configured',
+                provider: 'local-whisper',
+                effective_provider: 'local-whisper',
+                mode: 'realtime',
+                network_checked: false
+              }
+            },
+            can_start: true,
+            blockers: []
+          });
+        }
         if (url.pathname === '/api/notes/list') {
           return send(200, { ok: true, notes: [] });
         }

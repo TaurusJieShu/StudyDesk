@@ -11,6 +11,7 @@ import {
   type AsrFailure
 } from '../plugins/transcriber/diagnostics';
 import { whisperModelSize } from '../plugins/transcriber/whisperModelValidation';
+import { sanitizeUserErrorSummary } from '../shared/sanitizeError';
 import {
   mediaBinaryMissingHint,
   resolveMediaBinary,
@@ -23,6 +24,8 @@ import {
   type TranscriptSegment
 } from '../entities/transcript/segment';
 import type { AsrProvider, OpenAiEndpointConfig, StudyDeskSettings } from '../shared/settings';
+import { parseAsrProviderPreference, resolveDispatchAsrProvider } from '../shared/asrProvider';
+import { sanitizeAsrCourseText } from '../shared/urlPrivacy';
 
 export { wavDurationSeconds };
 export { supportsMacOSNativeSpeech };
@@ -153,13 +156,13 @@ export const MAX_WHISPER_PROMPT_CHARS = 90;
 
 export function buildWhisperPrompt(course?: string, terms?: string[]): string {
   let prompt = '以下是中文语音讲解录音，请用简体中文转写并保留标点。';
-  const cleanedCourse = (course ?? '').replace(/\s+/g, ' ').trim().slice(0, 36);
+  const cleanedCourse = sanitizeAsrCourseText(course).slice(0, 36);
   if (cleanedCourse) prompt += `来源：${cleanedCourse}。`;
   const effectiveTerms: readonly string[] =
-    terms ?? (isCsCourseContext(course) ? CS_WHISPER_TERMS : DEFAULT_WHISPER_TERMS);
+    terms ?? (isCsCourseContext(cleanedCourse) ? CS_WHISPER_TERMS : DEFAULT_WHISPER_TERMS);
   const picked: string[] = [];
   for (const term of effectiveTerms) {
-    const cleaned = term.trim();
+    const cleaned = sanitizeAsrCourseText(term);
     if (!cleaned) continue;
     const candidate = `${prompt}常见术语参考：${[...picked, cleaned].join('、')}。`;
     if (candidate.length > MAX_WHISPER_PROMPT_CHARS) break;
@@ -1453,6 +1456,134 @@ export interface TranscriberOptions {
    * preferences take precedence over settings.asr.provider.
    */
   getSettings?: () => StudyDeskSettings;
+}
+
+export interface AsrEffectiveDiagnostic {
+  provider: AsrProvider | 'auto';
+  effectiveProvider: AsrProvider | null;
+  state: 'configured' | 'unavailable';
+  hint: string;
+}
+
+/**
+ * Issue #23 read-only ASR diagnosis. It reuses the same active() provider
+ * resolution as createTranscriber but never sends audio, probes a remote
+ * endpoint or persists anything. OpenAI-compatible config is checked with the
+ * same public-base/key rule as OpenAiApiTranscriber.transcribe.
+ */
+export function resolveAsrEffectiveDiagnostic(
+  options: TranscriberOptions,
+  targetProvider?: AsrProvider
+): AsrEffectiveDiagnostic {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  let requested: AsrProvider | 'auto';
+  if (targetProvider) {
+    requested = targetProvider;
+  } else {
+    const rawEnv =
+      typeof env.STUDYDESK_TRANSCRIBER === 'string' ? env.STUDYDESK_TRANSCRIBER.trim() : '';
+    const rawConfig =
+      typeof options.config?.transcriber === 'string' ? options.config.transcriber.trim() : '';
+    if (options.getSettings) {
+      requested = resolveDispatchAsrProvider({
+        settingsProvider: options.getSettings().asr.provider,
+        envPreference: rawEnv || rawConfig
+      });
+    } else {
+      const pref = parseAsrProviderPreference(rawEnv || rawConfig);
+      requested = pref ?? 'local-whisper';
+    }
+  }
+  if (requested === 'openai-api') {
+    let valid = false;
+    let hint = 'OpenAI 兼容 ASR 配置缺失：请设置有效的 API 地址、模型；公网地址还需要 API Key';
+    try {
+      const configOpenAi = options.getSettings?.().asr.openai;
+      if (!configOpenAi?.baseUrl?.trim()) {
+        hint = 'OpenAI 兼容 ASR 地址为空：请在设置 → 转写引擎中填写 http(s) 地址';
+      } else if (!configOpenAi.model.trim()) {
+        hint = 'OpenAI 兼容 ASR 模型为空（默认 whisper-1）';
+      } else {
+        let parsed: URL;
+        try {
+          parsed = new URL(configOpenAi.baseUrl.trim());
+        } catch {
+          hint = 'OpenAI 兼容 ASR 地址无效';
+          parsed = null as unknown as URL;
+        }
+        if (parsed && parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          hint = 'OpenAI 兼容 ASR 地址必须是 http/https';
+        } else if (parsed) {
+          const allowKeyless = isLoopbackOrPrivateBaseUrl(configOpenAi.baseUrl.trim());
+          if (configOpenAi.apiKey.trim() || allowKeyless) {
+            valid = true;
+            hint = 'OpenAI 兼容 ASR 已配置；未探测远端连通性，转写时会发送音频';
+          } else {
+            hint = 'OpenAI 公网 ASR 需要 API Key（本机/私网地址可免 Key）';
+          }
+        }
+      }
+    } catch {
+      hint = '读取 OpenAI 兼容 ASR 设置失败';
+    }
+    return {
+      provider: requested,
+      effectiveProvider: valid ? 'openai-api' : null,
+      state: valid ? 'configured' : 'unavailable',
+      hint
+    };
+  }
+  const delegate =
+    requested !== 'local-whisper' && requested !== 'macos-speech' && requested !== 'auto'
+      ? createTranscriber(options)
+      : targetProvider
+        ? createTranscriber({ ...options, env: { ...env, STUDYDESK_TRANSCRIBER: requested } })
+        : createTranscriber(options);
+  const effective =
+    delegate.kind === 'whisper'
+      ? 'local-whisper'
+      : delegate.kind === 'macos-speech'
+        ? 'macos-speech'
+        : delegate.kind === 'openai-api'
+          ? 'openai-api'
+          : null;
+  const speechReady = isMacSpeechHelperAvailable(
+    options.helperPath,
+    platform,
+    options.osRelease ?? os.release()
+  );
+  const requestedSpeech = requested === 'macos-speech';
+  if (requestedSpeech && speechReady) {
+    return {
+      provider: requested,
+      effectiveProvider: 'macos-speech',
+      state: 'configured',
+      hint: 'macOS Speech 已就绪；未探测远端连通性'
+    };
+  }
+  if (effective === 'local-whisper') {
+    return {
+      provider: requested,
+      effectiveProvider: 'local-whisper',
+      state: 'configured',
+      hint: `本机 Whisper 已就绪：${delegate.detail}`
+    };
+  }
+  if (effective === 'macos-speech') {
+    return {
+      provider: requested,
+      effectiveProvider: 'macos-speech',
+      state: 'configured',
+      hint: 'macOS Speech 已就绪'
+    };
+  }
+  return {
+    provider: requested,
+    effectiveProvider: null,
+    state: 'unavailable',
+    hint: sanitizeUserErrorSummary(delegate.detail || '转写引擎不可用', 300)
+  };
 }
 
 /**

@@ -131,6 +131,8 @@ interface DurationHelpers {
   mergeCardIds: (...lists: unknown[]) => string[];
   audioCardIdsForEntry: (entry: unknown) => string[];
   lessonMetaFromPageInfo: (info: unknown, overrides?: Record<string, unknown>) => unknown;
+  newAutoCaptureSessionKey: (localSessionId?: number | null) => string;
+  captureSessionKeyForEntry: (entry: unknown) => string;
   buildLessonSwitchState: (
     state: unknown,
     input?: JsonRecord
@@ -152,6 +154,8 @@ const bgDuration = extractBackgroundHelpers<DurationHelpers>(
     'lessonMetaFromPageInfo',
     'mergeCardIds',
     'audioCardIdsForEntry',
+    'newAutoCaptureSessionKey',
+    'captureSessionKeyForEntry',
     'autoSessionSnapshot',
     'hasSealedMaterial',
     'buildLessonSwitchState',
@@ -505,13 +509,15 @@ describe('v0.7.6 #248/#250 extension 录音时长与视频总时长元数据', (
       track: 'distill',
       audioOnly: true,
       hasImage: false,
-      sessionId: 'auto-1',
       durationSeconds: 600,
       videoDurationSeconds: 600,
       videoStartSeconds: 12,
       startedAtSeconds: 12,
       playbackRate: 1.5
     });
+    expect(String(meta.sessionId)).toMatch(/^auto-1-[a-z0-9]+$/);
+    expect(meta.sessionId).toBe(asRecord(started.state).captureSessionId);
+    expect(meta.localSessionId).toBe(1);
     expect(meta.label).toMatch(/^distill-audio-/);
     expect(meta.image).toBe(PLACEHOLDER_IMAGE);
     expect(meta.stats).toMatchObject({ imageSource: 'placeholder' });
@@ -619,6 +625,7 @@ describe('v0.7.6 #248/#250 extension 录音时长与视频总时长元数据', (
       audioCardIds: ['audio-1', 'audio-2'],
       audioCardId: 'audio-3',
       audioDurationMs: 125000.4,
+      captureSessionId: 'auto-4-unified',
       videoDurationSeconds: 813.876,
       startedAt: '2026-12-26T01:00:00.000Z',
       stoppedAt: '2026-12-26T01:10:00.000Z',
@@ -627,7 +634,7 @@ describe('v0.7.6 #248/#250 extension 录音时长与视频总时长元数据', (
     const payload = bgDuration.buildAutoPromotePayload(state, session);
     expect(payload.source).toBe('extension');
     expect(payload.kind).toBe('web_distill');
-    expect(payload.sessionId).toBe(4);
+    expect(payload.sessionId).toBe('auto-4-unified');
     expect(payload.cardIds).toEqual(['frame-1', 'frame-2', 'audio-1', 'audio-2', 'audio-3']);
     expect(payload.audioCardIds).toEqual(['audio-1', 'audio-2', 'audio-3']);
     expect(payload.audioCardId).toBe('audio-1');
@@ -635,6 +642,7 @@ describe('v0.7.6 #248/#250 extension 录音时长与视频总时长元数据', (
     expect(payload.durationSeconds).toBe(813.88);
     expect(payload.videoDurationSeconds).toBe(813.88);
     const autoCapture = asRecord(payload.autoCapture);
+    expect(autoCapture.sessionId).toBe('auto-4-unified');
     expect(autoCapture.cardIds).toEqual(payload.cardIds);
     expect(autoCapture.audioCardIds).toEqual(payload.audioCardIds);
     expect(autoCapture.audioDurationMs).toBe(125000);

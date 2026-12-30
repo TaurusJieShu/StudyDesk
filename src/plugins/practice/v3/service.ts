@@ -270,6 +270,20 @@ function newId(prefix: string): string {
   return `${prefix}_${randomUUID()}`;
 }
 
+let activePracticeV3Service: PracticeV3Service | null = null;
+
+/**
+ * Main-process service locator used by narrow cross-plugin operations (e.g.
+ * PDF excerpt→Practice V3 conversion) without opening the whole V3 IPC surface.
+ */
+export function getActivePracticeV3Service(): PracticeV3Service | null {
+  return activePracticeV3Service;
+}
+
+function setActivePracticeV3Service(service: PracticeV3Service): void {
+  activePracticeV3Service = service;
+}
+
 function isThenable(value: unknown): boolean {
   return (
     (typeof value === 'object' || typeof value === 'function') &&
@@ -358,12 +372,14 @@ export class PracticeV3Service {
     }
     this.db = db;
     this.options = { ...options, dbPath, userDataDir };
+    setActivePracticeV3Service(this);
     this.imageStoreInstance =
       options.imageStore ??
       new PracticeV3ImageStore(userDataDir, { now: () => this.clockFrom(options.now) });
   }
 
   close(): void {
+    if (activePracticeV3Service === this) activePracticeV3Service = null;
     try {
       this.db?.close();
     } catch {
@@ -4864,6 +4880,12 @@ export class PracticeV3Service {
       }
       status = record.status;
     }
+    const topLevelReopen =
+      record.reopen !== undefined ? requireBoolean(record.reopen, 'reopen') : false;
+    const topLevelOverwriteCompareNote =
+      record.overwriteCompareNote !== undefined
+        ? requireBoolean(record.overwriteCompareNote, 'overwriteCompareNote')
+        : false;
     let pinItems:
       | Array<{
           questionId: string | null;
@@ -4871,6 +4893,8 @@ export class PracticeV3Service {
           position: number | null;
           compareNote: string | null;
           pinnedBy: PracticeV3Actor | null;
+          reopen: boolean;
+          overwriteCompareNote: boolean;
         }>
       | undefined;
     if (record.items !== undefined) {
@@ -4906,7 +4930,21 @@ export class PracticeV3Service {
         }
         const itemPinnedBy =
           item.pinnedBy !== undefined ? this.parseActorInput(item.pinnedBy, 'pinnedBy') : null;
-        return { questionId, issueId, position, compareNote, pinnedBy: itemPinnedBy };
+        const reopen =
+          item.reopen !== undefined ? requireBoolean(item.reopen, 'reopen') : topLevelReopen;
+        const overwriteCompareNote =
+          item.overwriteCompareNote !== undefined
+            ? requireBoolean(item.overwriteCompareNote, 'overwriteCompareNote')
+            : topLevelOverwriteCompareNote;
+        return {
+          questionId,
+          issueId,
+          position,
+          compareNote,
+          pinnedBy: itemPinnedBy,
+          reopen,
+          overwriteCompareNote
+        };
       });
     }
     const cardIds =
@@ -5148,20 +5186,25 @@ export class PracticeV3Service {
                 : existing
                   ? existing.position
                   : nextPosition++;
-            const compareNote =
-              item.compareNote !== null ? item.compareNote : (existing?.compareNote ?? '');
-            const cardPinnedBy = item.pinnedBy ?? pinnedBy ?? 'user';
+            const compareNote = existing
+              ? item.compareNote !== null &&
+                (item.overwriteCompareNote || item.compareNote.trim().length > 0)
+                ? item.compareNote
+                : existing.compareNote
+              : (item.compareNote ?? '');
+            const cardPinnedBy = item.pinnedBy ?? pinnedBy ?? existing?.pinnedBy ?? 'user';
             if (existing) {
+              const nextResolvedAt = item.reopen ? null : existing.resolvedAt;
               db.prepare(
                 `UPDATE practice_v3_blackboard_cards
-                 SET issue_id = ?, position = ?, compare_note = ?, pinned_by = ?, resolved_at = NULL
+                 SET issue_id = ?, position = ?, compare_note = ?, pinned_by = ?, resolved_at = ?
                  WHERE id = ?`
-              ).run(issueId, position, compareNote, cardPinnedBy, existing.id);
+              ).run(issueId, position, compareNote, cardPinnedBy, nextResolvedAt, existing.id);
               existing.issueId = issueId;
               existing.position = position;
               existing.compareNote = compareNote;
               existing.pinnedBy = cardPinnedBy;
-              existing.resolvedAt = null;
+              existing.resolvedAt = nextResolvedAt;
             } else {
               const card: PracticeV3BlackboardCard = {
                 id: newId('card'),

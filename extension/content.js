@@ -16,6 +16,11 @@
   let toastTimer = null;
   let captionCache = null;
   let captionWarmPromise = null;
+  let captionWarmKey = '';
+  let lessonEpoch = 0;
+  let lessonHref = '';
+  let lessonMediaSrc = '';
+  let lessonStartedPerf = 0;
   let lastSelection = null;
   let lastColor = 'amber';
 
@@ -364,6 +369,47 @@
     return pickBestVideo(scanDeepMedia().videos);
   }
 
+  function currentLessonMediaSrc() {
+    const video = findVideo();
+    return video ? String(video.currentSrc || video.src || '') : '';
+  }
+
+  /**
+   * P1-7: every caption extraction/cache is stamped with the current lesson
+   * URL + monotonic generation. Switching Bilibili parts (p=2), MOOC hash
+   * routes or replacing the player source bumps the generation and drops both
+   * the cached cues and any in-flight warm promise from the previous lesson.
+   */
+  function syncLessonIdentity() {
+    const href = location.href;
+    const mediaSrc = currentLessonMediaSrc();
+    if (!lessonHref) {
+      lessonHref = href;
+      lessonMediaSrc = mediaSrc;
+      lessonEpoch = 0;
+      lessonStartedPerf = 0;
+    } else if (
+      href !== lessonHref ||
+      (lessonMediaSrc && mediaSrc && lessonMediaSrc !== mediaSrc)
+    ) {
+      lessonHref = href;
+      lessonMediaSrc = mediaSrc;
+      lessonEpoch += 1;
+      lessonStartedPerf = performance.now();
+      captionCache = null;
+      captionWarmPromise = null;
+      captionWarmKey = '';
+    } else if (!lessonMediaSrc && mediaSrc) {
+      lessonMediaSrc = mediaSrc;
+    }
+    return {
+      url: href,
+      trackId: href,
+      generation: lessonEpoch,
+      startedAtPerf: lessonStartedPerf
+    };
+  }
+
   function elementText(selector) {
     try {
       const element = document.querySelector(selector);
@@ -471,6 +517,7 @@
     const mediaScan = scanDeepMedia();
     const videos = mediaScan.videos;
     const video = pickBestVideo(videos);
+    const identity = syncLessonIdentity();
     const rawTitle = document.title;
     const lesson = lessonMetaForPage();
     const lessonMeta = lesson.meta;
@@ -528,13 +575,24 @@
       isFullscreen: !!fullscreenElement,
       textTracks: tracks,
       captionSummary: captionSummary(),
-      captionsTruncated: captionCache ? captionCache.truncated === true : false,
+      captionTrackId: identity.trackId,
+      captionGeneration: identity.generation,
+      captionStatus:
+        captionCache && captionCache.url === identity.url ? captionCache.status : null,
+      captionsTruncated:
+        captionCache && captionCache.url === identity.url
+          ? captionCache.truncated === true
+          : false,
       captionCoverageSeconds:
-        captionCache && typeof captionCache.coverageSeconds === 'number'
+        captionCache &&
+        captionCache.url === identity.url &&
+        typeof captionCache.coverageSeconds === 'number'
           ? captionCache.coverageSeconds
           : null,
       captionIntervals:
-        captionCache && Array.isArray(captionCache.intervals) ? captionCache.intervals : null,
+        captionCache && captionCache.url === identity.url && Array.isArray(captionCache.intervals)
+          ? captionCache.intervals
+          : null,
       isBilibili: /(^|\.)bilibili\.com$/i.test(location.hostname),
       isIcourse: /(^|\.)icourse163\.org$/i.test(location.hostname),
       at: Date.now()
@@ -837,10 +895,11 @@
     };
   }
 
-  function collectResourceUrls() {
+  function collectResourceUrls(sincePerf = 0) {
     try {
       return performance
         .getEntriesByType('resource')
+        .filter((entry) => !sincePerf || entry.startTime >= sincePerf)
         .map((entry) => entry.name)
         .filter((name) => typeof name === 'string' && name);
     } catch {
@@ -849,6 +908,10 @@
   }
 
   async function extractCaptions(options = {}) {
+    const identity = syncLessonIdentity();
+    const startUrl = identity.url;
+    const startTrackId = identity.trackId;
+    const startGeneration = identity.generation;
     const deep = options.deep !== false;
     const waitMs = Math.min(Math.max(Number(options.waitMs ?? (deep ? 2500 : 800)), 300), 12000);
     const video = findVideo();
@@ -860,7 +923,7 @@
       isBilibili && deep
         ? await extractBilibili(video, { waitMs, openMenu: options.openMenu === true })
         : null;
-    const localResources = collectResourceUrls();
+    const localResources = collectResourceUrls(identity.startedAtPerf);
     let mainResources = [];
     if (deep) {
       const perf = await runtimeMessage({ type: 'SD_BG_MAIN_WORLD_PERF' }, 3000);
@@ -885,6 +948,28 @@
           parsed = parseSubtitlePayload(main.text, main.contentType || '', url);
       }
       if (parsed) collected.push(...parsed.cues.map((cue) => ({ ...cue, source: url })));
+    }
+    // P1-7: if the SPA switched parts or the player changed while we were
+    // awaiting subtitle resources / main-world fetches, discard the whole
+    // extraction instead of tagging Lesson A's cues with Lesson B's URL.
+    const afterIdentity = syncLessonIdentity();
+    if (afterIdentity.url !== startUrl || afterIdentity.generation !== startGeneration) {
+      return {
+        ok: false,
+        stale: true,
+        url: startUrl,
+        trackId: startTrackId,
+        generation: startGeneration,
+        status: 'stale_lesson',
+        captions: [],
+        captionCount: 0,
+        captionsTruncated: false,
+        captionCoverageSeconds: null,
+        captionIntervals: [],
+        nativeTracks: native.tracks.length,
+        bilibili: null,
+        at: Date.now()
+      };
     }
     const seen = new Set();
     const unique = collected.filter((cue) => {
@@ -930,7 +1015,9 @@
       status = 'blocked_login';
     }
     captionCache = {
-      url: location.href,
+      url: startUrl,
+      trackId: startTrackId,
+      generation: startGeneration,
       at: Date.now(),
       status,
       captions,
@@ -940,7 +1027,9 @@
     };
     return {
       ok: true,
-      url: location.href,
+      url: startUrl,
+      trackId: startTrackId,
+      generation: startGeneration,
       title: document.title,
       status,
       captions,
@@ -961,19 +1050,35 @@
   }
 
   function captionMeta() {
-    if (!captionCache || captionCache.url !== location.href) {
-      return { captions: [], intervals: [], truncated: false, coverageSeconds: null };
+    const identity = syncLessonIdentity();
+    if (!captionCache || captionCache.url !== identity.url) {
+      return {
+        captions: [],
+        intervals: [],
+        truncated: false,
+        coverageSeconds: null,
+        trackId: identity.trackId,
+        generation: identity.generation,
+        status: null
+      };
     }
     return {
       captions: captionCache.captions,
       intervals: Array.isArray(captionCache.intervals) ? captionCache.intervals : [],
       truncated: captionCache.truncated === true,
       coverageSeconds:
-        typeof captionCache.coverageSeconds === 'number' ? captionCache.coverageSeconds : null
+        typeof captionCache.coverageSeconds === 'number' ? captionCache.coverageSeconds : null,
+      trackId: captionCache.trackId || identity.trackId,
+      generation:
+        typeof captionCache.generation === 'number'
+          ? captionCache.generation
+          : identity.generation,
+      status: captionCache.status || null
     };
   }
 
   function quickCaptions() {
+    syncLessonIdentity();
     if (
       captionCache &&
       captionCache.url === location.href &&
@@ -985,20 +1090,27 @@
   }
 
   function warmCaptions() {
+    const identity = syncLessonIdentity();
     if (
       captionCache &&
-      captionCache.url === location.href &&
+      captionCache.url === identity.url &&
       Date.now() - captionCache.at < 30000
     ) {
       return Promise.resolve(captionCache);
     }
-    if (captionWarmPromise) return captionWarmPromise;
-    captionWarmPromise = extractCaptions({ deep: true, waitMs: 1200, openMenu: false })
+    const key = `${identity.trackId}#${identity.generation}`;
+    if (captionWarmPromise && captionWarmKey === key) return captionWarmPromise;
+    captionWarmKey = key;
+    const task = extractCaptions({ deep: true, waitMs: 1200, openMenu: false })
       .catch(() => null)
       .finally(() => {
-        captionWarmPromise = null;
+        if (captionWarmPromise === task) {
+          captionWarmPromise = null;
+          captionWarmKey = '';
+        }
         if (tools) updateTools();
       });
+    captionWarmPromise = task;
     return captionWarmPromise;
   }
 
@@ -1272,6 +1384,8 @@
       let curY = 0;
       let dragging = false;
       let finished = false;
+      let selectionViewport = null;
+      let selectionUrl = '';
 
       const cleanup = () => {
         window.removeEventListener('keydown', onKey, true);
@@ -1331,6 +1445,15 @@
         dragging = true;
         startX = curX = event.clientX;
         startY = curY = event.clientY;
+        // P2-1/P1-6: freeze the viewport/zoom (and page URL) at selection
+        // start; any drift before capture aborts instead of cropping wrong
+        // pixels from another layout/page.
+        selectionViewport = {
+          width: window.innerWidth,
+          height: window.innerHeight,
+          dpr: window.devicePixelRatio
+        };
+        selectionUrl = location.href;
         shade.style.display = 'none';
         bar.style.display = 'none';
         update();
@@ -1370,6 +1493,30 @@
             return;
           }
           const crop = await cropScreenshot(cap.dataUrl, rectCss);
+          const currentViewport = {
+            width: window.innerWidth,
+            height: window.innerHeight,
+            dpr: window.devicePixelRatio
+          };
+          const currentUrl = location.href;
+          const viewportChanged =
+            !!selectionViewport &&
+            (Math.abs(selectionViewport.width - currentViewport.width) > 1 ||
+              Math.abs(selectionViewport.height - currentViewport.height) > 1 ||
+              Math.abs(Number(selectionViewport.dpr) - Number(currentViewport.dpr)) > 0.001);
+          const captureTargetChanged =
+            viewportChanged || Boolean(selectionUrl && selectionUrl !== currentUrl);
+          if (captureTargetChanged) {
+            showPageToast('框选期间页面或视口已变化，已取消本次框选，请重新框选。', 'error');
+            resolve({
+              ok: false,
+              stage: 'capture',
+              error: '框选期间页面或视口已变化',
+              label,
+              captureTargetChanged: true
+            });
+            return;
+          }
           const pageInfo = collectPageInfo();
           const captions = quickCaptions();
           const captionInfo = captionMeta();
@@ -1377,6 +1524,11 @@
             label,
             track: 'manual',
             note,
+            selectionViewport,
+            currentViewport,
+            captureTargetChanged: false,
+            selectionUrl,
+            currentUrl,
             // D11: capture time of the screenshot (not the later upload time).
             capturedAt:
               typeof cap.capturedAt === 'string' && cap.capturedAt
@@ -1866,6 +2018,9 @@
             info.captionsTruncated = captionInfo.truncated;
             info.captionCoverageSeconds = captionInfo.coverageSeconds;
             info.captionIntervals = captionInfo.intervals;
+            info.captionTrackId = captionInfo.trackId;
+            info.captionGeneration = captionInfo.generation;
+            info.captionStatus = captionInfo.status;
           }
           return { ok: true, info };
         }

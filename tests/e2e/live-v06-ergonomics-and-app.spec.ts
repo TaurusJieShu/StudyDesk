@@ -11,6 +11,7 @@ import {
   callTest,
   closeSourceEditor,
   launchApp,
+  openVaultSaveFromCompanion,
   openSourceEditor,
   pressSelectionHotkey,
   REPO_ROOT,
@@ -365,7 +366,7 @@ describe('v0.6 渐进披露、内嵌截图笔记、AI 预整理、Vault 检索�
       await captureShot(app, '01-v06-workbench-inline-image-preview.png');
 
       // 存入 Vault（v0.7.6 固定在 Modal 中打开，保存成功后关闭）。
-      await page.getByTestId('btn-save-md-vault').click();
+      await openVaultSaveFromCompanion(page);
       await expect(page.getByTestId('vault-save-modal')).toBeVisible();
       await expect(page.locator('.vault-save-inline')).toBeVisible();
       await page.getByTestId('vault-save-subject').fill('数据结构');

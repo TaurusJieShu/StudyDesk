@@ -1,6 +1,20 @@
 import { loadSettings } from './lib/settings.js';
 import { apiRequest, describeApiError } from './lib/api.js';
-import { isLikelyLessonPageUrl, normalizeLessonUrl, regionImageFresh } from './lib/session.js';
+import {
+  captureTargetMatches,
+  captionSnapshotMatches,
+  isLikelyLessonPageUrl,
+  normalizeLessonUrl,
+  regionImageFresh,
+  viewportFrozenMatches
+} from './lib/session.js';
+import {
+  monitorPlaybackStatus,
+  offscreenIdleDecision,
+  recordingActivityStatus,
+  restoreRecordingContext
+} from './lib/recorderStatus.js';
+import { countSealedSegments } from './lib/audioStore.js';
 import { extractLessonMeta } from './lib/lessonMeta.js';
 import {
   SEALED_STATUS,
@@ -27,7 +41,8 @@ import {
   pendingAudioHasSessionBreakdown,
   pendingAudioRemainingForSession,
   pendingAudioStateFromOffscreen,
-  pendingAudioStateFromRetry
+  pendingAudioStateFromRetry,
+  pendingAudioUnackedForSession
 } from './lib/pendingAudio.js';
 
 const OFFSCREEN_URL = 'offscreen.html';
@@ -44,6 +59,9 @@ const COMPLETED_PROMOTED_MAX = 12;
 const LAST_REGION_KEY = 'sd_last_region';
 const LAST_REGION_PREVIEW_KEY = 'sd_last_region_preview';
 const LAST_RECORDING_KEY = 'sd_last_recording';
+// P1-3: durable recording context so a service-worker restart never loses the
+// owner/tab/clip-clock baseline while the offscreen recorder keeps running.
+const RECORDING_CHECKPOINT_KEY = 'sd_recording_checkpoint';
 const LAST_CAPTURE_KEY = 'sd_last_capture';
 const AUTO_LABEL = 'web-auto-distill';
 const AUTO_MIN_INTERVAL = 3;
@@ -101,6 +119,9 @@ let currentRecordingLabel = null;
 let currentRecordingOwnerId = null;
 let currentRecordingTabId = null;
 let currentRecordingOperationId = null;
+let currentRecordingLocalSessionId = null;
+let currentRecordingAutoTrack = false;
+let currentRecordingClockUnknown = false;
 // P1-1: bumps on every recording start/stop so a delayed ROTATE response can
 // never repopulate module-level recording state after the recorder finished.
 let currentRecordingGeneration = 0;
@@ -109,10 +130,15 @@ let currentRecordingGeneration = 0;
 // already showing Lesson B by the time the switch is detected).
 let currentRecordingCaptions = [];
 let currentRecordingCaptionIntervals = [];
+let currentRecordingCaptionsTruncated = false;
+let currentRecordingCaptionTrackId = '';
+let currentRecordingCaptionGeneration = 0;
 let currentRecordingLessonUrl = '';
 // E03/M09: clock of the slice currently being recorded (advanced on every roll).
 let currentSegmentClock = null;
 let segmentClockChain = Promise.resolve();
+// P1-4: serialized offscreen document creation/disposal.
+let documentLifecycleChain = Promise.resolve();
 let pendingAudioSegments = { count: 0, lastError: null, updatedAt: null };
 // P1-3: frame uploads live independently of the 6s stop drain so a success
 // arriving anywhere inside the 30s request window can still merge into its
@@ -158,6 +184,60 @@ function newOperationId() {
   const source = globalThis.crypto;
   if (source && typeof source.randomUUID === 'function') return `op-${source.randomUUID()}`;
   return `op-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+}
+
+/**
+ * P0-1: the single external session string for one automatic lesson. It is
+ * generated once per session (independent random key) and persisted with the
+ * session snapshot, so audio sidecars, frame `autoDistill.sessionId`, promote
+ * top-level and `autoCapture.sessionId` are ALWAYS the exact same string.
+ * The numeric `sessionId` remains the local sequence for history addressing
+ * only and is never sent as the external identity.
+ */
+export function newAutoCaptureSessionKey(localSessionId = null) {
+  const local = Number(localSessionId);
+  const source = globalThis.crypto;
+  const suffix =
+    source && typeof source.randomUUID === 'function'
+      ? source.randomUUID().replace(/-/g, '').slice(0, 12)
+      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  if (Number.isFinite(local) && local > 0) return `auto-${local}-${suffix}`;
+  if (source && typeof source.randomUUID === 'function') {
+    return `auto-0-${suffix}`;
+  }
+  return `auto-0-${suffix}`;
+}
+
+export function captureSessionKeyForEntry(entry) {
+  if (!entry || typeof entry !== 'object') return '';
+  if (typeof entry.captureSessionId === 'string' && entry.captureSessionId.trim()) {
+    return entry.captureSessionId.trim();
+  }
+  const sid = Number(entry.sessionId);
+  return Number.isFinite(sid) ? `auto-${sid}` : '';
+}
+
+function captureSessionKeyForNumeric(state, sessionId) {
+  const target = Number(sessionId);
+  if (!Number.isFinite(target)) return '';
+  if (state && Number(state.sessionId) === target) return captureSessionKeyForEntry(state);
+  for (const list of [
+    state && state.completedSessions,
+    state && state.sealedSessions
+  ]) {
+    if (!Array.isArray(list)) continue;
+    const found = list.find((entry) => Number(entry && entry.sessionId) === target);
+    if (found) return captureSessionKeyForEntry(found);
+  }
+  return `auto-${target}`;
+}
+
+/** P0-1: numeric session attr for an audio result (localSessionId first). */
+export function audioResultSessionId(result) {
+  if (!result || typeof result !== 'object') return null;
+  const local = autoSessionIdFromKey(result.localSessionId);
+  if (local !== null) return local;
+  return autoSessionIdFromKey(result.sessionId);
 }
 
 function newAutoFrameOperationId(sessionId, seq) {
@@ -274,7 +354,12 @@ export function isWebDistillAudioRequest(message) {
     return true;
   }
   const rawSession = source.sessionId;
-  if (typeof rawSession === 'string' && /^auto-\d+$/.test(rawSession.trim())) return true;
+  if (
+    typeof rawSession === 'string' &&
+    /^auto-\d+(?:[-:][A-Za-z0-9._-]+)?$/.test(rawSession.trim())
+  ) {
+    return true;
+  }
   const label = typeof source.label === 'string' ? source.label : '';
   return label.startsWith('distill-audio-');
 }
@@ -327,10 +412,12 @@ async function buildFramePreview(imageDataUrl) {
       typeof globalThis.createImageBitmap !== 'function' ||
       typeof globalThis.OffscreenCanvas !== 'function'
     ) {
-      return { thumbUrl: null, signature: null };
+      return { thumbUrl: null, signature: null, width: null, height: null };
     }
     const bitmap = await globalThis.createImageBitmap(dataUrlToBlob(imageDataUrl));
     try {
+      const actualWidth = Math.max(0, Math.round(Number(bitmap.width) || 0));
+      const actualHeight = Math.max(0, Math.round(Number(bitmap.height) || 0));
       const size = thumbnailSizeFor(
         bitmap.width,
         bitmap.height,
@@ -339,7 +426,7 @@ async function buildFramePreview(imageDataUrl) {
       );
       const canvas = new globalThis.OffscreenCanvas(size.width, size.height);
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
-      if (!ctx) return { thumbUrl: null, signature: null };
+      if (!ctx) return { thumbUrl: null, signature: null, width: actualWidth, height: actualHeight };
       ctx.drawImage(bitmap, 0, 0, size.width, size.height);
       const pixels = ctx.getImageData(0, 0, size.width, size.height);
       const signature = computeSignatureFromRgba(pixels.data, size.width, size.height);
@@ -350,12 +437,12 @@ async function buildFramePreview(imageDataUrl) {
       } else if (typeof canvas.toDataURL === 'function') {
         thumbUrl = canvas.toDataURL('image/jpeg', 0.62);
       }
-      return { thumbUrl, signature };
+      return { thumbUrl, signature, width: actualWidth, height: actualHeight };
     } finally {
       if (typeof bitmap.close === 'function') bitmap.close();
     }
   } catch {
-    return { thumbUrl: null, signature: null };
+    return { thumbUrl: null, signature: null, width: null, height: null };
   }
 }
 
@@ -473,44 +560,288 @@ export function autoSessionIdFromKey(key) {
   const trimmed = key.trim();
   if (!trimmed) return null;
   if (/^\d+$/.test(trimmed)) return Number(trimmed);
-  const match = /^auto-(\d+)$/.exec(trimmed);
+  // Accept both the legacy `auto-1` and the unified external
+  // `auto-<local>-<random>` key (numeric local sequence stays addressable).
+  const match = /^auto-(\d+)(?:[-:][A-Za-z0-9._-]+)?$/.exec(trimmed);
   return match ? Number(match[1]) : null;
 }
 
 /**
- * P0-6/P1-3: attribute audio cardIds to the lesson session that owns them.
- * Falls back to null when the key cannot be matched, so manual recordings can
- * never pollute an auto-distill session.
+ * P1-3: read/write the durable recording context checkpoint. It stores the
+ * owner, source tab, lesson identity, clip-clock baseline and generation —
+ * never a token — so a SW cold start can rebuild everything except the exact
+ * tail slice start (which is then marked explicitly unknown).
  */
-export function mergeAudioCardIdsIntoAutoState(state, sessionKey, cardIds) {
-  if (!state || typeof state !== 'object') return null;
-  const targetId = autoSessionIdFromKey(sessionKey);
-  if (targetId === null) return null;
-  const incoming = mergeCardIds(cardIds);
-  if (incoming.length === 0) return null;
-  const currentId = Number(state.sessionId);
-  if (Number.isFinite(currentId) && currentId === targetId) {
-    const audioCardIds = mergeCardIds(audioCardIdsForEntry(state), incoming);
-    return {
-      ...state,
-      audioCardIds,
-      audioCardId: audioCardIds[0] || state.audioCardId || null,
-      cardIds: mergeCardIds(state.cardIds, audioCardIds)
-    };
+async function readRecordingCheckpoint() {
+  try {
+    const stored = await chrome.storage.session
+      ? await chrome.storage.session.get(RECORDING_CHECKPOINT_KEY)
+      : await chrome.storage.local.get(RECORDING_CHECKPOINT_KEY);
+    const raw = stored && stored[RECORDING_CHECKPOINT_KEY];
+    return raw && typeof raw === 'object' ? raw : null;
+  } catch {
+    try {
+      const stored = await chrome.storage.local.get(RECORDING_CHECKPOINT_KEY);
+      const raw = stored && stored[RECORDING_CHECKPOINT_KEY];
+      return raw && typeof raw === 'object' ? raw : null;
+    } catch {
+      return null;
+    }
   }
-  const completed = Array.isArray(state.completedSessions) ? state.completedSessions : [];
-  const index = completed.findIndex((session) => Number(session && session.sessionId) === targetId);
-  if (index < 0) return null;
-  const target = completed[index];
-  const audioCardIds = mergeCardIds(audioCardIdsForEntry(target), incoming);
-  const nextCompleted = [...completed];
-  nextCompleted[index] = {
-    ...target,
-    audioCardIds,
-    audioCardId: audioCardIds[0] || target.audioCardId || null,
-    cardIds: mergeCardIds(target.cardIds, audioCardIds)
+}
+
+async function writeRecordingCheckpoint(checkpoint) {
+  const patch = { [RECORDING_CHECKPOINT_KEY]: checkpoint || null };
+  if (chrome.storage && chrome.storage.session && chrome.storage.session.set) {
+    try {
+      await chrome.storage.session.set(patch);
+      return true;
+    } catch {
+      /* fall back to local */
+    }
+  }
+  try {
+    await chrome.storage.local.set(patch);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function recordingContextSnapshot(overrides = {}) {
+  const clock = currentSegmentClock || {};
+  return {
+    v: 1,
+    label: currentRecordingLabel || '',
+    ownerId: currentRecordingOwnerId || '',
+    tabId: Number(currentRecordingTabId) || null,
+    operationId: currentRecordingOperationId || '',
+    sessionId: typeof clock.sessionId === 'string' ? clock.sessionId : '',
+    localSessionId: currentRecordingLocalSessionId ?? null,
+    startedAtMs: Number(clock.startedAtMs) || 0,
+    segmentStartedAtMs:
+      Number(clock.segmentStartedAtMs) || Number(clock.startedAtMs) || 0,
+    videoStartSeconds:
+      typeof clock.videoStartSeconds === 'number' && Number.isFinite(clock.videoStartSeconds)
+        ? clock.videoStartSeconds
+        : null,
+    playbackRate:
+      typeof clock.playbackRate === 'number' && Number.isFinite(clock.playbackRate)
+        ? clock.playbackRate
+        : null,
+    lessonUrl: currentRecordingLessonUrl || '',
+    // P1-3/P1-7: tail-slice caption context survives a SW restart so the
+    // final slice is still clipped to this lesson instead of an empty patch.
+    captions: (Array.isArray(currentRecordingCaptions) ? currentRecordingCaptions : []).map((cue) =>
+      cue && typeof cue === 'object' ? { ...cue } : cue
+    ),
+    captionIntervals: (
+      Array.isArray(currentRecordingCaptionIntervals) ? currentRecordingCaptionIntervals : []
+    ).map((interval) => (Array.isArray(interval) ? [interval[0], interval[1]] : interval)),
+    captionsTruncated: currentRecordingCaptionsTruncated === true,
+    captionTrackId: currentRecordingCaptionTrackId || '',
+    captionGeneration:
+      currentRecordingCaptionGeneration === null ||
+      currentRecordingCaptionGeneration === undefined ||
+      !Number.isFinite(Number(currentRecordingCaptionGeneration))
+        ? null
+        : Number(currentRecordingCaptionGeneration),
+    autoTrack: currentRecordingAutoTrack === true,
+    clockUnknown: currentRecordingClockUnknown === true,
+    updatedAt: nowIso(),
+    ...overrides
   };
-  return { ...state, completedSessions: nextCompleted };
+}
+
+async function saveRecordingContextCheckpoint(overrides = {}) {
+  await writeRecordingCheckpoint(recordingContextSnapshot(overrides));
+}
+
+async function clearRecordingContextCheckpoint() {
+  await writeRecordingCheckpoint(null);
+}
+
+/**
+ * P1-3: rebuild the module-level recording context after a SW restart from
+ * (a) the durable checkpoint and (b) the authoritative offscreen STATE. Both
+ * must agree on owner/tab/session; otherwise nothing is adopted and the next
+ * slice/stop reports the clock as explicitly unknown.
+ */
+async function restoreRecordingContextOnce() {
+  if (currentRecordingOwnerId) return true;
+  const checkpoint = await readRecordingCheckpoint();
+  if (!checkpoint) return false;
+  let state = null;
+  try {
+    const contexts = await getOffscreenContexts();
+    if (!contexts.length) {
+      await clearRecordingContextCheckpoint();
+      return false;
+    }
+    state = await sendToOffscreen({ type: 'SD_OFFSCREEN_STATE' }, 4000);
+  } catch {
+    state = null;
+  }
+  const restored = restoreRecordingContext(checkpoint, state);
+  if (!restored.ok || !restored.context) {
+    if (state && state.active && state.active.ownerId && !checkpoint.ownerId) {
+      return false;
+    }
+    currentRecordingClockUnknown = true;
+    return false;
+  }
+  const ctx = restored.context;
+  currentRecordingLabel = ctx.label || null;
+  currentRecordingOwnerId = ctx.ownerId;
+  currentRecordingTabId = ctx.tabId;
+  currentRecordingOperationId = ctx.operationId;
+  currentRecordingLocalSessionId =
+    checkpoint.localSessionId !== undefined && checkpoint.localSessionId !== null
+      ? Number(checkpoint.localSessionId)
+      : null;
+  currentRecordingAutoTrack = ctx.autoTrack === true;
+  currentRecordingLessonUrl = normalizeLessonUrl(ctx.lessonUrl || '');
+  currentRecordingCaptions = Array.isArray(checkpoint.captions)
+    ? checkpoint.captions
+        .filter((cue) => cue && typeof cue === 'object')
+        .map((cue) => ({ ...cue }))
+    : [];
+  currentRecordingCaptionIntervals = Array.isArray(checkpoint.captionIntervals)
+    ? checkpoint.captionIntervals
+        .filter((interval) => Array.isArray(interval))
+        .map((interval) => [interval[0], interval[1]])
+    : [];
+  currentRecordingCaptionsTruncated = checkpoint.captionsTruncated === true;
+  currentRecordingCaptionTrackId =
+    typeof checkpoint.captionTrackId === 'string' ? checkpoint.captionTrackId : '';
+  currentRecordingCaptionGeneration =
+    checkpoint.captionGeneration === null || checkpoint.captionGeneration === undefined
+      ? null
+      : Number.isFinite(Number(checkpoint.captionGeneration))
+        ? Number(checkpoint.captionGeneration)
+        : null;
+  currentRecordingClockUnknown = restored.clockUnknown === true;
+  currentSegmentClock = restored.clockUnknown
+    ? null
+    : {
+        ownerId: ctx.ownerId,
+        tabId: ctx.tabId,
+        operationId: ctx.operationId,
+        startedAtMs: ctx.segmentStartedAtMs || ctx.startedAtMs,
+        segments: 0,
+        videoStartSeconds: ctx.videoStartSeconds,
+        playbackRate: ctx.playbackRate,
+        sessionId: ctx.sessionId
+      };
+  return true;
+}
+
+/**
+ * P0-6/P1-3: attribute audio cardIds (and idempotent operationIds) to the
+ * lesson session that owns them across current, completed and sealed entries.
+ * Prefers exact full captureSessionId match before falling back to the local
+ * numeric sequence, so a restarted session can never steal another lesson's audio.
+ */
+export function mergeAudioCardIdsIntoAutoState(state, sessionKey, cardIds, operationIds = []) {
+  if (!state || typeof state !== 'object') return null;
+  const rawKey = typeof sessionKey === 'string' ? sessionKey.trim() : '';
+  const isFullKey = /^auto-\d+[-:][A-Za-z0-9._-]+$/i.test(rawKey);
+  const targetId = autoSessionIdFromKey(sessionKey);
+  if (targetId === null && !isFullKey) return null;
+  const incoming = mergeCardIds(cardIds);
+  const incomingOps = mergeCardIds(operationIds);
+  if (incoming.length === 0 && incomingOps.length === 0) return null;
+
+  const isExact = (entry) =>
+    !!entry &&
+    typeof entry === 'object' &&
+    isFullKey &&
+    typeof entry.captureSessionId === 'string' &&
+    entry.captureSessionId.trim() === rawKey;
+  const isFallback = (entry) => {
+    if (!entry || typeof entry !== 'object' || targetId === null) return false;
+    if (Number(entry.sessionId) !== targetId) return false;
+    if (isFullKey) {
+      const entryFull =
+        typeof entry.captureSessionId === 'string' ? entry.captureSessionId.trim() : '';
+      if (/^auto-\d+[-:][A-Za-z0-9._-]+$/i.test(entryFull) && entryFull !== rawKey) return false;
+    }
+    return true;
+  };
+  const mergeIntoEntry = (entry) => {
+    const prevAudioCardIds = audioCardIdsForEntry(entry);
+    const audioCardIds = mergeCardIds(prevAudioCardIds, incoming);
+    const prevOpIds = Array.isArray(entry.audioOperationIds)
+      ? entry.audioOperationIds.filter((id) => typeof id === 'string' && id.trim())
+      : [];
+    const audioOperationIds = mergeCardIds(prevOpIds, incomingOps);
+    return {
+      entry: {
+        ...entry,
+        audioCardIds,
+        audioCardId: audioCardIds[0] || entry.audioCardId || null,
+        cardIds: mergeCardIds(entry.cardIds, audioCardIds),
+        ...(audioOperationIds.length > 0 ? { audioOperationIds } : {})
+      },
+      addedCard: audioCardIds.length > prevAudioCardIds.length
+    };
+  };
+
+  const completed = Array.isArray(state.completedSessions) ? state.completedSessions : [];
+  const sealed = Array.isArray(state.sealedSessions) ? state.sealedSessions : [];
+  const hasExact =
+    isExact(state) || completed.some(isExact) || sealed.some(isExact);
+  const matches = hasExact ? isExact : isFallback;
+
+  let matchedAny = false;
+  let next = state;
+  let matchedCurrent = false;
+  let matchedCompleted = false;
+  let newlyAddedSealedEntry = null;
+
+  if (matches(state)) {
+    matchedAny = true;
+    matchedCurrent = true;
+    next = mergeIntoEntry(next).entry;
+  }
+  if (completed.length > 0) {
+    let completedChanged = false;
+    const nextCompleted = completed.map((entry) => {
+      if (!matches(entry)) return entry;
+      matchedAny = true;
+      matchedCompleted = true;
+      completedChanged = true;
+      return mergeIntoEntry(entry).entry;
+    });
+    if (completedChanged) next = { ...next, completedSessions: nextCompleted };
+  }
+  if (sealed.length > 0) {
+    let sealedChanged = false;
+    const nextSealed = sealed.map((entry) => {
+      if (!matches(entry)) return entry;
+      matchedAny = true;
+      sealedChanged = true;
+      const merged = mergeIntoEntry(entry);
+      if (merged.addedCard && !matchedCurrent && !matchedCompleted) {
+        newlyAddedSealedEntry = merged.entry;
+        return {
+          ...merged.entry,
+          archiveStatus: typeof SEALED_STATUS === 'object' ? SEALED_STATUS.PENDING : 'pending',
+          archiveError: '检测到补传成功的录音，已保留会话用于合并归档',
+          archiveAttemptedAt: nowIso()
+        };
+      }
+      return merged.entry;
+    });
+    if (sealedChanged) next = { ...next, sealedSessions: nextSealed };
+  }
+  if (!matchedAny) return null;
+  if (newlyAddedSealedEntry) {
+    const nextCompleted = Array.isArray(next.completedSessions) ? [...next.completedSessions] : [];
+    nextCompleted.push(newlyAddedSealedEntry);
+    next = { ...next, completedSessions: nextCompleted };
+  }
+  return next;
 }
 
 function applyAudioResultToSessionEntry(entry, result, stillPending) {
@@ -851,8 +1182,26 @@ async function syncPendingAudioFromOffscreenState(state, now = new Date()) {
 
 async function refreshPendingAudioSegments() {
   const before = normalizePendingAudioSnapshot(pendingAudioSegments);
-  const contexts = await getOffscreenContexts();
+  let contexts = await getOffscreenContexts();
   if (!contexts.length) {
+    const recovered = await recoverPendingAudioFromDurable();
+    if (recovered) return recovered;
+    contexts = await getOffscreenContexts();
+  }
+  if (!contexts.length) {
+    const durable = await currentDurableAudioCount();
+    if (durable > 0) {
+      // P1-4: the sealed blobs are durable in IndexedDB; the offscreen
+      // document is merely unreachable right now. Never declare them lost.
+      return await savePendingAudioSegments({
+        ...before,
+        count: Math.max(before.count, durable),
+        lastError:
+          before.lastError ||
+          '待上传录音已保存在扩展本地存储，后台录音文档未响应：请稍后点击「立即重传」',
+        updatedAt: nowIso()
+      });
+    }
     const hadPending = before.count > 0 || !!before.lastError;
     if (hadPending) {
       await markPendingAudioLostInAutoState(
@@ -885,6 +1234,38 @@ async function refreshPendingAudioSegments() {
   }
 }
 
+/**
+ * P1-4: after a browser/service-worker restart the offscreen document is
+ * gone, but its sealed blobs live in extension IndexedDB. Spin up a fresh
+ * offscreen document exactly once and sync its restored queue before ever
+ * considering the audio "lost".
+ */
+async function recoverPendingAudioFromDurable() {
+  let durable = 0;
+  try {
+    durable = await countSealedSegments();
+  } catch {
+    durable = 0;
+  }
+  if (durable <= 0) return null;
+  try {
+    await ensureOffscreen();
+    const state = await sendToOffscreen({ type: 'SD_OFFSCREEN_STATE' }, 4000);
+    if (state && state.ok) return await syncPendingAudioFromOffscreenState(state);
+  } catch {
+    /* keep existing pending summary; never claim loss without proof */
+  }
+  return null;
+}
+
+async function currentDurableAudioCount() {
+  try {
+    return await countSealedSegments();
+  } catch {
+    return 0;
+  }
+}
+
 async function getActiveTabId() {
   try {
     const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
@@ -912,66 +1293,100 @@ async function sendToOffscreen(payload, timeoutMs = 8000) {
   return response || { ok: false, error: 'offscreen 无响应' };
 }
 
+// P1-4: create and close share one serial queue so an in-flight start can
+// never race an idle-close (or two concurrent starts both create a document).
+function enqueueDocumentLifecycle(run) {
+  const next = documentLifecycleChain.then(run, run);
+  documentLifecycleChain = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
 async function ensureOffscreen() {
-  const existing = await getOffscreenContexts();
-  if (existing.length) {
-    try {
-      const pong = await sendToOffscreen({ type: 'SD_OFFSCREEN_PING' }, 1500);
+  // P1-4: serialize every create/close so two concurrent starts cannot both
+  // create (or one close) the shared offscreen document mid-start.
+  const run = async () => {
+    const existing = await getOffscreenContexts();
+    if (existing.length) {
+      let pong = null;
+      try {
+        pong = await sendToOffscreen({ type: 'SD_OFFSCREEN_PING' }, 1500);
+      } catch {
+        pong = null;
+      }
       if (pong && pong.ok) return { created: false };
-    } catch {
-      /* stale offscreen document, recreate below */
+      // P1-4: PING timeout is "state unknown", not proof of an idle document.
+      // Never tear down a document that may still hold an in-flight upload or
+      // a pending audio backlog — retry once, then reuse it and let the
+      // offscreen own-lifecycle decide.
+      try {
+        const retry = await sendToOffscreen({ type: 'SD_OFFSCREEN_STATE' }, 4000);
+        if (retry && retry.ok) return { created: false };
+      } catch {
+        /* unknown; do NOT close */
+      }
+      return { created: false, unknown: true };
     }
-    try {
-      await chrome.offscreen.closeDocument();
-      await sleep(80);
-    } catch {
-      /* ignore */
+    await chrome.offscreen.createDocument({
+      url: OFFSCREEN_URL,
+      reasons: ['USER_MEDIA'],
+      justification:
+        '在后台录制当前标签页音频，并用 AudioContext 恢复本地扬声器回放，避免录音时静音。'
+    });
+    for (let attempt = 0; attempt < 25; attempt += 1) {
+      await sleep(100);
+      try {
+        const pong = await sendToOffscreen({ type: 'SD_OFFSCREEN_PING' }, 1200);
+        if (pong && pong.ok) return { created: true };
+      } catch {
+        /* keep waiting for the offscreen document */
+      }
     }
-  }
-  await chrome.offscreen.createDocument({
-    url: OFFSCREEN_URL,
-    reasons: ['USER_MEDIA'],
-    justification:
-      '在后台录制当前标签页音频，并用 AudioContext 恢复本地扬声器回放，避免录音时静音。'
-  });
-  for (let attempt = 0; attempt < 25; attempt += 1) {
-    await sleep(100);
-    try {
-      const pong = await sendToOffscreen({ type: 'SD_OFFSCREEN_PING' }, 1200);
-      if (pong && pong.ok) return { created: true };
-    } catch {
-      /* keep waiting for the offscreen document */
-    }
-  }
-  throw new Error('offscreen 文档未响应，无法开始录音');
+    throw new Error('offscreen 文档未响应，无法开始录音');
+  };
+  return enqueueDocumentLifecycle(run);
 }
 
 /** E04/E05: only close the shared offscreen document when it is truly idle. */
 async function closeOffscreenIfIdle() {
-  try {
-    const contexts = await getOffscreenContexts();
-    if (!contexts.length) return;
-    let state = null;
+  await enqueueDocumentLifecycle(async () => {
     try {
-      state = await sendToOffscreen({ type: 'SD_OFFSCREEN_STATE' }, 2500);
+      const contexts = await getOffscreenContexts();
+      if (!contexts.length) return;
+      let state = null;
+      let timedOut = false;
+      try {
+        state = await withTimeout(
+          chrome.runtime.sendMessage({ type: 'SD_OFFSCREEN_STATE', target: 'offscreen' }),
+          2500,
+          null
+        );
+      } catch {
+        state = null;
+      }
+      if (!state) timedOut = true;
+      try {
+        const durable = await countSealedSegments();
+        if (durable > 0 && state && typeof state === 'object') {
+          state = {
+            ...state,
+            durableAudioCount: Math.max(Number(state.durableAudioCount) || 0, durable)
+          };
+        }
+      } catch {
+        /* durable count is best-effort */
+      }
+      // P1-4: only an explicit idle STATE may close the document. A STATE
+      // timeout ("状态未知") or any pending upload/backlog keeps it alive so a
+      // slow pending audio upload is never destroyed.
+      if (offscreenIdleDecision(state, { timedOut }) !== 'close') return;
+      await chrome.offscreen.closeDocument();
     } catch {
-      state = null;
+      /* ignore */
     }
-    // M09: keep the offscreen document alive while unconfirmed segments are
-    // still queued for retry so they are not lost on close.
-    if (
-      state &&
-      (state.active ||
-        state.starting ||
-        Number(state.pendingUploads) > 0 ||
-        Number(state.backgroundUploads) > 0)
-    ) {
-      return;
-    }
-    await chrome.offscreen.closeDocument();
-  } catch {
-    /* ignore */
-  }
+  });
 }
 
 async function sendTabMessage(tabId, message, timeoutMs = 8000) {
@@ -1080,6 +1495,14 @@ function captureVisibleTabRateLimited(windowId, options = {}, beforeCapture = nu
     } catch (error) {
       if (/MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND/i.test(errText(error))) {
         await sleep(1100);
+        // P1-6: a rate-limit retry is a NEW attempt. Re-verify the fixed
+        // tab/window/lesson identity (and refresh capturedAt) before capturing;
+        // a page switch during the backoff must never hand the wrong pixels
+        // back to the original content script.
+        if (typeof beforeCapture === 'function') {
+          const allowed = await beforeCapture();
+          if (!allowed) return null;
+        }
         lastVisibleCaptureAt = Date.now();
         return await chrome.tabs.captureVisibleTab(windowId, options);
       }
@@ -1118,21 +1541,47 @@ async function pickRecordingImage(tabId, pageInfo) {
     /* ignore storage errors */
   }
   try {
-    const tab = await chrome.tabs.get(tabId);
-    const sameLesson = tab && tab.url === ((pageInfo && pageInfo.url) || tab.url);
-    if (tab && tab.active && sameLesson && /^https?:/i.test(tab.url || '')) {
-      const dataUrl = await captureVisibleTabRateLimited(tab.windowId, {
-        format: 'jpeg',
-        quality: 82
-      });
-      if (typeof dataUrl === 'string' && dataUrl.startsWith('data:image/')) {
-        return {
-          image: dataUrl,
-          source: 'visible-tab',
-          rect: null,
-          t: pageInfo ? pageInfo.t : null
-        };
+    const expected = {
+      tabId,
+      lessonUrl: (pageInfo && pageInfo.url) || ''
+    };
+    let tab = await chrome.tabs.get(tabId);
+    if (!tab || !tab.active || !/^https?:/i.test(tab.url || '')) throw new Error('tab inactive');
+    expected.windowId = tab.windowId;
+    const stillSame = async () => {
+      try {
+        const latest = await chrome.tabs.get(tabId);
+        if (!captureTargetMatches(expected, latest)) return false;
+        const probe = await getPageInfo(tabId, { warmCaptions: false });
+        if (
+          expected.lessonUrl &&
+          probe &&
+          probe.injectable !== false &&
+          normalizeLessonUrl(probe.url || '') !== normalizeLessonUrl(expected.lessonUrl)
+        ) {
+          return false;
+        }
+        return true;
+      } catch {
+        return false;
       }
+    };
+    // P1-6: manual recording companion image shares the same pre/post
+    // verification as auto frames and manual crops.
+    if (!(await stillSame())) throw new Error('page changed before capture');
+    const dataUrl = await captureVisibleTabRateLimited(
+      tab.windowId,
+      { format: 'jpeg', quality: 82 },
+      stillSame
+    );
+    if (dataUrl && !(await stillSame())) throw new Error('page changed after capture');
+    if (typeof dataUrl === 'string' && dataUrl.startsWith('data:image/')) {
+      return {
+        image: dataUrl,
+        source: 'visible-tab',
+        rect: null,
+        t: pageInfo ? pageInfo.t : null
+      };
     }
   } catch {
     /* ignore capture errors and fall through to placeholder */
@@ -1149,9 +1598,25 @@ async function refreshBadge() {
   try {
     const contexts = await getOffscreenContexts();
     if (contexts.length) {
-      await chrome.action.setBadgeBackgroundColor({ color: '#a83b0e' });
-      await chrome.action.setBadgeText({ text: 'REC' });
-      return;
+      let state = null;
+      try {
+        state = await sendToOffscreen({ type: 'SD_OFFSCREEN_STATE' }, 2500);
+      } catch {
+        state = null;
+      }
+      const active = state && state.active ? state.active : null;
+      const activity = recordingActivityStatus({
+        recorderState: active && active.recorderState,
+        trackReadyState: active && active.trackReadyState,
+        interruptedAt: active && active.interruptedAt,
+        restartError: active && active.restartError,
+        finishing: !!(active && active.uploading)
+      });
+      if ((state && state.starting) || activity.recording || activity.state === 'stopping') {
+        await chrome.action.setBadgeBackgroundColor({ color: '#a83b0e' });
+        await chrome.action.setBadgeText({ text: 'REC' });
+        return;
+      }
     }
     const stored = await chrome.storage.local.get(AUTO_KEY);
     const auto = stored[AUTO_KEY];
@@ -1939,15 +2404,83 @@ async function runMarkAutoStopped(reason, options = {}) {
 
 async function autoDistillOwnsRecording(state) {
   if (!state || !state.withAudio || !state.audio) return false;
-  if (currentRecordingOwnerId) return currentRecordingOwnerId === state.audio.ownerId;
-  // Service worker restarted: module-level owner is gone, match by label.
-  if (!state.audio.label) return false;
+  const storedOwner =
+    typeof state.audio.ownerId === 'string' ? state.audio.ownerId.trim() : '';
+  if (currentRecordingOwnerId) {
+    return !!storedOwner && currentRecordingOwnerId === storedOwner;
+  }
+  // Service worker restarted: compare the authoritative offscreen owner, not
+  // the global recording state of whichever tab happens to be active.
   try {
     const rec = await handleRecordState();
-    return !!(rec && rec.active && rec.active.label === state.audio.label);
+    const active = rec && rec.active ? rec.active : null;
+    if (!active) return false;
+    if (storedOwner) return active.ownerId === storedOwner;
+    // Legacy sessions persisted before ownerId existed: only an automatic
+    // track with the exact stored label may count.
+    if (active.autoTrack !== true) return false;
+    return !!(state.audio.label && active.label === state.audio.label);
   } catch {
     return false;
   }
+}
+
+/**
+ * P0-2: strict ownership of the ACTIVE recording by one auto session. Both
+ * owner and source tab must agree; a session with no explicit owner never
+ * matches. Manual recordings in other tabs therefore can never be rotated,
+ * stopped or re-tagged by an automatic lesson switch.
+ */
+function recordingOwnedByAutoSession(activeRecording, state, expected = {}) {
+  if (!activeRecording || !state || state.withAudio !== true) return false;
+  const audioState = state.audio && typeof state.audio === 'object' ? state.audio : {};
+  const expectedOwner =
+    typeof expected.ownerId === 'string' && expected.ownerId
+      ? expected.ownerId
+      : typeof audioState.ownerId === 'string'
+        ? audioState.ownerId
+        : '';
+  const activeOwner =
+    typeof activeRecording.ownerId === 'string' ? activeRecording.ownerId.trim() : '';
+  if (!expectedOwner || !activeOwner || expectedOwner !== activeOwner) return false;
+  const expectedTab = Number(expected.tabId ?? state.tabId);
+  const activeTab = Number(activeRecording.tabId);
+  if (Number.isFinite(expectedTab) && expectedTab > 0) {
+    if (!Number.isFinite(activeTab) || activeTab !== expectedTab) return false;
+  }
+  const expectedOperation = typeof audioState.operationId === 'string' ? audioState.operationId : '';
+  const activeOperation =
+    typeof activeRecording.operationId === 'string' ? activeRecording.operationId : '';
+  if (expectedOperation && activeOperation && expectedOperation !== activeOperation) return false;
+  const expectedSession = captureSessionKeyForEntry(state);
+  const activeSession =
+    typeof activeRecording.sessionId === 'string' ? activeRecording.sessionId : '';
+  if (expectedSession && activeSession && expectedSession !== activeSession) return false;
+  return true;
+}
+
+/**
+ * P0-2/P1-3: authoritative owner for a manual stop/segment call. Never fall
+ * back to a global module-level owner when a checkpoint/actor is unknown; the
+ * offscreen recorder then refuses instead of touching someone else's audio.
+ */
+async function resolveStableRecordingOwner(preferred = '') {
+  const direct = typeof preferred === 'string' ? preferred.trim() : '';
+  if (direct) return direct;
+  if (typeof currentRecordingOwnerId === 'string' && currentRecordingOwnerId) {
+    return currentRecordingOwnerId;
+  }
+  const checkpoint = await readRecordingCheckpoint();
+  if (checkpoint && typeof checkpoint.ownerId === 'string' && checkpoint.ownerId) {
+    return checkpoint.ownerId;
+  }
+  try {
+    const rec = await handleRecordState();
+    if (rec && rec.active && typeof rec.active.ownerId === 'string') return rec.active.ownerId || '';
+  } catch {
+    /* unknown */
+  }
+  return '';
 }
 
 function autoSessionSnapshot(state, stoppedAt) {
@@ -1959,6 +2492,7 @@ function autoSessionSnapshot(state, stoppedAt) {
   );
   return {
     sessionId: state.sessionId,
+    ...(captureSessionKeyForEntry(state) ? { captureSessionId: captureSessionKeyForEntry(state) } : {}),
     url: state.url || '',
     lessonUrl: state.lessonUrl || normalizeLessonUrl(state.url || ''),
     title: state.title || '',
@@ -2008,6 +2542,10 @@ export function buildLessonSwitchState(state, input = {}) {
   );
   const sealedCardIds = mergeCardIds(sealed.cardIds, lessonAAudioCardIds);
   const nextSessionId = (Number(source.sessionId) || 0) + 1;
+  const nextCaptureSessionId =
+    typeof input.captureSessionId === 'string' && input.captureSessionId.trim()
+      ? input.captureSessionId.trim()
+      : newAutoCaptureSessionKey(nextSessionId);
   const completed = [];
   let carriedNext = null;
   for (const session of Array.isArray(source.completedSessions) ? source.completedSessions : []) {
@@ -2049,6 +2587,7 @@ export function buildLessonSwitchState(state, input = {}) {
     state: {
       ...source,
       sessionId: nextSessionId,
+      captureSessionId: nextCaptureSessionId,
       rotationGeneration: (Number(source.rotationGeneration) || 0) + 1,
       url: input.url || '',
       lessonUrl: input.lessonUrl || '',
@@ -2066,6 +2605,8 @@ export function buildLessonSwitchState(state, input = {}) {
       lastTickAt: sealedAt,
       lastCaptureT: null,
       lastFrameSignature: null,
+      captionsAttached: false,
+      captionsTruncated: false,
       capturedFrames: 0,
       skippedDuplicates: 0,
       failedFrames: 0,
@@ -2089,6 +2630,8 @@ export function buildLessonSwitchState(state, input = {}) {
         : source.audio
           ? {
               ...source.audio,
+              sessionId: nextCaptureSessionId,
+              localSessionId: nextSessionId,
               ...(typeof input.audioOperationId === 'string' && input.audioOperationId
                 ? { operationId: input.audioOperationId }
                 : {})
@@ -2235,8 +2778,16 @@ async function switchAutoLessonSession(incomingPageInfo) {
   const baseTabId = Number(state.tabId);
   const expectedGeneration = Number(state.rotationGeneration) || 0;
   const nextSessionId = baseSessionId + 1;
+  // P0-1: the new lesson's one external identity, generated exactly once and
+  // persisted with the session snapshot (frames/audio/promote all reuse it).
+  const nextCaptureSessionId = newAutoCaptureSessionKey(nextSessionId);
   const rotationStartedAt = Date.now();
-  const rotation = await rotateLessonAudioForSwitch(state, nextSessionId, incomingPageInfo);
+  const rotation = await rotateLessonAudioForSwitch(
+    state,
+    nextSessionId,
+    incomingPageInfo,
+    nextCaptureSessionId
+  );
   // P0-6/P1-3: never write the pre-rotation snapshot. Re-read the latest
   // persisted state inside the serial queue and merge only the lesson-switch
   // delta onto it, so a late A frame/audio settlement that landed while the
@@ -2268,6 +2819,7 @@ async function switchAutoLessonSession(incomingPageInfo) {
       : rotation.audioPending === true;
     const switched = buildLessonSwitchState(latest, {
       sealedAt,
+      captureSessionId: nextCaptureSessionId,
       url,
       lessonUrl,
       title: lessonMeta.title || (incomingPageInfo && incomingPageInfo.title) || latest.title || '',
@@ -2377,6 +2929,14 @@ async function enrichSwitchedLessonContext(state, pageInfo, operationId) {
           Array.isArray(interval) ? [interval[0], interval[1]] : interval
         )
       : [];
+    currentRecordingCaptionsTruncated = pageInfo.captionsTruncated === true;
+    currentRecordingCaptionTrackId =
+      typeof pageInfo.captionTrackId === 'string'
+        ? pageInfo.captionTrackId
+        : currentRecordingCaptionTrackId;
+    currentRecordingCaptionGeneration = Number.isFinite(Number(pageInfo.captionGeneration))
+      ? Number(pageInfo.captionGeneration)
+      : currentRecordingCaptionGeneration;
     currentRecordingLessonUrl = lessonUrl;
     const identity = lessonAudioIdentity(pageInfo);
     try {
@@ -2485,6 +3045,7 @@ function applyFrameResultToSessionEntry(entry, options) {
         : source.lastFrameSignature || null,
     lastCardId: cardId || source.lastCardId || null,
     lastAnchor: anchor || source.lastAnchor || null,
+    captionsAttached: options.attachedCaptions === true ? true : source.captionsAttached === true,
     lastError: options.error || options.hint || null
   };
 }
@@ -2677,8 +3238,8 @@ async function runAutoTick(expectedSessionId) {
   }
 
   const pageInfo = await getPageInfo(state.tabId, {
-    warmCaptions: switched !== null,
-    includeCaptions: nextSeq === 1
+    warmCaptions: switched !== null || state.captionsAttached !== true,
+    includeCaptions: nextSeq === 1 || state.captionsAttached !== true
   });
   // P1-6: without the `tabs` permission Chrome may omit `tab.url` after a
   // cross-origin / chrome:// navigation. Probe through the content script, and
@@ -2816,6 +3377,11 @@ async function runAutoTick(expectedSessionId) {
     return;
   }
   const seq = nextSeq;
+  // P1-7: the first frame may miss a cold-start caption extraction. The first
+  // later frame that does carry captions attaches them exactly once.
+  const pageCaptionCount = Array.isArray(pageInfo.captions) ? pageInfo.captions.length : 0;
+  const attachCaptions =
+    sessionState.captionsAttached !== true && (nextSeq === 1 || pageCaptionCount > 0);
   // P0-1: register the in-flight placeholder BEFORE buildFramePreview /
   // createImageBitmap / dedup / upload. A switch or promote that lands during
   // any of those awaits must see this frame as pending for its session.
@@ -2878,6 +3444,16 @@ async function runAutoTick(expectedSessionId) {
     }
     const viewport = pageInfo.viewport || { width: 0, height: 0 };
     const dpr = Number(pageInfo.dpr) || 1;
+    // P2-1: prefer the REAL decoded screenshot dimensions over a viewport×dpr
+    // guess when the bitmap could be decoded.
+    const decodedWidth =
+      preview && Number.isFinite(Number(preview.width)) && Number(preview.width) > 0
+        ? Math.round(Number(preview.width))
+        : Math.round(viewport.width * dpr);
+    const decodedHeight =
+      preview && Number.isFinite(Number(preview.height)) && Number(preview.height) > 0
+        ? Math.round(Number(preview.height))
+        : Math.round(viewport.height * dpr);
     operationId = newAutoFrameOperationId(sessionState.sessionId, seq);
     frameUpload.operationId = operationId;
     const body = {
@@ -2889,7 +3465,9 @@ async function runAutoTick(expectedSessionId) {
       capturedAt: capturedAt || nowIso(),
       // E01: auto screenshots live on the independent distill track.
       track: 'distill',
-      sessionId: sessionState.sessionId,
+      // P0-1: the same external capture-session string as the audio sidecar
+      // and the promote payload (never the bare local numeric id).
+      sessionId: captureSessionKeyForEntry(sessionState),
       ...(videoDurationSeconds !== null
         ? { durationSeconds: videoDurationSeconds, videoDurationSeconds }
         : {}),
@@ -2903,24 +3481,26 @@ async function runAutoTick(expectedSessionId) {
         viewport,
         dpr,
         output: {
-          width: Math.round(viewport.width * dpr),
-          height: Math.round(viewport.height * dpr)
+          width: decodedWidth,
+          height: decodedHeight
         },
         note: 'full viewport auto capture'
       },
       image,
-      captions: seq === 1 ? pageInfo.captions || null : null,
-      captionsTruncated: seq === 1 ? pageInfo.captionsTruncated === true : false,
+      captions: attachCaptions ? pageInfo.captions || [] : null,
+      captionsTruncated: attachCaptions ? pageInfo.captionsTruncated === true : false,
       captionCoverageSeconds:
-        seq === 1 && typeof pageInfo.captionCoverageSeconds === 'number'
+        attachCaptions && typeof pageInfo.captionCoverageSeconds === 'number'
           ? pageInfo.captionCoverageSeconds
           : null,
       captionIntervals:
-        seq === 1 && Array.isArray(pageInfo.captionIntervals) ? pageInfo.captionIntervals : null,
+        attachCaptions && Array.isArray(pageInfo.captionIntervals)
+          ? pageInfo.captionIntervals
+          : null,
       pageInfo: compactPageInfo(pageInfo),
       autoDistill: {
         kind: 'web_distill',
-        sessionId: sessionState.sessionId,
+        sessionId: captureSessionKeyForEntry(sessionState),
         seq,
         intervalSeconds: sessionState.intervalSeconds,
         smartFrameDedup: sessionState.smartFrameDedup !== false,
@@ -2984,6 +3564,7 @@ async function runAutoTick(expectedSessionId) {
         seq,
         t: pageInfo.t,
         preview,
+        attachedCaptions: attachCaptions && pageCaptionCount > 0,
         hint: noVideoHint || null
       };
     } else if (classified.kind === 'rejected') {
@@ -3129,6 +3710,9 @@ async function handleAutoStart(message) {
     }
     const base = latest || previous;
     const sessionId = base && base.sessionId ? Number(base.sessionId) + 1 : 1;
+    // P0-1: generate the single external identity ONCE, persist it with the
+    // session, and reuse it for audio/frames/promote for the whole lesson.
+    const captureSessionId = newAutoCaptureSessionKey(sessionId);
     const carriedSessions = [];
     const previousCompleted = Array.isArray(base && base.completedSessions)
       ? base.completedSessions
@@ -3177,6 +3761,7 @@ async function handleAutoStart(message) {
     const state = {
       active: true,
       sessionId,
+      captureSessionId,
       rotationGeneration: (Number(base && base.rotationGeneration) || 0) + 1,
       tabId,
       windowId: tab.windowId,
@@ -3208,6 +3793,8 @@ async function handleAutoStart(message) {
       lastTickAt: nowIso(),
       lastCaptureT: null,
       lastFrameSignature: null,
+      captionsAttached: false,
+      captionsTruncated: false,
       capturedFrames: 0,
       skippedDuplicates: 0,
       failedFrames: 0,
@@ -3229,32 +3816,35 @@ async function handleAutoStart(message) {
       promotedFrameCount: 0,
       promotedSessionId: null
     };
-    return { state, value: { sessionId } };
+    return { state, value: { sessionId, captureSessionId } };
   });
   if (startedOutcome.value && startedOutcome.value.alreadyActive) {
     return { ok: true, state: startedOutcome.state, alreadyActive: true };
   }
   const state = startedOutcome.state;
   const sessionId = Number(state.sessionId);
+  const captureSessionId = captureSessionKeyForEntry(state);
   startAutoTimers(intervalSeconds);
   if (withAudio) {
     let streamId = typeof message.streamId === 'string' ? message.streamId : '';
     let audioError = '';
-    if (!streamId) {
-      try {
-        if (chrome.tabCapture && typeof chrome.tabCapture.getMediaStreamId === 'function') {
-          streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
-        }
-      } catch (error) {
-        audioError = `录音未启动：${errText(error)}`;
-      }
+    // P1-8: prewarm the offscreen document + page probe FIRST; only inside
+    // handleRecordStart (right before handing off) is the one-shot streamId
+    // obtained and immediately consumed.
+    try {
+      await ensureOffscreen();
+    } catch (error) {
+      audioError = `录音未启动：${errText(error)}（仅画面自动截帧）`;
     }
-    if (streamId) {
+    if (!audioError) {
       const audioRes = await handleRecordStart({
         tabId,
-        streamId,
+        ...(streamId ? { streamId } : {}),
+        prefetchedPageInfo: pageInfo,
+        ensureOffscreenReady: true,
         label: `distill-audio-${Date.now()}`,
-        sessionId: `auto-${sessionId}`,
+        sessionId: captureSessionId,
+        localSessionId: sessionId,
         kind: 'web_distill',
         track: 'distill',
         audioOnly: true,
@@ -3273,6 +3863,8 @@ async function handleAutoStart(message) {
                   label: audioRes.label,
                   ownerId: audioRes.ownerId,
                   operationId: audioRes.operationId,
+                  sessionId: captureSessionId,
+                  localSessionId: sessionId,
                   startedAt: audioRes.startedAt,
                   startedAtSeconds:
                     typeof audioRes.startedAtSeconds === 'number' &&
@@ -3286,7 +3878,7 @@ async function handleAutoStart(message) {
             : null
         );
       } else {
-        audioError = `录音未启动：${(audioRes && audioRes.error) || '未知错误'}`;
+        audioError = `录音未启动：${(audioRes && audioRes.error) || '未知错误'}（仅画面自动截帧）`;
         await updateAutoState((latest) =>
           Number(latest.sessionId) === sessionId ? { audio: null, audioError } : null
         );
@@ -3294,7 +3886,7 @@ async function handleAutoStart(message) {
     } else {
       await updateAutoState((latest) =>
         Number(latest.sessionId) === sessionId
-          ? { audio: null, audioError: audioError || '录音未启动：无法获取标签页音频流' }
+          ? { audio: null, audioError: audioError || '录音未启动：无法获取标签页音频流（仅画面自动截帧）' }
           : null
       );
     }
@@ -3334,24 +3926,61 @@ async function drainInFlightAutoTick(timeoutMs = AUTO_STOP_DRAIN_TIMEOUT_MS) {
  * stream to Lesson B inside the offscreen recorder. If the rotation itself
  * fails we stop the recorder instead — Lesson B audio must never be uploaded
  * with Lesson A's url/title/captions.
+ *
+ * P0-2: a screenshots-only session (withAudio === false) or a session with no
+ * EXPLICIT audio owner must never rotate — and must never fall back to
+ * whichever global recording happens to be active (a manual recording in
+ * another tab). Ownership is proven against the authoritative offscreen STATE
+ * (ownerId + tabId + operationId + sessionId) before any rotate, and once
+ * more by offscreen itself.
  */
-async function rotateLessonAudioForSwitch(state, nextSessionId, initialPageInfo) {
+async function rotateLessonAudioForSwitch(
+  state,
+  nextSessionId,
+  initialPageInfo,
+  nextCaptureSessionId = ''
+) {
+  if (!state || state.withAudio !== true) return { ok: false, skipped: true, cardIds: [] };
+  // P1-3: after a SW restart rebuild the clip-clock/caption context before
+  // freezing Lesson A's tail metadata.
+  if (!currentRecordingOwnerId) {
+    await restoreRecordingContextOnce().catch(() => false);
+  }
   const tabId = Number(state.tabId);
   const audioState = state.audio && typeof state.audio === 'object' ? state.audio : {};
-  const ownerId =
-    (typeof audioState.ownerId === 'string' && audioState.ownerId) ||
-    (typeof currentRecordingOwnerId === 'string' && currentRecordingOwnerId) ||
-    '';
+  const ownerId = typeof audioState.ownerId === 'string' ? audioState.ownerId.trim() : '';
+  const expectedOperationId =
+    typeof audioState.operationId === 'string' ? audioState.operationId.trim() : '';
   if (!tabId || !ownerId) return { ok: false, skipped: true, cardIds: [] };
-  const knownOwnerMatches =
-    !!currentRecordingOwnerId &&
-    (!audioState.ownerId || currentRecordingOwnerId === audioState.ownerId);
-  if (!knownOwnerMatches && !(await autoDistillOwnsRecording(state))) {
+  // The SW's own module-level context must agree when present (after a SW
+  // restart it is absent, and the offscreen STATE below is authoritative).
+  if (currentRecordingOwnerId && currentRecordingOwnerId !== ownerId) {
+    return { ok: false, skipped: true, cardIds: [] };
+  }
+  if (currentRecordingTabId && Number(currentRecordingTabId) !== tabId) {
+    return { ok: false, skipped: true, cardIds: [] };
+  }
+  let recordState = null;
+  try {
+    recordState = await handleRecordState();
+  } catch {
+    recordState = null;
+  }
+  const activeRecording = recordState && recordState.active ? recordState.active : null;
+  if (!activeRecording) return { ok: false, skipped: true, cardIds: [] };
+  if (!recordingOwnedByAutoSession(activeRecording, state, { ownerId, tabId })) {
+    return { ok: false, skipped: true, cardIds: [] };
+  }
+  if (currentRecordingOperationId && expectedOperationId && currentRecordingOperationId !== expectedOperationId) {
     return { ok: false, skipped: true, cardIds: [] };
   }
   const info = initialPageInfo && typeof initialPageInfo === 'object' ? initialPageInfo : {};
   const nextUrl = typeof info.url === 'string' ? info.url : '';
   if (!nextUrl) return { ok: false, skipped: true, cardIds: [] };
+  // The recorder must still be actually recording (not finishing/interrupted).
+  if (activeRecording.uploading === true || activeRecording.recorderState === 'inactive') {
+    return { ok: false, skipped: true, cardIds: [] };
+  }
 
   // P0-6: freeze Lesson A synchronously from cached state. No content-script
   // round trip and no upload wait may occur before the recorder rotates.
@@ -3361,7 +3990,7 @@ async function rotateLessonAudioForSwitch(state, nextSessionId, initialPageInfo)
   const frozenCaptionIntervals = (
     Array.isArray(currentRecordingCaptionIntervals) ? currentRecordingCaptionIntervals : []
   ).map((interval) => (Array.isArray(interval) ? [interval[0], interval[1]] : interval));
-  const frozenSessionId = `auto-${state.sessionId}`;
+  const frozenSessionId = captureSessionKeyForEntry(state);
   const frozenLabel =
     currentRecordingLabel ||
     (typeof audioState.label === 'string' && audioState.label) ||
@@ -3407,7 +4036,7 @@ async function rotateLessonAudioForSwitch(state, nextSessionId, initialPageInfo)
     lessonTitle: state.lessonTitle || state.title || '',
     t: null,
     captions: frozenCaptions.length > 0 ? frozenCaptions : null,
-    captionsTruncated: false,
+    captionsTruncated: currentRecordingCaptionsTruncated === true,
     captionCoverageSeconds: captionCoverageSecondsFor(frozenCaptions),
     captionIntervals: frozenCaptionIntervals
   };
@@ -3418,6 +4047,7 @@ async function rotateLessonAudioForSwitch(state, nextSessionId, initialPageInfo)
   const finalMetaPatch = {
     captions: frozenCaptions,
     captionIntervals: frozenCaptionIntervals,
+    captionsTruncated: currentRecordingCaptionsTruncated === true,
     captionCoverageSeconds: captionCoverageSecondsFor(frozenCaptions),
     ...(frozenVideoStart !== null
       ? {
@@ -3439,6 +4069,10 @@ async function rotateLessonAudioForSwitch(state, nextSessionId, initialPageInfo)
   const nextVideoStartSeconds =
     typeof info.t === 'number' && Number.isFinite(info.t) ? info.t : null;
   const nextPlaybackRate = playbackRateFor(info.playbackRate);
+  const nextSessionKey =
+    typeof nextCaptureSessionId === 'string' && nextCaptureSessionId.trim()
+      ? nextCaptureSessionId.trim()
+      : captureSessionKeyForEntry({ sessionId: nextSessionId, captureSessionId: '' });
   const nextMeta = {
     label: frozenLabel,
     source: 'extension',
@@ -3449,7 +4083,8 @@ async function rotateLessonAudioForSwitch(state, nextSessionId, initialPageInfo)
     hasImage: false,
     operationId: nextOperationId,
     capturedAt,
-    sessionId: `auto-${nextSessionId}`,
+    sessionId: nextSessionKey,
+    localSessionId: nextSessionId,
     tabId,
     ...lessonAudioIdentity(info),
     title: nextLessonMeta.title || info.title || '',
@@ -3477,6 +4112,9 @@ async function rotateLessonAudioForSwitch(state, nextSessionId, initialPageInfo)
         url: nextUrl,
         title: info.title || '',
         lessonUrl: normalizeLessonUrl(nextUrl),
+        expectedSessionId: frozenSessionId,
+        expectedOperationId,
+        requireAutoTrack: true,
         frozenLessonMeta,
         finalMetaPatch,
         operationId: nextOperationId,
@@ -3516,6 +4154,12 @@ async function rotateLessonAudioForSwitch(state, nextSessionId, initialPageInfo)
     currentRecordingCaptionIntervals = Array.isArray(info.captionIntervals)
       ? info.captionIntervals
       : [];
+    currentRecordingCaptionsTruncated = info.captionsTruncated === true;
+    currentRecordingCaptionTrackId =
+      typeof info.captionTrackId === 'string' ? info.captionTrackId : '';
+    currentRecordingCaptionGeneration = Number.isFinite(Number(info.captionGeneration))
+      ? Number(info.captionGeneration)
+      : null;
     currentRecordingLessonUrl = normalizeLessonUrl(nextUrl);
     currentSegmentClock = {
       ownerId,
@@ -3525,8 +4169,14 @@ async function rotateLessonAudioForSwitch(state, nextSessionId, initialPageInfo)
       segments: 0,
       videoStartSeconds: nextVideoStartSeconds,
       playbackRate: nextPlaybackRate,
-      sessionId: `auto-${nextSessionId}`
+      sessionId: nextSessionKey
     };
+    currentRecordingLocalSessionId = nextSessionId;
+    currentRecordingAutoTrack = true;
+    currentRecordingClockUnknown = false;
+    await saveRecordingContextCheckpoint({
+      segmentStartedAtMs: currentSegmentClock.startedAtMs
+    }).catch(() => false);
     // Hydration of B's captions/fine metadata happens after the recorder has
     // already switched and must never gate the rotation response.
     void startRateTimelineCapture(tabId, nextOperationId);
@@ -3550,11 +4200,31 @@ async function rotateLessonAudioForSwitch(state, nextSessionId, initialPageInfo)
     };
   }
 
+  // Ownership/staleness refusals never stop anything: the recorder belongs to
+  // another session (or already moved on), so only the screenshot session is
+  // switched. Only a genuine failure of OUR rotation stops our own recorder.
+  const refused =
+    res &&
+    typeof res === 'object' &&
+    (res.code === 'not_owner' ||
+      res.code === 'not_automatic' ||
+      res.code === 'context_mismatch' ||
+      res.code === 'stale_lesson');
+  if (refused) {
+    return {
+      ok: false,
+      skipped: true,
+      refused: true,
+      cardIds: [],
+      error: res.error || '录音归属校验未通过，已仅切换截图会话'
+    };
+  }
+
   // The rotation failed: never keep recording Lesson B under Lesson A's meta.
   const rotateError = (res && res.error) || '讲次切换时录音切换失败';
   let stopped = null;
   try {
-    stopped = await handleRecordStop();
+    stopped = await handleRecordStop({ ownerId });
   } catch (error) {
     stopped = { ok: false, error: errText(error) };
   }
@@ -3563,15 +4233,19 @@ async function rotateLessonAudioForSwitch(state, nextSessionId, initialPageInfo)
   // (sessionId auto-2). Route strictly by stopped.sessionId: B's tail belongs
   // to B, never to A just because A is still the persisted top-level session.
   const stoppedSessionId = autoSessionIdFromKey(stopped && stopped.sessionId);
+  const stoppedLocalSessionId = stopped && stopped.localSessionId ? Number(stopped.localSessionId) : null;
   const stoppedBelongsToA =
-    stoppedSessionId === null || stoppedSessionId === Number(state.sessionId);
+    (stoppedLocalSessionId ?? stoppedSessionId) === null ||
+    (stoppedLocalSessionId ?? stoppedSessionId) === Number(state.sessionId);
   const stoppedBelongsToNext =
-    stoppedSessionId !== null && stoppedSessionId === Number(nextSessionId);
+    (stoppedLocalSessionId ?? stoppedSessionId) !== null &&
+    (stoppedLocalSessionId ?? stoppedSessionId) === Number(nextSessionId);
   const foreignAudio =
-    stoppedSessionId !== null && stoppedSessionId !== Number(state.sessionId)
+    (stoppedLocalSessionId ?? stoppedSessionId) !== null &&
+    (stoppedLocalSessionId ?? stoppedSessionId) !== Number(state.sessionId)
       ? [
           {
-            sessionId: stoppedSessionId,
+            sessionId: stoppedLocalSessionId ?? stoppedSessionId,
             result: stopped || {},
             stillPending: !!(stopped && stopped.pending)
           }
@@ -3597,6 +4271,7 @@ async function rotateLessonAudioForSwitch(state, nextSessionId, initialPageInfo)
         : null,
     anchor: stoppedBelongsToA ? (stopped && stopped.anchor) || null : null,
     foreignAudio,
+    stoppedLocalSessionId,
     stoppedSessionId,
     stoppedResult: stopped
   };
@@ -3812,11 +4487,19 @@ function sealedSessionPendingFrameCount(session) {
 function sessionBackgroundUploadCount(recording, sessionId, currentSessionId = null) {
   if (!recording || typeof recording !== 'object') return 0;
   const numericId = autoSessionIdFromKey(sessionId);
-  const key = numericId === null ? String(sessionId) : `auto-${numericId}`;
   const map = recording.backgroundUploadsBySessionId;
   if (map && typeof map === 'object') {
-    const value = Number(map[key]);
-    return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+    let total = 0;
+    const directKey = typeof sessionId === 'string' ? sessionId.trim() : '';
+    for (const [rawKey, rawValue] of Object.entries(map)) {
+      const value = Number(rawValue);
+      if (!Number.isFinite(value) || value <= 0) continue;
+      const keyMatches =
+        (directKey && rawKey === directKey) ||
+        (numericId !== null && autoSessionIdFromKey(rawKey) === numericId);
+      if (keyMatches) total += Math.floor(value);
+    }
+    return total;
   }
   // Legacy global count (no per-session breakdown): never let one lesson's
   // in-flight upload block a different sealed lesson.
@@ -3871,10 +4554,15 @@ function sealedSessionBlocker(session, context = {}) {
   }
   if (session.audioPending === true) {
     const hasBreakdown = pendingAudioHasSessionBreakdown(pendingAudio);
-    const perSessionClear = hasBreakdown && remainingAudio === 0 && backgroundAudio === 0;
+    const unackedAudio = pendingAudioUnackedForSession(
+      pendingAudio,
+      captureSessionKeyForEntry(session) || session.sessionId
+    );
+    const perSessionClear =
+      hasBreakdown && remainingAudio === 0 && backgroundAudio === 0 && unackedAudio === 0;
     // A stale audioPending flag must not block forever once the offscreen
-    // per-session breakdown and background registry both prove this session is
-    // clear; legacy snapshots without a breakdown keep blocking as before.
+    // per-session breakdown, background registry and settlement queue prove
+    // this session is clear; legacy snapshots without a breakdown keep blocking.
     if (!perSessionClear) {
       return {
         code: 'audio_upload_pending',
@@ -3904,6 +4592,9 @@ function buildAutoPromotePayload(state, session) {
   // #250: duration is per-session — never fall back to whatever lesson is
   // currently active, or Lesson B's total duration would pollute Lesson A.
   const videoDurationSeconds = sessionVideoDurationSeconds(session);
+  // P0-1: one external capture-session string shared by audio sidecars, frame
+  // `autoDistill.sessionId`, promote top-level and `autoCapture.sessionId`.
+  const captureSessionId = captureSessionKeyForEntry(session) || captureSessionKeyForEntry(state);
   return {
     kind: 'web_distill',
     course: courseTitle,
@@ -3913,7 +4604,7 @@ function buildAutoPromotePayload(state, session) {
     title: `${courseTitle} · Web 自动截图蒸馏`,
     source: 'extension',
     label: AUTO_LABEL,
-    sessionId: session.sessionId,
+    sessionId: captureSessionId || session.sessionId,
     cardIds: sessionCardIds,
     audioCardIds: sessionAudioCardIds,
     audioCardId,
@@ -3921,7 +4612,7 @@ function buildAutoPromotePayload(state, session) {
     durationSeconds: videoDurationSeconds,
     videoDurationSeconds,
     autoCapture: {
-      sessionId: session.sessionId,
+      sessionId: captureSessionId || session.sessionId,
       intervalSeconds: state.intervalSeconds,
       capturedFrames: session.capturedFrames,
       skippedDuplicates: Number(session.skippedDuplicates ?? state.skippedDuplicates) || 0,
@@ -4664,7 +5355,40 @@ async function performAutoPromote(options = {}) {
     if (res.ok) {
       const json = res.json && typeof res.json === 'object' ? res.json : {};
       const task = json.task || null;
+      const taskId = task && typeof task.id === 'string' ? task.id.trim() : '';
       const extraTasks = Array.isArray(json.extraTasks) ? json.extraTasks.filter(Boolean) : [];
+      const rejectedCardIds = mergeCardIds(
+        Array.isArray(json.rejectedCardIds) ? json.rejectedCardIds : []
+      );
+      const missingCardIds = mergeCardIds(
+        Array.isArray(json.missingCardIds) ? json.missingCardIds : []
+      );
+      // P0-1: an HTTP 200 with `ok` false, no valid task.id, or a partial
+      // business success (some submitted cards rejected/missing) NEVER marks
+      // the whole batch done. Only fully accepted batches count as promoted.
+      const businessOk = json.ok === true;
+      const partial = rejectedCardIds.length > 0 || missingCardIds.length > 0;
+      if (!businessOk || !taskId || partial) {
+        const detail = partial
+          ? `部分卡片未入池（${mergeCardIds(
+              rejectedCardIds.map((id) => `拒绝 ${id}`),
+              missingCardIds.map((id) => `缺失 ${id}`)
+            ).join('；')}），已保留未认领卡与原任务键供重试`
+          : !businessOk
+            ? '生成待蒸馏任务失败：接收端返回业务失败'
+            : '生成待蒸馏任务失败：接收端未返回有效 task.id';
+        errors.push(detail);
+        results.push({
+          session,
+          ok: false,
+          partial,
+          task: task || null,
+          rejectedCardIds,
+          missingCardIds,
+          error: detail
+        });
+        continue;
+      }
       if (task) tasks.push(task);
       for (const extra of extraTasks) {
         tasks.push(extra);
@@ -4710,6 +5434,10 @@ async function performAutoPromote(options = {}) {
       nextFingerprints[String(result.session.sessionId)] = sessionMaterialFingerprint(
         result.session
       );
+      const captureKey = captureSessionKeyForEntry(result.session);
+      if (captureKey) {
+        nextFingerprints[captureKey] = sessionMaterialFingerprint(result.session);
+      }
     }
     for (const session of Array.isArray(latest.completedSessions) ? latest.completedSessions : []) {
       const sid = Number(session && session.sessionId);
@@ -4885,11 +5613,44 @@ async function patchCaptionsDuringRecording(tabId, label, operationId = null) {
     );
     if (currentRecordingLabel !== label) return;
     if (operationId && currentRecordingOperationId !== operationId) return;
-    const captions = res && res.ok && Array.isArray(res.captions) ? res.captions : [];
-    const captionIntervals =
-      res && res.ok && Array.isArray(res.captionIntervals) ? res.captionIntervals : [];
+    if (!res || res.ok !== true || res.stale === true) return;
+    const snapshot = {
+      url: typeof res.url === 'string' ? res.url : '',
+      trackId: typeof res.trackId === 'string' ? res.trackId : '',
+      generation:
+        typeof res.generation === 'number' && Number.isFinite(res.generation)
+          ? res.generation
+          : null
+    };
+    // P1-7: a caption extraction that started on Lesson A but finished after
+    // an unnoticed switch must never be attached to the active recording.
+    if (
+      !captionSnapshotMatches(
+        {
+          url: currentRecordingLessonUrl,
+          trackId: currentRecordingCaptionTrackId,
+          generation: currentRecordingCaptionGeneration
+        },
+        snapshot
+      )
+    ) {
+      return;
+    }
+    const captions = Array.isArray(res.captions) ? res.captions : [];
+    const captionIntervals = Array.isArray(res.captionIntervals) ? res.captionIntervals : [];
+    if (
+      res.status === 'blocked_login' &&
+      currentRecordingCaptions.length > 0
+    ) {
+      return;
+    }
     currentRecordingCaptions = captions;
     currentRecordingCaptionIntervals = captionIntervals;
+    currentRecordingCaptionsTruncated = res.captionsTruncated === true;
+    currentRecordingCaptionTrackId = snapshot.trackId || currentRecordingCaptionTrackId;
+    currentRecordingCaptionGeneration =
+      snapshot.generation !== null ? snapshot.generation : currentRecordingCaptionGeneration;
+    await saveRecordingContextCheckpoint().catch(() => false);
     await sendToOffscreen(
       {
         type: 'SD_OFFSCREEN_PATCH_META',
@@ -4899,7 +5660,7 @@ async function patchCaptionsDuringRecording(tabId, label, operationId = null) {
           captions,
           captionIntervals,
           captionStatus: (res && res.status) || 'none',
-          captionsTruncated: res && res.captionsTruncated === true,
+          captionsTruncated: currentRecordingCaptionsTruncated,
           captionCoverageSeconds:
             res && typeof res.captionCoverageSeconds === 'number'
               ? res.captionCoverageSeconds
@@ -5222,14 +5983,20 @@ async function fetchCaptionSnapshot(tabId) {
     return {
       ok: true,
       url: typeof res.url === 'string' ? res.url : '',
+      trackId: typeof res.trackId === 'string' ? res.trackId : '',
+      generation:
+        typeof res.generation === 'number' && Number.isFinite(res.generation)
+          ? res.generation
+          : null,
       captions: Array.isArray(res.captions) ? res.captions : [],
       captionIntervals: Array.isArray(res.captionIntervals) ? res.captionIntervals : [],
       captionsTruncated: res.captionsTruncated === true,
+      status: typeof res.status === 'string' ? res.status : '',
       captionCoverageSeconds:
         typeof res.captionCoverageSeconds === 'number' ? res.captionCoverageSeconds : null
     };
   } catch {
-    return { ok: false, url: '', captions: [], captionIntervals: [] };
+    return { ok: false, url: '', captions: [], captionIntervals: [], status: 'unavailable' };
   }
 }
 
@@ -5266,16 +6033,27 @@ function resetSegmentClock(tabId, options = {}) {
   });
 }
 
-function handleOffscreenSegment(message) {
+async function handleOffscreenSegment(message) {
+  // P1-3: after a SW restart restore the authoritative context before
+  // validating owner/clock. Unrecoverable contexts are explicitly marked
+  // unknown instead of fabricating a fresh 0-based clock.
+  if (!currentRecordingOwnerId) {
+    await restoreRecordingContextOnce().catch(() => false);
+  }
   const ownerId = typeof message.ownerId === 'string' ? message.ownerId : '';
-  const tabId = Number(message.tabId || currentRecordingTabId || 0);
+  let tabId = Number(message.tabId || currentRecordingTabId || 0);
   if (
     !tabId ||
     !currentRecordingOwnerId ||
     (ownerId && ownerId !== currentRecordingOwnerId) ||
     (currentRecordingTabId && tabId !== Number(currentRecordingTabId))
   ) {
-    return { ok: false, error: '当前没有匹配的录音会话，无法同步分片时钟' };
+    return {
+      ok: true,
+      timeUnknown: true,
+      patch: { ...emptySliceCaptionPatch(), timeUnknown: true },
+      error: '当前没有匹配的录音会话，分片时钟标记为未知'
+    };
   }
   const final = message.final === true;
   const segmentIndex = Number.isFinite(Number(message.segmentIndex))
@@ -5285,12 +6063,18 @@ function handleOffscreenSegment(message) {
     typeof message.segmentEndedAt === 'number' && Number.isFinite(message.segmentEndedAt)
       ? message.segmentEndedAt
       : Date.now();
-  return resetSegmentClock(tabId, {
+  const patch = await resetSegmentClock(tabId, {
     restart: !final,
     sessionId: `${currentRecordingOperationId || 'rec'}:seg-${segmentIndex + 1}`,
     transform: async (rawSegments) => {
       if (rawSegments.length === 0) {
-        return { ok: true, patch: emptySliceCaptionPatch() };
+        return {
+          ok: true,
+          patch: {
+            ...emptySliceCaptionPatch(),
+            ...(currentRecordingClockUnknown ? { timeUnknown: true } : {})
+          }
+        };
       }
       const startMs =
         typeof message.segmentStartedAt === 'number' && Number.isFinite(message.segmentStartedAt)
@@ -5300,47 +6084,81 @@ function handleOffscreenSegment(message) {
             : endMs;
       const rebased = rebaseSegmentRateSegments(rawSegments, startMs, endMs);
       const captionSnapshot = await fetchCaptionSnapshot(tabId);
+      const expectedCaption = {
+        url: currentRecordingLessonUrl,
+        trackId: currentRecordingCaptionTrackId,
+        generation: currentRecordingCaptionGeneration
+      };
       // Ignore a snapshot extracted after an unnoticed SPA switch: it belongs
       // to the next lesson and must never be clipped into this slice.
-      const snapshotMatchesLesson =
-        !currentRecordingLessonUrl ||
-        !captionSnapshot.url ||
-        normalizeLessonUrl(captionSnapshot.url) === currentRecordingLessonUrl;
-      if (captionSnapshot.ok && snapshotMatchesLesson) {
+      const snapshotMatchesLesson = captionSnapshotMatches(expectedCaption, captionSnapshot);
+      // P1-7: distinguish "confirmed empty" from "unavailable / login-gated".
+      // An unavailable snapshot must never erase captions already cached for
+      // this lesson.
+      const snapshotConfirmed =
+        captionSnapshot.ok &&
+        snapshotMatchesLesson &&
+        captionSnapshot.status !== 'blocked_login' &&
+        captionSnapshot.status !== 'stale_lesson';
+      if (snapshotConfirmed) {
         currentRecordingCaptions = captionSnapshot.captions;
         currentRecordingCaptionIntervals = captionSnapshot.captionIntervals;
+        currentRecordingCaptionsTruncated = captionSnapshot.captionsTruncated === true;
+        currentRecordingCaptionTrackId =
+          captionSnapshot.trackId || currentRecordingCaptionTrackId;
+        currentRecordingCaptionGeneration =
+          captionSnapshot.generation !== null
+            ? captionSnapshot.generation
+            : currentRecordingCaptionGeneration;
       }
       const captionIntervalsForSlice = snapshotMatchesLesson
-        ? captionSnapshot.captionIntervals
+        ? snapshotConfirmed
+          ? captionSnapshot.captionIntervals
+          : currentRecordingCaptionIntervals
         : currentRecordingCaptionIntervals;
       const captionsForSlice = snapshotMatchesLesson
-        ? captionSnapshot.captions
+        ? snapshotConfirmed
+          ? captionSnapshot.captions
+          : currentRecordingCaptions
         : currentRecordingCaptions;
       return {
         ok: true,
-        patch: withSliceCaptions(
-          buildSliceMetaPatch({
-            rateSegments: rebased,
-            captionIntervals: captionIntervalsForSlice
-          }),
-          captionsForSlice
-        )
+        patch: {
+          ...withSliceCaptions(
+            buildSliceMetaPatch({
+              rateSegments: rebased,
+              captionIntervals: captionIntervalsForSlice
+            }),
+            captionsForSlice
+          ),
+          ...(currentRecordingClockUnknown ? { timeUnknown: true } : {}),
+          captionsTruncated: currentRecordingCaptionsTruncated === true
+        }
       };
     }
   });
+  if (!final && currentSegmentClock) {
+    currentSegmentClock.segmentStartedAtMs = Date.now();
+    await saveRecordingContextCheckpoint().catch(() => false);
+  }
+  return patch;
 }
 
 async function handleRecordStart(message) {
   const tabId = Number(message.tabId);
-  const streamId = typeof message.streamId === 'string' ? message.streamId : '';
-  if (!tabId || !streamId) {
-    return { ok: false, error: '缺少录音所需的标签页或音频流' };
+  if (!tabId) {
+    return { ok: false, error: '缺少录音所需的标签页' };
   }
   const settings = await loadSettings();
   if (!settings.token) {
     return { ok: false, error: '尚未配置本地令牌：请先在 Popup 连接配置区保存 StudyDesk 本地令牌' };
   }
-  const pageInfo = await getPageInfo(tabId, { warmCaptions: true });
+  // P1-8: prewarm the page probe + companion image FIRST. The one-shot
+  // tabCapture streamId is only requested right before the handoff below.
+  const pageInfo =
+    message.prefetchedPageInfo && typeof message.prefetchedPageInfo === 'object'
+      ? message.prefetchedPageInfo
+      : await getPageInfo(tabId, { warmCaptions: true });
   const webDistill = isWebDistillAudioRequest(message);
   // Audio-only distill never captures a second screenshot; old receivers still
   // require an image data URL, so use the same tiny placeholder they expect.
@@ -5375,6 +6193,7 @@ async function handleRecordStart(message) {
           ? `auto-${message.sessionId}`
           : String(message.sessionId)
         : null;
+  const localSessionId = autoSessionIdFromKey(message.localSessionId ?? message.sessionId);
   const requestVideoStart = finiteNonNegativeSeconds(
     message.videoStartSeconds ?? message.startedAtSeconds
   );
@@ -5391,6 +6210,7 @@ async function handleRecordStart(message) {
         }
       : { track: 'manual' }),
     operationId,
+    ...(localSessionId !== null ? { localSessionId } : {}),
     // D11: recording start instant (actual audio capture time).
     capturedAt,
     sessionId,
@@ -5422,25 +6242,53 @@ async function handleRecordStart(message) {
   };
   let offscreenInfo = { created: false };
   try {
-    offscreenInfo = await ensureOffscreen();
+    offscreenInfo = message.ensureOffscreenReady === true
+      ? { created: false, reused: true }
+      : await ensureOffscreen();
   } catch (error) {
     return { ok: false, error: errText(error) };
   }
-  const res = await sendToOffscreen(
-    {
-      type: 'SD_OFFSCREEN_START',
-      streamId,
-      tabId,
-      label,
-      ownerId,
-      operationId,
-      segmentOperationIdPrefix: operationId,
-      meta,
-      config: { receiverUrl: settings.receiverUrl, token: settings.token }
-    },
-    OFFSCREEN_START_TIMEOUT_MS
-  );
+  let streamId = typeof message.streamId === 'string' ? message.streamId : '';
+  if (!streamId) {
+    try {
+      if (!chrome.tabCapture || typeof chrome.tabCapture.getMediaStreamId !== 'function') {
+        throw new Error('当前浏览器不支持获取标签页音频流');
+      }
+      streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
+    } catch (error) {
+      if (offscreenInfo.created) await closeOffscreenIfIdle();
+      return { ok: false, error: `录音未启动：${errText(error)}（仅截图）` };
+    }
+  }
+  let res = null;
+  try {
+    res = await sendToOffscreen(
+      {
+        type: 'SD_OFFSCREEN_START',
+        streamId,
+        tabId,
+        label,
+        ownerId,
+        operationId,
+        segmentOperationIdPrefix: operationId,
+        autoTrack: webDistill,
+        ...(localSessionId !== null ? { localSessionId } : {}),
+        meta,
+        config: { receiverUrl: settings.receiverUrl, token: settings.token }
+      },
+      OFFSCREEN_START_TIMEOUT_MS
+    );
+  } catch (error) {
+    res = { ok: false, error: errText(error) };
+  }
   if (!res || !res.ok) {
+    // P1-8: a slow START may still land after the SW-side timeout. Cancel the
+    // exact owner once so a late ACK can never start a surprise recording.
+    try {
+      await sendToOffscreen({ type: 'SD_OFFSCREEN_ABORT', ownerId }, 2500);
+    } catch {
+      /* best-effort */
+    }
     // E04: never close a shared offscreen document owned by another tab's
     // active recording; only close when this call created an idle one.
     if (offscreenInfo.created) await closeOffscreenIfIdle();
@@ -5457,11 +6305,21 @@ async function handleRecordStart(message) {
   currentRecordingOwnerId = ownerId;
   currentRecordingTabId = tabId;
   currentRecordingOperationId = operationId;
+  currentRecordingLocalSessionId =
+    localSessionId !== null && Number.isFinite(localSessionId) ? localSessionId : null;
+  currentRecordingAutoTrack = webDistill;
+  currentRecordingClockUnknown = false;
   currentRecordingGeneration += 1;
   currentRecordingCaptions = Array.isArray(pageInfo.captions) ? pageInfo.captions : [];
   currentRecordingCaptionIntervals = Array.isArray(pageInfo.captionIntervals)
     ? pageInfo.captionIntervals
     : [];
+  currentRecordingCaptionsTruncated = pageInfo.captionsTruncated === true;
+  currentRecordingCaptionTrackId =
+    typeof pageInfo.captionTrackId === 'string' ? pageInfo.captionTrackId : '';
+  currentRecordingCaptionGeneration = Number.isFinite(Number(pageInfo.captionGeneration))
+    ? Number(pageInfo.captionGeneration)
+    : null;
   currentRecordingLessonUrl = normalizeLessonUrl(pageInfo.url || '');
   const startedAtMs = Date.parse(res.startedAt || '');
   currentSegmentClock = {
@@ -5472,8 +6330,22 @@ async function handleRecordStart(message) {
     segments: 0,
     videoStartSeconds: requestVideoStart ?? startedAtSeconds,
     playbackRate: playbackRateFor(message.playbackRate ?? pageInfo.playbackRate),
-    sessionId
+    sessionId: sessionId || ''
   };
+  await saveRecordingContextCheckpoint({
+    label,
+    ownerId,
+    tabId,
+    operationId,
+    sessionId: sessionId || '',
+    localSessionId,
+    startedAtMs: currentSegmentClock.startedAtMs,
+    segmentStartedAtMs: Date.now(),
+    videoStartSeconds: currentSegmentClock.videoStartSeconds,
+    playbackRate: currentSegmentClock.playbackRate,
+    lessonUrl: currentRecordingLessonUrl,
+    autoTrack: webDistill
+  });
   await refreshBadge();
   await startRateTimelineCapture(tabId, operationId);
   void patchCaptionsDuringRecording(tabId, label, operationId);
@@ -5490,15 +6362,47 @@ async function handleRecordStart(message) {
   };
 }
 
-async function handleRecordStop() {
+async function handleRecordStop(options = {}) {
+  // P1-3/P0-2: after a SW restart restore the authoritative owner/clip clock
+  // before probing the page or telling offscreen to stop.
+  if (!currentRecordingOwnerId) {
+    await restoreRecordingContextOnce().catch(() => false);
+  }
   const contexts = await getOffscreenContexts();
   if (!contexts.length) {
     currentRecordingLabel = null;
+    currentRecordingLocalSessionId = null;
+    currentRecordingAutoTrack = false;
+    currentRecordingClockUnknown = false;
     currentRecordingGeneration += 1;
+    await clearRecordingContextCheckpoint().catch(() => false);
     await refreshBadge();
     return { ok: false, error: '当前没有进行中的录音' };
   }
-  const ownerId = currentRecordingOwnerId;
+  const preferredOwner =
+    typeof options.ownerId === 'string' ? options.ownerId.trim() : '';
+  let ownerId = currentRecordingOwnerId || preferredOwner;
+  const activeState = await handleRecordState().catch(() => null);
+  const active = activeState && activeState.active ? activeState.active : null;
+  if (active && active.ownerId) {
+    if (ownerId && active.ownerId !== ownerId) {
+      return {
+        ok: false,
+        error: '当前录音属于另一个标签会话：已拒绝停止（不会影响其他标签的录音）'
+      };
+    }
+    if (!ownerId) ownerId = String(active.ownerId);
+    if (!currentRecordingTabId && Number(active.tabId) > 0) {
+      currentRecordingTabId = Number(active.tabId);
+    }
+  }
+  if (!ownerId) {
+    await refreshBadge();
+    return {
+      ok: false,
+      error: '无法确认当前录音的归属：为避免动到其他标签页的录音，已拒绝停止'
+    };
+  }
   let stopInfo = null;
   // E03: probe the player once more at stop and upload endedAtSeconds.
   if (currentRecordingTabId) {
@@ -5530,9 +6434,17 @@ async function handleRecordStop() {
       finalMetaPatch = await resetSegmentClock(tabId, {
         restart: false,
         transform: async (rawSegments) => {
-          if (rawSegments.length === 0) return emptySliceCaptionPatch();
+          if (rawSegments.length === 0) {
+            return {
+              ...emptySliceCaptionPatch(),
+              timeUnknown: currentRecordingClockUnknown === true,
+              captionsTruncated: currentRecordingCaptionsTruncated === true
+            };
+          }
           const clock =
-            currentSegmentClock && currentSegmentClock.ownerId === currentRecordingOwnerId
+            currentSegmentClock &&
+            currentSegmentClock.ownerId === currentRecordingOwnerId &&
+            !currentRecordingClockUnknown
               ? currentSegmentClock
               : null;
           const startMs = clock ? clock.startedAtMs : null;
@@ -5540,13 +6452,24 @@ async function handleRecordStop() {
           const rebased = rebaseSegmentRateSegments(rawSegments, startMs, endMs);
           // Use the cached cues of the lesson being recorded: a stop after an
           // SPA switch must not probe Lesson B's captions for Lesson A's audio.
-          return withSliceCaptions(
+          const stopPatch = withSliceCaptions(
             buildSliceMetaPatch({
               rateSegments: rebased,
               captionIntervals: currentRecordingCaptionIntervals
             }),
             currentRecordingCaptions
           );
+          return {
+            ...stopPatch,
+            timeUnknown: currentRecordingClockUnknown === true,
+            captionsTruncated: currentRecordingCaptionsTruncated === true,
+            ...(currentRecordingCaptionTrackId
+              ? { trackId: currentRecordingCaptionTrackId }
+              : {}),
+            ...(currentRecordingCaptionGeneration
+              ? { generation: currentRecordingCaptionGeneration }
+              : {})
+          };
         }
       });
     } catch {
@@ -5598,11 +6521,18 @@ async function handleRecordStop() {
   currentRecordingOwnerId = null;
   currentRecordingTabId = null;
   currentRecordingOperationId = null;
+  currentRecordingLocalSessionId = null;
+  currentRecordingAutoTrack = false;
+  currentRecordingClockUnknown = false;
   currentRecordingGeneration += 1;
   currentRecordingCaptions = [];
   currentRecordingCaptionIntervals = [];
+  currentRecordingCaptionsTruncated = false;
+  currentRecordingCaptionTrackId = '';
+  currentRecordingCaptionGeneration += 1;
   currentRecordingLessonUrl = '';
   currentSegmentClock = null;
+  await clearRecordingContextCheckpoint().catch(() => false);
   await closeOffscreenIfIdle();
   const upload = (res && res.upload) || null;
   const segmentResults = Array.isArray(res && res.segments) ? res.segments : [];
@@ -5611,6 +6541,13 @@ async function handleRecordStop() {
     label: (res && res.label) || null,
     operationId: (res && res.operationId) || null,
     sessionId: (res && res.sessionId) || null,
+    localSessionId:
+      res && res.localSessionId !== undefined && res.localSessionId !== null
+        ? Number(res.localSessionId)
+        : null,
+    interrupted: !!(res && res.interrupted),
+    interruptedAt: (res && res.interruptedAt) || null,
+    monitorPlayback: (res && res.monitor && res.monitor.playback) || null,
     durationMs: res && Number.isFinite(res.durationMs) ? res.durationMs : null,
     blobBytes: res && Number.isFinite(res.blobBytes) ? res.blobBytes : null,
     mimeType: (res && res.mimeType) || null,
@@ -5634,6 +6571,14 @@ async function handleRecordStop() {
   };
   const pending = await syncPendingAudioFromOffscreenState({
     pendingUploads: res && res.pendingUploads,
+    remainingBySessionId: res && res.remainingBySessionId,
+    backgroundUploadsBySessionId: res && res.backgroundUploadsBySessionId,
+    durableAudioCount: res && res.durableAudioCount,
+    memoryOnlyPendingCount: res && res.memoryOnlyPendingCount,
+    storageError: res && res.storageError,
+    pendingSettlementCount: res && res.pendingSettlementCount,
+    unackedSettlementsBySessionId: res && res.unackedSettlementsBySessionId,
+    unackedOperationIds: res && res.unackedOperationIds,
     pendingError: res && res.pendingUploads > 0 ? res.pendingError || res.error : null,
     lastCompleted: res
   });
@@ -5659,8 +6604,38 @@ async function handleRecordState() {
   } catch {
     last = null;
   }
-  const contexts = await getOffscreenContexts();
+  let contexts = await getOffscreenContexts();
   if (!contexts.length) {
+    try {
+      await recoverPendingAudioFromDurable();
+    } catch {
+      /* best-effort */
+    }
+    contexts = await getOffscreenContexts();
+  }
+  if (!contexts.length) {
+    const durable = await currentDurableAudioCount();
+    if (durable > 0) {
+      const pending = await savePendingAudioSegments({
+        ...normalizePendingAudioSnapshot(pendingAudioSegments),
+        count: Math.max(normalizePendingAudioSnapshot(pendingAudioSegments).count, durable),
+        durableAudioCount: durable,
+        memoryOnlyPendingCount: 0,
+        lastError:
+          normalizePendingAudioSnapshot(pendingAudioSegments).lastError ||
+          '待上传录音已保存在扩展本地存储，后台录音文档未响应（状态未知）',
+        updatedAt: nowIso()
+      });
+      return {
+        ok: true,
+        active: null,
+        backgroundUploads: 0,
+        last,
+        pendingUploads: pending.count,
+        pendingError: pending.lastError,
+        pendingAudioSegments: pending
+      };
+    }
     const before = normalizePendingAudioSnapshot(pendingAudioSegments);
     const hadPending = before.count > 0 || !!before.lastError;
     if (hadPending) {
@@ -5783,18 +6758,69 @@ async function handleRegionCaptureRequest(sender) {
     if (!current.active) {
       await chrome.tabs.update(tab.id, { active: true });
       await sleep(220);
+      current = await chrome.tabs.get(tab.id);
     }
   } catch {
-    current = tab;
+    // P1-6: never fall back to the stale tab object. If the requesting tab
+    // cannot be re-read we do not know which page is visible — refuse.
+    return { ok: false, error: '无法确认来源标签页已切回前台，请重新框选' };
+  }
+  const expected = {
+    tabId: tab.id,
+    windowId: current && current.windowId,
+    lessonUrl: (current && current.url) || ''
+  };
+  if (!captureTargetMatches(expected, current)) {
+    try {
+      current = await chrome.tabs.get(tab.id);
+    } catch {
+      return { ok: false, error: '来源标签页已切换，请重新框选' };
+    }
+    expected.windowId = current && current.windowId;
+    expected.lessonUrl = (current && current.url) || '';
+    if (!captureTargetMatches(expected, current)) {
+      return { ok: false, error: '来源标签页已切换，请重新框选' };
+    }
   }
   const startedAt = performance.now();
   let capturedAt = null;
+  let captureAttempted = false;
   try {
-    const dataUrl = await captureVisibleTabRateLimited(current.windowId, { format: 'png' }, () => {
-      // D11: record the real screenshot instant (not the later upload time).
-      capturedAt = nowIso();
-      return true;
-    });
+    const dataUrl = await captureVisibleTabRateLimited(
+      current.windowId,
+      { format: 'png' },
+      async () => {
+        // P1-6: verify the fixed window/tab/lesson both before every attempt
+        // (including the rate-limit retry) and refresh `capturedAt` each time.
+        let latest = null;
+        try {
+          latest = await chrome.tabs.get(tab.id);
+        } catch {
+          return false;
+        }
+        if (!captureTargetMatches(expected, latest)) return false;
+        captureAttempted = true;
+        capturedAt = nowIso();
+        return true;
+      }
+    );
+    if (!dataUrl) {
+      return {
+        ok: false,
+        error: '截图前标签页或页面已切换，已丢弃这一张（未交给页面），请重新框选',
+        ms: Math.round(performance.now() - startedAt)
+      };
+    }
+    if (captureAttempted) {
+      const post = await chrome.tabs.get(tab.id).catch(() => null);
+      if (!post || !captureTargetMatches(expected, post)) {
+        return {
+          ok: false,
+          error: '截图期间标签页或页面已切换，已丢弃这一张（未交给页面），请重新框选',
+          ms: Math.round(performance.now() - startedAt)
+        };
+      }
+    }
     return {
       ok: true,
       dataUrl,
@@ -5829,6 +6855,40 @@ async function handleRegionCaptureDone(message, sender) {
       ? payload.capturedAt
       : nowIso();
   const pageInfo = payload.pageInfo && typeof payload.pageInfo === 'object' ? payload.pageInfo : {};
+  // P1-6: the sender tab must still be on the same canonical lesson as the
+  // cropped snapshot; a hash/p query switch invalidates the payload.
+  const senderTabUrl =
+    sender && sender.tab && typeof sender.tab.url === 'string' ? sender.tab.url : '';
+  if (
+    senderTabUrl &&
+    payload.url &&
+    normalizeLessonUrl(senderTabUrl) &&
+    normalizeLessonUrl(payload.url) &&
+    normalizeLessonUrl(senderTabUrl) !== normalizeLessonUrl(payload.url)
+  ) {
+    return {
+      ok: false,
+      error: '框选后来源标签页已换课，已丢弃本次框选（未写入错页画面）'
+    };
+  }
+  // P1-6: if the content script reports that the visible page changed between
+  // pointer-up and capture, the crop is from another page — refuse it.
+  if (payload.captureTargetChanged === true) {
+    return {
+      ok: false,
+      error: '框选期间视口或页面已变化，已要求重新框选（未写入错页画面）'
+    };
+  }
+  if (
+    payload.selectionViewport &&
+    payload.currentViewport &&
+    !viewportFrozenMatches(payload.selectionViewport, payload.currentViewport)
+  ) {
+    return {
+      ok: false,
+      error: '框选后视口尺寸/缩放发生变化，已要求重新框选（避免裁切错位）'
+    };
+  }
   const lessonMeta = extractLessonMeta({
     url: payload.url || pageInfo.url || '',
     title: payload.rawTitle || pageInfo.rawTitle || pageInfo.title || payload.title || '',
@@ -5838,6 +6898,12 @@ async function handleRegionCaptureDone(message, sender) {
     ...payload,
     label,
     capturedAt,
+    // P2-2: explicitly identify a user manual crop so the receiver only treats
+    // a real user-framed extension card as a manual positive sample.
+    action: 'manual-crop',
+    kind: 'manual_crop',
+    captureSession: null,
+    note: typeof payload.note === 'string' ? payload.note.trim().slice(0, 200) : '',
     title: lessonMeta.title,
     course: lessonMeta.course,
     lessonTitle: lessonMeta.lessonTitle,
@@ -6045,20 +7111,26 @@ async function handleMainWorldFetch(message, sender) {
 }
 
 async function handlePendingAudioUpdate(message) {
+  const uploaded = Array.isArray(message && message.uploaded) ? message.uploaded : [];
   const pending = await syncPendingAudioFromOffscreenState({
     pendingUploads: message && message.pendingUploads,
     pendingError: message && message.pendingError,
     remainingBySessionId: message && message.remainingBySessionId,
     backgroundUploadsBySessionId: message && message.backgroundUploadsBySessionId,
+    durableAudioCount: message && message.durableAudioCount,
+    memoryOnlyPendingCount: message && message.memoryOnlyPendingCount,
+    storageError: message && message.storageError,
+    pendingSettlementCount: message && message.pendingSettlementCount,
+    unackedSettlementsBySessionId: message && message.unackedSettlementsBySessionId,
+    unackedOperationIds: message && message.unackedOperationIds,
     lastCompleted: message && message.lastCompleted
   });
   const completed = message && message.lastCompleted;
   if (completed) {
     const result = await settleDetachedAudioUpload(completed);
     if (!result) queueUnmatchedAudioSettlement(completed.sessionId, completed);
-  } else {
-    await absorbSettledAudioIntoAutoState(pending, []);
   }
+  const settlement = await absorbSettledAudioWithAck(pending, uploaded);
   await flushUnmatchedAudioSettlements();
   await refreshBadge();
   void requestAutoArchive('audio-update', { includeStopped: true });
@@ -6066,7 +7138,8 @@ async function handlePendingAudioUpdate(message) {
     ok: true,
     pendingUploads: pending.count,
     pendingError: pending.lastError,
-    pendingAudioSegments: pending
+    pendingAudioSegments: pending,
+    ackedOperationIds: settlement.ackedOperationIds
   };
 }
 
@@ -6129,15 +7202,24 @@ async function flushUnmatchedAudioSettlements() {
 
 async function handleSettledAudioUpload(message) {
   const result = message && message.result ? message.result : message;
+  const uploaded = Array.isArray(message && message.uploaded) ? message.uploaded : [];
   const pending = await syncPendingAudioFromOffscreenState({
     pendingUploads: message && message.pendingUploads,
     pendingError: message && message.pendingError,
     remainingBySessionId: message && message.remainingBySessionId,
     backgroundUploadsBySessionId: message && message.backgroundUploadsBySessionId,
+    durableAudioCount: message && message.durableAudioCount,
+    memoryOnlyPendingCount: message && message.memoryOnlyPendingCount,
+    storageError: message && message.storageError,
+    pendingSettlementCount: message && message.pendingSettlementCount,
+    unackedSettlementsBySessionId: message && message.unackedSettlementsBySessionId,
+    unackedOperationIds: message && message.unackedOperationIds,
     lastCompleted: result
   });
   const settled = await settleDetachedAudioUpload(result);
   if (!settled) queueUnmatchedAudioSettlement(result && result.sessionId, result);
+  const absorbed =
+    uploaded.length > 0 ? await absorbSettledAudioWithAck(pending, uploaded) : { ackedOperationIds: [] };
   await flushUnmatchedAudioSettlements();
   await refreshBadge();
   void requestAutoArchive('audio-settled', { includeStopped: true, force: true });
@@ -6145,7 +7227,8 @@ async function handleSettledAudioUpload(message) {
     ok: true,
     pendingUploads: pending.count,
     pendingError: pending.lastError,
-    pendingAudioSegments: pending
+    pendingAudioSegments: pending,
+    ackedOperationIds: absorbed.ackedOperationIds
   };
 }
 
@@ -6183,14 +7266,46 @@ function audioPendingSessionIdsInState(state) {
   return ids;
 }
 
+function isFullCaptureSessionKey(key) {
+  return typeof key === 'string' && /^auto-\d+[-:][A-Za-z0-9._-]+$/i.test(key.trim());
+}
+
+function entryMatchesSessionKeyExact(entry, rawKey) {
+  if (!entry || typeof entry !== 'object' || !isFullCaptureSessionKey(rawKey)) return false;
+  return typeof entry.captureSessionId === 'string' && entry.captureSessionId.trim() === rawKey;
+}
+
+function entryMatchesSessionKeyFallback(entry, rawKey, targetId) {
+  if (!entry || typeof entry !== 'object' || targetId === null) return false;
+  if (Number(entry.sessionId) !== targetId) return false;
+  if (isFullCaptureSessionKey(rawKey)) {
+    const entryFull =
+      typeof entry.captureSessionId === 'string' ? entry.captureSessionId.trim() : '';
+    if (isFullCaptureSessionKey(entryFull) && entryFull !== rawKey) return false;
+  }
+  return true;
+}
+
 function clearAudioPendingForSession(state, sessionId, audioError = null) {
+  const rawKey = typeof sessionId === 'string' ? sessionId.trim() : '';
   const targetId = autoSessionIdFromKey(sessionId);
-  if (!state || targetId === null) return { state, changed: false };
+  if (!state || (targetId === null && !isFullCaptureSessionKey(rawKey))) {
+    return { state, changed: false };
+  }
+  const completed = Array.isArray(state.completedSessions) ? state.completedSessions : [];
+  const sealed = Array.isArray(state.sealedSessions) ? state.sealedSessions : [];
+  const hasExact =
+    entryMatchesSessionKeyExact(state, rawKey) ||
+    completed.some((entry) => entryMatchesSessionKeyExact(entry, rawKey)) ||
+    sealed.some((entry) => entryMatchesSessionKeyExact(entry, rawKey));
   let changed = false;
   let next = state;
   const patchEntry = (entry) => {
     if (!entry || typeof entry !== 'object') return entry;
-    if (Number(entry.sessionId) !== targetId) return entry;
+    const matched = hasExact
+      ? entryMatchesSessionKeyExact(entry, rawKey)
+      : entryMatchesSessionKeyFallback(entry, rawKey, targetId);
+    if (!matched) return entry;
     const needsClear = entry.audioPending === true;
     const needsError = !!audioError && entry.audioError !== audioError;
     if (!needsClear && !needsError) return entry;
@@ -6203,15 +7318,15 @@ function clearAudioPendingForSession(state, sessionId, audioError = null) {
   };
   next = patchEntry(next);
   if (Array.isArray(next.completedSessions)) {
-    const completed = next.completedSessions.map(patchEntry);
-    if (completed.some((entry, index) => entry !== next.completedSessions[index])) {
-      next = { ...next, completedSessions: completed };
+    const nextCompleted = next.completedSessions.map(patchEntry);
+    if (nextCompleted.some((entry, index) => entry !== next.completedSessions[index])) {
+      next = { ...next, completedSessions: nextCompleted };
     }
   }
   if (Array.isArray(next.sealedSessions)) {
-    const sealed = next.sealedSessions.map(patchEntry);
-    if (sealed.some((entry, index) => entry !== next.sealedSessions[index])) {
-      next = { ...next, sealedSessions: sealed };
+    const nextSealed = next.sealedSessions.map(patchEntry);
+    if (nextSealed.some((entry, index) => entry !== next.sealedSessions[index])) {
+      next = { ...next, sealedSessions: nextSealed };
     }
   }
   return { state: next, changed };
@@ -6235,31 +7350,68 @@ async function markPendingAudioLostInAutoState(message) {
   return outcome.state;
 }
 
-async function absorbSettledAudioIntoAutoState(pending, uploads) {
+async function absorbSettledAudioWithAck(pending, uploads) {
   const snapshot = normalizePendingAudioSnapshot(pending);
+  const ackedOperationIds = [];
+  const ackedSet = new Set();
+  const unmatchedItems = [];
   const outcome = await enqueueAutoStateMutation((latest) => {
     if (!latest) return null;
     let state = latest;
     let changed = false;
     const touchedSessions = new Set();
+    const touchedSessionKeys = new Map();
+    const unmatchedSessions = new Set();
+    const ackedCountBySid = new Map();
+    const unackedOpIdList = Array.isArray(snapshot.unackedOperationIds)
+      ? snapshot.unackedOperationIds
+      : null;
+    const unackedOpIdSet = unackedOpIdList ? new Set(unackedOpIdList) : null;
     for (const item of Array.isArray(uploads) ? uploads : []) {
-      if (!item) continue;
-      if (item.sessionId !== null && item.sessionId !== undefined) {
-        const key = autoSessionIdFromKey(item.sessionId);
-        if (key !== null) touchedSessions.add(key);
-      }
-      if (item.ok === false) continue;
-      const cardId = typeof item.cardId === 'string' ? item.cardId : '';
-      if (cardId) {
-        const merged = mergeAudioCardIdsIntoAutoState(state, item.sessionId ?? null, [cardId]);
-        if (merged) {
-          state = merged;
-          changed = true;
+      if (!item || typeof item !== 'object') continue;
+      const rawSessionKey =
+        item.sessionId !== null && item.sessionId !== undefined && String(item.sessionId).trim()
+          ? String(item.sessionId).trim()
+          : item.localSessionId !== null && item.localSessionId !== undefined
+            ? String(item.localSessionId).trim()
+            : '';
+      const numericSid = autoSessionIdFromKey(rawSessionKey || item.localSessionId);
+      if (numericSid !== null) {
+        touchedSessions.add(numericSid);
+        if (isFullCaptureSessionKey(rawSessionKey)) {
+          touchedSessionKeys.set(numericSid, rawSessionKey);
         }
       }
+      if (item.ok === false) continue;
+      const cardId = typeof item.cardId === 'string' ? item.cardId.trim() : '';
+      const operationId = typeof item.operationId === 'string' ? item.operationId.trim() : '';
+      if (!cardId) continue;
+      const merged = mergeAudioCardIdsIntoAutoState(
+        state,
+        rawSessionKey || item.localSessionId || null,
+        [cardId],
+        operationId ? [operationId] : []
+      );
+      if (merged) {
+        state = merged;
+        changed = true;
+        if (operationId && !ackedSet.has(operationId)) {
+          ackedSet.add(operationId);
+          ackedOperationIds.push(operationId);
+          if (
+            numericSid !== null &&
+            (!unackedOpIdSet || unackedOpIdSet.has(operationId))
+          ) {
+            ackedCountBySid.set(numericSid, (ackedCountBySid.get(numericSid) || 0) + 1);
+          }
+        }
+      } else {
+        unmatchedItems.push({ sessionId: rawSessionKey || item.localSessionId, item });
+        if (numericSid !== null) unmatchedSessions.add(numericSid);
+      }
     }
-    // P1-2: clear audioPending lesson-by-lesson using the per-session remaining
-    // breakdown. Never wait for the global queue to become empty.
+    // P1-2: clear audioPending lesson-by-lesson ONLY after per-session remaining,
+    // background uploads and uploaded receipt merges are all confirmed settled.
     const breakdown = pendingAudioHasSessionBreakdown(snapshot);
     const evaluateAll = breakdown || snapshot.count === 0;
     const sessionIds = new Set(touchedSessions);
@@ -6267,18 +7419,43 @@ async function absorbSettledAudioIntoAutoState(pending, uploads) {
       for (const sid of audioPendingSessionIdsInState(state)) sessionIds.add(sid);
     }
     for (const sid of sessionIds) {
-      const remaining = pendingAudioRemainingForSession(snapshot, `auto-${sid}`);
+      if (unmatchedSessions.has(sid)) continue;
+      const sessionKey = touchedSessionKeys.get(sid) || captureSessionKeyForNumeric(state, sid) || `auto-${sid}`;
+      const remaining = pendingAudioRemainingForSession(snapshot, sessionKey);
       if (remaining > 0) continue;
-      const background = pendingAudioBackgroundForSession(snapshot, `auto-${sid}`);
+      const background = pendingAudioBackgroundForSession(snapshot, sessionKey);
       if (background > 0) continue;
+      const unacked = pendingAudioUnackedForSession(snapshot, sessionKey);
+      const ackedHere = ackedCountBySid.get(sid) || 0;
+      if (unacked > ackedHere) continue;
       if (!evaluateAll) continue;
-      const cleared = clearAudioPendingForSession(state, sid, null);
+      const cleared = clearAudioPendingForSession(state, sessionKey, null);
       state = cleared.state;
       changed = changed || cleared.changed;
     }
     return changed ? { state } : null;
   });
-  return outcome.state;
+  for (const entry of unmatchedItems) {
+    queueUnmatchedAudioSettlement(entry.sessionId, {
+      sessionId: entry.item.sessionId,
+      localSessionId: entry.item.localSessionId,
+      cardId: entry.item.cardId,
+      anchor: entry.item.anchor || null,
+      segments: [entry.item],
+      allSegmentsOk: true,
+      ok: true
+    });
+  }
+  return {
+    state: outcome.state,
+    ackedOperationIds,
+    unmatchedCount: unmatchedItems.length
+  };
+}
+
+async function absorbSettledAudioIntoAutoState(pending, uploads) {
+  const result = await absorbSettledAudioWithAck(pending, uploads);
+  return result.state;
 }
 
 async function handleGetStatus() {
@@ -6334,8 +7511,29 @@ async function handleGetUploadConfig(sender) {
 async function handleRetryPendingAudio() {
   const beforeRetry = normalizePendingAudioSnapshot(pendingAudioSegments);
   if (pendingAudioSegments.count === 0) await refreshPendingAudioSegments();
-  const contexts = await getOffscreenContexts();
+  let contexts = await getOffscreenContexts();
   if (!contexts.length) {
+    try {
+      await recoverPendingAudioFromDurable();
+    } catch {
+      /* best-effort */
+    }
+    contexts = await getOffscreenContexts();
+  }
+  if (!contexts.length) {
+    const durable = await currentDurableAudioCount();
+    if (durable > 0) {
+      const pending = normalizePendingAudioSnapshot(pendingAudioSegments);
+      return {
+        ok: false,
+        error: '后台录音文档暂未就绪；录音分片已保存在扩展本地存储，请稍后再点「立即重传」',
+        retried: 0,
+        succeeded: 0,
+        pendingUploads: Math.max(pending.count, durable),
+        pendingError: pending.lastError,
+        pendingAudioSegments: pending
+      };
+    }
     const hadPending =
       beforeRetry.count > 0 ||
       !!beforeRetry.lastError ||
@@ -6388,10 +7586,9 @@ async function handleRetryPendingAudio() {
   const pending = await savePendingAudioSegments(
     pendingAudioStateFromRetry(res, pendingAudioSegments)
   );
-  await absorbSettledAudioIntoAutoState(
-    pending,
-    res && Array.isArray(res.uploaded) ? res.uploaded : []
-  );
+  const uploaded = res && Array.isArray(res.uploaded) ? res.uploaded : [];
+  const settlement = await absorbSettledAudioWithAck(pending, uploaded);
+  await flushUnmatchedAudioSettlements();
   await refreshBadge();
   void requestAutoArchive('audio-retried', { includeStopped: true, force: true });
   const failed = !res || res.ok === false;
@@ -6402,6 +7599,10 @@ async function handleRetryPendingAudio() {
     succeeded: res && Number(res.succeeded) ? Number(res.succeeded) : 0,
     pendingUploads: pending.count,
     remainingBySessionId: pending.remainingBySessionId || null,
+    durableAudioCount: pending.durableAudioCount ?? null,
+    memoryOnlyPendingCount: pending.memoryOnlyPendingCount ?? 0,
+    storageError: pending.storageError || null,
+    ackedOperationIds: settlement.ackedOperationIds,
     pendingError: pending.lastError,
     pendingAudioSegments: pending
   };
@@ -6477,20 +7678,8 @@ async function runCommandToggleAudioRecord(tab) {
     await flashCommandBadge('!', '#a83b0e', error);
     return { ok: false, error };
   }
-  let streamId = '';
-  try {
-    if (!chrome.tabCapture || typeof chrome.tabCapture.getMediaStreamId !== 'function') {
-      throw new Error('当前浏览器不支持 tabCapture');
-    }
-    streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });
-  } catch (error) {
-    const message = `无法开始录音：${errText(error)}`;
-    await flashCommandBadge('!', '#a83b0e', message);
-    return { ok: false, error: message };
-  }
   const res = await handleRecordStart({
     tabId: tab.id,
-    streamId,
     label: `audio-${Date.now()}`
   });
   if (res && res.ok) {
@@ -6525,17 +7714,9 @@ async function runCommandToggleAutoDistill(tab) {
     settings.autoIntervalSeconds || (state && state.intervalSeconds) || AUTO_DEFAULT_INTERVAL
   );
   const withAudio = settings.syncAudioWithDistill !== false;
-  let streamId = '';
-  if (withAudio) {
-    try {
-      if (chrome.tabCapture && typeof chrome.tabCapture.getMediaStreamId === 'function') {
-        streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });
-      }
-    } catch {
-      /* frames still start; handleAutoStart records the audio error */
-    }
-  }
-  const res = await handleAutoStart({ tabId: tab.id, intervalSeconds, streamId });
+  // P1-8: do not prefetch the one-shot tabCapture streamId. handleRecordStart
+  // fetches it right before handing off to offscreen.
+  const res = await handleAutoStart({ tabId: tab.id, intervalSeconds, withAudio });
   if (res && res.ok) {
     const audioNote = res.state && res.state.audioError ? ' · 仅画面（录音未启动）' : '';
     await flashCommandBadge(

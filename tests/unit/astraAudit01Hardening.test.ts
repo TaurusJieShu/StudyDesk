@@ -113,6 +113,7 @@ describe('Astra Audit #01 — KB FTS5 hardening', () => {
       const reopened = new KbStore(dbPath);
       reopened.init();
       try {
+        reopened.setActiveVaultRoot(vaultRoot);
         expect(reopened.getStatus(KEYWORD_CONFIG).ftsEnabled).toBe(true);
         const audit = new DatabaseSync(dbPath);
         try {

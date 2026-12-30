@@ -10,8 +10,12 @@ export const MIN_PLAYBACK_RATE = 0.25;
 export const MAX_PLAYBACK_RATE = 4.0;
 /** Gaps at or below this threshold are treated as contiguous coverage. */
 export const DEFAULT_RANGE_GAP_SECONDS = 0.05;
-/** Audio revisits must overlap this fraction of the requested range to be skipped. */
-export const DEFAULT_AUDIO_REVISIT_OVERLAP_THRESHOLD = 0.8;
+/**
+ * Audio is only skipped when its NEW, not-yet-covered duration is below this
+ * sample-error tolerance. A pure overlap ratio would drop a 430–455s re-record
+ * when 0–450s was already covered (0.8 overlap) and silently lose 450–455s.
+ */
+export const DEFAULT_AUDIO_REVISIT_TAIL_TOLERANCE_SECONDS = 0.5;
 /** FFmpeg `atempo` supports a single stage in [0.5, 2.0] on every build. */
 export const ATEMPO_MIN_STAGE = 0.5;
 export const ATEMPO_MAX_STAGE = 2.0;
@@ -83,20 +87,54 @@ export function computeRangeOverlapRatio(
 }
 
 /**
- * Decides whether an audio range is a rewind revisit of already-captured
- * video audio. Short/invalid ranges are never skipped.
+ * Seconds of `[start, end]` NOT covered by `covered` (overlaps merged first).
+ * Invalid ranges report 0 because callers must never skip them.
+ */
+export function computeUncoveredSeconds(
+  start: number,
+  end: number,
+  covered: ReadonlyArray<TimeRange>
+): number {
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return 0;
+  const merged = mergeTimeRanges(covered, 0);
+  let coveredSeconds = 0;
+  for (const [rangeStart, rangeEnd] of merged) {
+    if (rangeEnd <= start) continue;
+    if (rangeStart >= end) break;
+    coveredSeconds += Math.min(end, rangeEnd) - Math.max(start, rangeStart);
+  }
+  return Math.max(0, end - start - Math.max(0, coveredSeconds));
+}
+
+/**
+ * Decides whether an audio range is a pure rewind revisit of already-captured
+ * video audio. Only skipped when the uncovered remainder is below the sample
+ * error tolerance; a partially overlapping re-record is always kept whole so
+ * its new tail can never be discarded. Short/invalid ranges are never skipped.
  */
 export function shouldSkipRevisitAudio(
   start: number,
   end: number,
   covered: ReadonlyArray<TimeRange>,
-  threshold = DEFAULT_AUDIO_REVISIT_OVERLAP_THRESHOLD
-): { skip: boolean; overlapRatio: number } {
+  toleranceSeconds = DEFAULT_AUDIO_REVISIT_TAIL_TOLERANCE_SECONDS
+): { skip: boolean; overlapRatio: number; uncoveredSeconds: number } {
   if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
-    return { skip: false, overlapRatio: 0 };
+    return { skip: false, overlapRatio: 0, uncoveredSeconds: 0 };
   }
   const overlapRatio = computeRangeOverlapRatio(start, end, covered);
-  return { skip: overlapRatio >= threshold, overlapRatio };
+  const uncoveredSeconds = computeUncoveredSeconds(start, end, covered);
+  if (overlapRatio <= 0) {
+    return { skip: false, overlapRatio: 0, uncoveredSeconds };
+  }
+  const tolerance =
+    typeof toleranceSeconds === 'number' && Number.isFinite(toleranceSeconds)
+      ? Math.max(0, toleranceSeconds)
+      : DEFAULT_AUDIO_REVISIT_TAIL_TOLERANCE_SECONDS;
+  const duration = end - start;
+  // A short window (at or below tolerance, e.g. slow playback tail) is only a
+  // revisit when it is almost completely covered by existing ranges.
+  const skip = duration <= tolerance ? overlapRatio >= 0.95 : uncoveredSeconds <= tolerance;
+  return { skip, overlapRatio, uncoveredSeconds };
 }
 
 /**

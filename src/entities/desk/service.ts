@@ -31,6 +31,7 @@ import {
 } from '../../shared/studyDeskHomeContract';
 import type { DistillTaskStatus } from '../../shared/tasks';
 import { redactUrlForLog } from '../../shared/webSourceJump';
+import { sanitizeOutwardUrl, sanitizeUrlCredentialsInText } from '../../shared/url';
 import { hasControlCharacters } from '../notes/obsidianUri';
 import { isAllowedVideoExtension, resolveVaultHostedVideoPath } from '../notes/vaultVideoStorage';
 import {
@@ -203,7 +204,10 @@ interface PreparedBatchEntry {
   rootDirName?: string;
   identity?: LocalVideoIdentitySuccess;
   invalid?: { outcome: 'invalid' | 'needsVerification'; reason: string; message: string };
+  sourceLine?: string;
 }
+
+type DeskBatchAddDetailInternal = DeskBatchAddDetail & { sourceLine?: string };
 
 export type DeskMcpItem = Pick<
   StudyDeskItem,
@@ -220,30 +224,21 @@ export type DeskMcpItem = Pick<
   | 'completed'
 >;
 
+export interface DeskInternalStartItem {
+  /** Strictly sanitized outward projection (never carries raw credentials or non-allowlisted query/hash). */
+  item: StudyDeskItem;
+  /** Main-process-only original persisted URL (preserves params such as `?episode=22` and SPA `#/learn/...`). */
+  rawSourceUrl: string | null;
+  /** Main-process-only canonical source identity key (never exposed to outward MCP/HTTP/renderer DTOs). */
+  canonicalSourceKey: string | null;
+}
+
 function toMcpItem(value: StudyDeskItem): DeskMcpItem {
-  let sourceUrl: string | null = null;
-  if (value.sourceUrl) {
-    try {
-      const url = new URL(value.sourceUrl);
-      if (url.protocol === 'http:' || url.protocol === 'https:') {
-        url.username = '';
-        url.password = '';
-        for (const key of [...url.searchParams.keys()])
-          if (/token|secret|password|credential|auth|cookie/i.test(key))
-            url.searchParams.delete(key);
-        sourceUrl = url.toString();
-      }
-    } catch {
-      /* omit invalid URLs */
-    }
-  }
-  let title = value.title;
+  const sourceUrl = sanitizeOutwardUrl(value.sourceUrl);
+  let title = sanitizeDerivedTitle(value.title);
   if (value.kind === 'local_video' && (path.isAbsolute(title) || /^[a-z]:[\\/]/i.test(title)))
     title = path.posix.basename(title.replace(/\\/g, '/'));
-  title = title.replace(
-    /[?&](?:token|secret|password|credential|auth|cookie)[^=&#\s]*=[^&#\s]*/gi,
-    ''
-  );
+  title = sanitizeDerivedTitle(title);
   return {
     id: value.id,
     kind: value.kind,
@@ -257,6 +252,14 @@ function toMcpItem(value: StudyDeskItem): DeskMcpItem {
     status: value.status,
     completed: value.completed
   };
+}
+
+function outwardSourceKey(raw: string | null): string | null {
+  if (!raw) return null;
+  if (/^web:url:/i.test(raw) || raw.includes('://')) {
+    return `web:ref:${crypto.createHash('sha256').update(raw).digest('hex').slice(0, 32)}`;
+  }
+  return raw;
 }
 
 export interface DeskMcpItemInput {
@@ -347,6 +350,15 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
+function emptyVaultDistillNoteIndex(): VaultDistillNoteIndex {
+  return {
+    notes: [],
+    byTaskId: new Map(),
+    byPackId: new Map(),
+    errors: []
+  };
+}
+
 class DeskOperationError extends Error {
   readonly code: DeskErrorCode;
 
@@ -397,8 +409,9 @@ function validateTitle(
 }
 
 function sanitizeDerivedTitle(raw: string, fallback = '未命名条目'): string {
+  const text = sanitizeUrlCredentialsInText(raw);
   let cleaned = '';
-  for (const char of raw.normalize('NFC')) {
+  for (const char of text.normalize('NFC')) {
     const code = char.codePointAt(0) ?? 0;
     if (code < 32 || (code >= 0x7f && code <= 0x9f)) continue;
     cleaned += char;
@@ -633,12 +646,12 @@ function batchDetail(
   label: string | null,
   reason: string,
   message: string,
-  extra: Partial<DeskBatchAddDetail> = {}
-): DeskBatchAddDetail {
+  extra: Partial<DeskBatchAddDetail> & { sourceLine?: string } = {}
+): DeskBatchAddDetailInternal {
   return { index, outcome, kind, title, label, reason, message, ...extra };
 }
 
-function finalizeBatchResult(details: DeskBatchAddDetail[]): DeskBatchAddResult {
+function finalizeBatchResult(details: DeskBatchAddDetailInternal[]): DeskBatchAddResult {
   const result: DeskBatchAddResult = {
     ok: true,
     added: 0,
@@ -1034,11 +1047,12 @@ export class StudyDeskHomeService {
     noteIndex: VaultDistillNoteIndex
   ): StudyDeskItem {
     const project = row.project_id ? (projects.get(row.project_id) ?? null) : null;
+    const safeTitle = sanitizeDerivedTitle(row.title);
     if (row.kind === 'todo') {
       return {
         id: row.id,
         kind: 'todo',
-        title: row.title,
+        title: safeTitle,
         projectId: row.project_id,
         projectName: project?.name ?? null,
         projectColor: project ? (project.color as DeskProjectColor) : null,
@@ -1105,13 +1119,13 @@ export class StudyDeskHomeService {
     return {
       id: row.id,
       kind: row.kind,
-      title: row.title,
+      title: safeTitle,
       projectId: row.project_id,
       projectName: project?.name ?? null,
       projectColor: project ? (project.color as DeskProjectColor) : null,
       projectArchived: project?.archived_at != null,
-      sourceKey: row.source_key,
-      sourceUrl: row.source_url,
+      sourceKey: outwardSourceKey(row.source_key),
+      sourceUrl: sanitizeOutwardUrl(row.source_url),
       localPath: row.local_path,
       vaultRelPath: row.vault_rel_path,
       relativeDir: row.relative_dir,
@@ -1285,6 +1299,119 @@ export class StudyDeskHomeService {
     return { ok: true, items };
   }
 
+  private findStartItemRow(input: {
+    itemId?: unknown;
+    sourceKey?: unknown;
+  }): { ok: true; row: DeskItemRow | null } | DeskErrorResult {
+    const idRaw = input?.itemId;
+    const sourceKeyRaw = input?.sourceKey;
+    let row: Row | undefined;
+    if (idRaw !== undefined) {
+      const checked = validateId(idRaw, '条目 ID');
+      if (!checked.ok) return errorResult('INVALID_INPUT', checked.error);
+      row = this.database()
+        .prepare('SELECT * FROM study_desk_items WHERE id = ? LIMIT 1')
+        .get(checked.value) as Row | undefined;
+    } else if (typeof sourceKeyRaw === 'string') {
+      const sourceKey = sourceKeyRaw.trim();
+      if (
+        !sourceKey ||
+        sourceKey.length > 8192 ||
+        hasControlCharacters(sourceKey) ||
+        !/^web:(?:bvid:.+|url:.+)$/.test(sourceKey)
+      ) {
+        return errorResult('INVALID_INPUT', '来源标识无效');
+      }
+      // Hidden items still carry the same source_key, so prefer a visible row
+      // and keep this lookup read-only: the caller decides whether the hidden
+      // row should be restored.
+      row = this.database()
+        .prepare(
+          "SELECT * FROM study_desk_items WHERE source_key = ? AND kind = 'web_video' ORDER BY hidden ASC, updated_at DESC LIMIT 1"
+        )
+        .get(sourceKey) as Row | undefined;
+    } else {
+      return errorResult('INVALID_INPUT', '缺少条目 ID 或来源标识');
+    }
+    return { ok: true, row: row ? toDeskItemRow(row) : null };
+  }
+
+  private hydrateStartItemRow(deskRow: DeskItemRow): StudyDeskItem {
+    const db = this.database();
+    const projects = new Map<string, ProjectRow>();
+    if (deskRow.project_id) {
+      const projectRow = db
+        .prepare('SELECT * FROM study_projects WHERE id = ?')
+        .get(deskRow.project_id) as Row | undefined;
+      if (projectRow) {
+        const project = toProjectRow(projectRow);
+        projects.set(project.id, project);
+      }
+    }
+    const tasks = new Map<string, DistillTaskSourceRow>();
+    if (deskRow.task_id) {
+      const linked = this.loadTaskRowById(db, deskRow.task_id);
+      if (linked) tasks.set(linked.id, linked);
+    }
+    const notes = scanVaultDistillNotes(this.getVaultRoot());
+    return this.hydrateItem(deskRow, projects, tasks, notes);
+  }
+
+  /**
+   * Issue #23 read-only lookup for the authenticated MCP start route: exact
+   * item id (including hidden/todo/local so callers can reject precisely) or
+   * exact persisted web sourceKey. It never mutates rows or probes URLs.
+   * Returned `item` is strictly sanitized for outward use.
+   */
+  lookupStartItem(input: {
+    itemId?: unknown;
+    sourceKey?: unknown;
+  }): { ok: true; item: StudyDeskItem | null } | DeskErrorResult {
+    try {
+      const found = this.findStartItemRow(input);
+      if (!found.ok) return found;
+      if (!found.row) return { ok: true, item: null };
+      return { ok: true, item: this.hydrateStartItemRow(found.row) };
+    } catch (error) {
+      return errorResult('INTERNAL_ERROR', safeErrorMessage(error));
+    }
+  }
+
+  /**
+   * Main-process-only lookup preserving the raw persisted source URL and
+   * canonical source key for locking, dedupe, download startup, and task
+   * rebinding (so non-allowlisted query/hash params like `?episode=22` and
+   * `#/learn/...` are not lost). Never expose `rawSourceUrl` or
+   * `canonicalSourceKey` to outward API, MCP, or renderer DTOs.
+   */
+  lookupStartItemInternal(input: {
+    itemId?: unknown;
+    sourceKey?: unknown;
+  }): { ok: true; result: DeskInternalStartItem | null } | DeskErrorResult {
+    try {
+      const found = this.findStartItemRow(input);
+      if (!found.ok) return found;
+      if (!found.row) return { ok: true, result: null };
+      const deskRow = found.row;
+      const item = this.hydrateStartItemRow(deskRow);
+      let canonicalSourceKey = deskRow.source_key;
+      if (deskRow.kind === 'web_video' && !canonicalSourceKey && deskRow.source_url) {
+        const parsed = parseWebSource(deskRow.source_url);
+        if (parsed.ok) canonicalSourceKey = parsed.sourceKey;
+      }
+      return {
+        ok: true,
+        result: {
+          item,
+          rawSourceUrl: deskRow.source_url,
+          canonicalSourceKey
+        }
+      };
+    } catch (error) {
+      return errorResult('INTERNAL_ERROR', safeErrorMessage(error));
+    }
+  }
+
   private orderedVisibleIds(db: DatabaseSync): string[] {
     return (
       db
@@ -1335,7 +1462,9 @@ export class StudyDeskHomeService {
       return errorResult('INVALID_INPUT', '批量条目数量无效');
     try {
       const db = this.database();
-      const noteIndex = scanVaultDistillNotes(this.getVaultRoot());
+      const noteIndex = input.items.every((entry) => isPlainObject(entry) && entry.kind === 'todo')
+        ? emptyVaultDistillNoteIndex()
+        : scanVaultDistillNotes(this.getVaultRoot());
       const queuedTitles: Array<{ id: string; url: string; title: string }> = [];
       const result = runImmediate(db, (tx) => {
         const results: DeskMcpItemResult[] = [];
@@ -1440,12 +1569,15 @@ export class StudyDeskHomeService {
             continue;
           }
           if (existing && entry.kind === 'todo') {
-            const update = this.updateItem({
-              id: existing.id,
-              ...(entry.title !== undefined ? { title: entry.title } : {}),
-              ...(entry.projectId !== undefined ? { projectId: entry.projectId } : {}),
-              ...(entry.dueDate !== undefined ? { dueDate: entry.dueDate } : {})
-            });
+            const update = this.updateItem(
+              {
+                id: existing.id,
+                ...(entry.title !== undefined ? { title: entry.title } : {}),
+                ...(entry.projectId !== undefined ? { projectId: entry.projectId } : {}),
+                ...(entry.dueDate !== undefined ? { dueDate: entry.dueDate } : {})
+              },
+              noteIndex
+            );
             if (!update.ok) {
               reject(update.error, update.code);
               continue;
@@ -1494,19 +1626,27 @@ export class StudyDeskHomeService {
           }
           const id = detail.itemId!;
           if (existing) {
-            const update = this.updateItem({
-              id,
-              ...(entry.title !== undefined ? { title: entry.title } : {}),
-              ...(entry.projectId !== undefined ? { projectId: entry.projectId } : {}),
-              ...(entry.dueDate !== undefined ? { dueDate: entry.dueDate } : {})
-            });
+            const update = this.updateItem(
+              {
+                id,
+                ...(entry.title !== undefined ? { title: entry.title } : {}),
+                ...(entry.projectId !== undefined ? { projectId: entry.projectId } : {}),
+                ...(entry.dueDate !== undefined ? { dueDate: entry.dueDate } : {})
+              },
+              noteIndex
+            );
             if (!update.ok) {
               reject(update.error, update.code);
               continue;
             }
           }
           const newlyVisible = !existing || detail.reason === 'restored_hidden_item';
-          if (entry.kind === 'web_video' && newlyVisible && entry.projectId === undefined)
+          const qualifiesForAutoGrouping = !existing && detail.outcome === 'added';
+          if (
+            entry.kind === 'web_video' &&
+            qualifiesForAutoGrouping &&
+            entry.projectId === undefined
+          )
             autoGroupIds.push(id);
           if (entry.sortOrder !== undefined) positions.push({ id, order: entry.sortOrder });
           if (web && newlyVisible && entry.title === undefined)
@@ -1731,7 +1871,7 @@ export class StudyDeskHomeService {
     }
   }
 
-  updateItem(input: unknown): DeskUpdateItemResult {
+  updateItem(input: unknown, noteIndexInput?: VaultDistillNoteIndex): DeskUpdateItemResult {
     try {
       if (!isPlainObject(input)) return errorResult('INVALID_INPUT', '条目更新参数无效');
       if (Object.keys(input).some((key) => !ALLOWED_UPDATE_ITEM_KEYS.has(key))) {
@@ -1745,7 +1885,7 @@ export class StudyDeskHomeService {
       if (input.title !== undefined) {
         const checked = validateTitle(input.title);
         if (!checked.ok) return errorResult('VALIDATION_FAILED', checked.error);
-        title = checked.value;
+        title = sanitizeDerivedTitle(checked.value);
       }
       let projectId: string | null | undefined;
       if (input.projectId !== undefined) {
@@ -1829,7 +1969,7 @@ export class StudyDeskHomeService {
             existing,
             new Map(),
             tasks,
-            scanVaultDistillNotes(this.getVaultRoot())
+            noteIndexInput ?? scanVaultDistillNotes(this.getVaultRoot())
           );
           if (
             item.status.startsWith('video_distilled') ||
@@ -1874,7 +2014,7 @@ export class StudyDeskHomeService {
         updated.row,
         projectMap,
         taskMap,
-        scanVaultDistillNotes(this.getVaultRoot())
+        noteIndexInput ?? scanVaultDistillNotes(this.getVaultRoot())
       );
       return { ok: true, item };
     } catch (error) {
@@ -1980,6 +2120,16 @@ export class StudyDeskHomeService {
       fileCount: entry.paths.length,
       expiresAt: new Date(entry.expiresAtMs).toISOString()
     };
+  }
+
+  /** Read-only preflight: validates sender and expiry without consuming a token. */
+  private peekLocalPickToken(senderId: string, rawToken: unknown): number | null {
+    if (typeof rawToken !== 'string' || !rawToken.trim()) return null;
+    const entry = this.pickTokens.get(rawToken.trim());
+    if (!entry) return null;
+    if (entry.senderId !== senderId) return null;
+    if (entry.expiresAtMs <= this.now().getTime()) return null;
+    return entry.paths.length;
   }
 
   consumeLocalPickToken(senderId: string, token: string): DeskLocalPickConsumeResult {
@@ -2273,6 +2423,51 @@ export class StudyDeskHomeService {
       }
     }
 
+    const pastedLines = [
+      ...(typeof input.text === 'string' ? input.text.split(/\r?\n/) : []),
+      ...(input.lines ?? [])
+    ];
+    const nonEmptyPastedLines = pastedLines.filter((line) => line.trim());
+    const vaultIdCount =
+      (typeof input.vaultVideoId === 'string' && input.vaultVideoId.trim() ? 1 : 0) +
+      (input.vaultVideoIds?.filter((id) => typeof id === 'string' && id.trim()).length ?? 0);
+    const entryInputs = Array.isArray(input.entries) ? input.entries : [];
+    let projectedCount = nonEmptyPastedLines.length + vaultIdCount;
+    for (const rawEntry of entryInputs) {
+      if (!isPlainObject(rawEntry)) {
+        projectedCount += 1;
+        continue;
+      }
+      if (rawEntry.kind === 'local_video') {
+        projectedCount += this.peekLocalPickToken(senderId, rawEntry.localPickToken) ?? 1;
+        continue;
+      }
+      if (
+        rawEntry.kind === 'auto' &&
+        !(typeof rawEntry.text === 'string' && rawEntry.text.trim()) &&
+        !(typeof rawEntry.url === 'string' && rawEntry.url.trim())
+      ) {
+        continue;
+      }
+      projectedCount += 1;
+    }
+    const earlyTokens: unknown[] = [
+      ...(input.localPickToken !== undefined && input.localPickToken !== null
+        ? [input.localPickToken]
+        : []),
+      ...(input.localPickTokens ?? [])
+    ];
+    for (const rawToken of earlyTokens) {
+      projectedCount += this.peekLocalPickToken(senderId, rawToken) ?? 1;
+    }
+    if (projectedCount > DESK_LIMITS.MAX_BATCH_ENTRIES) {
+      return {
+        ok: false,
+        code: 'INVALID_INPUT',
+        error: '批量条目数量过多，本地视频授权令牌尚未消费，请减少内容后重试'
+      };
+    }
+
     const prepared: PreparedBatchEntry[] = [];
     const addAutoText = (
       rawText: string,
@@ -2287,8 +2482,9 @@ export class StudyDeskHomeService {
             index: 0,
             kind: 'todo',
             label: '文本',
-            title: explicitTitle ?? null,
+            title: explicitTitle ?? classified.text,
             dueDate,
+            sourceLine: rawText,
             invalid: { outcome: 'invalid', reason: 'title_too_long', message: '待办内容过长' }
           });
           return;
@@ -2320,6 +2516,7 @@ export class StudyDeskHomeService {
         label: classified.label,
         title: explicitTitle ?? null,
         dueDate,
+        sourceLine: rawText,
         invalid: {
           outcome: 'invalid',
           reason: classified.reason,
@@ -2488,11 +2685,7 @@ export class StudyDeskHomeService {
       }
     }
 
-    const textLines = [
-      ...(typeof input.text === 'string' ? input.text.split(/\r?\n/) : []),
-      ...(input.lines ?? [])
-    ];
-    for (const line of textLines) {
+    for (const line of pastedLines) {
       addAutoText(line, null, undefined);
     }
 
@@ -2521,6 +2714,19 @@ export class StudyDeskHomeService {
       tokens.push(input.localPickToken);
     }
     if (input.localPickTokens) tokens.push(...input.localPickTokens);
+    const uniqueTokens = [
+      ...new Set(tokens.map((token) => (typeof token === 'string' ? token.trim() : '')))
+    ];
+    const peeks = uniqueTokens.map((token) => (token ? this.getLocalPickTokenInfo(token) : null));
+    const projectedWithTokens =
+      prepared.length + peeks.reduce((sum, info) => sum + (info?.fileCount ?? 1), 0);
+    if (projectedWithTokens > DESK_LIMITS.MAX_BATCH_ENTRIES) {
+      return {
+        ok: false,
+        code: 'INVALID_INPUT',
+        error: '批量条目数量过多，本地视频令牌尚未消费，请减少内容后重试'
+      };
+    }
     for (const token of tokens) {
       this.consumeTokenAsEntries(senderId, token, null, undefined, prepared);
     }
@@ -2713,7 +2919,9 @@ export class StudyDeskHomeService {
       if (prepared.some((entry) => entry.identity)) {
         await this.reconcileLegacyLocalVideoTasks();
       }
-      const noteIndex = scanVaultDistillNotes(this.getVaultRoot());
+      const noteIndex = prepared.every((entry) => entry.kind === 'todo')
+        ? emptyVaultDistillNoteIndex()
+        : scanVaultDistillNotes(this.getVaultRoot());
       if (
         input.newProjectName != null &&
         (typeof input.newProjectName !== 'string' ||
@@ -2725,7 +2933,14 @@ export class StudyDeskHomeService {
       if (projectId && input.newProjectName)
         return batchFailure('INVALID_INPUT', '不能同时选择项目和新建项目');
       const result = runImmediate(db, (tx) => {
-        const details = this.writePreparedBatch(tx, prepared, projectId, defaultDueDate, noteIndex);
+        const details = this.writePreparedBatch(
+          tx,
+          prepared,
+          projectId,
+          defaultDueDate,
+          noteIndex,
+          input.projectId !== undefined
+        );
         const visible = details.filter(
           (d) =>
             d.itemId &&
@@ -2733,7 +2948,12 @@ export class StudyDeskHomeService {
               d.outcome === 'linkedExisting' ||
               d.reason === 'restored_hidden_item')
         );
-        const videos = visible.filter((d) => d.kind !== 'todo');
+        const videos = details.filter(
+          (d) =>
+            d.itemId &&
+            d.kind !== 'todo' &&
+            (d.outcome === 'added' || d.outcome === 'linkedExisting')
+        );
         let createdProjectId: string | null = null;
         if (
           !projectId &&
@@ -2796,8 +3016,9 @@ export class StudyDeskHomeService {
     prepared: PreparedBatchEntry[],
     projectId: string | null,
     defaultDueDate: string | null | undefined,
-    noteIndex: VaultDistillNoteIndex
-  ): DeskBatchAddDetail[] {
+    noteIndex: VaultDistillNoteIndex,
+    projectSpecified = true
+  ): DeskBatchAddDetailInternal[] {
     if (projectId) {
       const project = db.prepare('SELECT * FROM study_projects WHERE id = ?').get(projectId) as
         Row | undefined;
@@ -2810,6 +3031,9 @@ export class StudyDeskHomeService {
     const taskIndexes = this.buildTaskIndexes(tasks);
     const now = this.nowIso();
     const vaultRoot = this.getVaultRoot();
+    const emptyNoteIndex = emptyVaultDistillNoteIndex();
+    const noteIndexForKind = (kind: DeskItemKind): VaultDistillNoteIndex =>
+      kind === 'todo' ? emptyNoteIndex : noteIndex;
     const details: DeskBatchAddDetail[] = [];
     let nextSortOrder = Number(
       (
@@ -2932,7 +3156,8 @@ export class StudyDeskHomeService {
             entry.title,
             entry.label,
             entry.invalid.reason,
-            entry.invalid.message
+            entry.invalid.message,
+            entry.sourceLine !== undefined ? { sourceLine: entry.sourceLine } : {}
           )
         );
         continue;
@@ -2956,9 +3181,10 @@ export class StudyDeskHomeService {
           );
           continue;
         }
+        const safeTodoTitle = sanitizeDerivedTitle(titleCheck.value);
         const itemId = insertItem({
           kind: 'todo',
-          title: titleCheck.value,
+          title: safeTodoTitle,
           projectId,
           sourceKey: null,
           sourceUrl: null,
@@ -2979,7 +3205,7 @@ export class StudyDeskHomeService {
             entry.index,
             'added',
             'todo',
-            titleCheck.value,
+            safeTodoTitle,
             entry.label,
             'added_todo',
             '已添加到案头清单',
@@ -3111,7 +3337,7 @@ export class StudyDeskHomeService {
         existing,
         matchingTasks,
         taskById: taskIndexes.byId,
-        noteIndex,
+        noteIndex: noteIndexForKind(entry.kind),
         nowIso: now
       });
 
@@ -3234,6 +3460,7 @@ export class StudyDeskHomeService {
         }
 
         const restoreTaskId = chosenTask?.id ?? existing.task_id;
+        const nextRestoreProjectId = projectSpecified ? projectId : existing.project_id;
         const restorePackId = chosenTask?.packId ?? existing.pack_id;
         const restoreDueDate =
           entry.dueDate !== undefined
@@ -3249,7 +3476,7 @@ export class StudyDeskHomeService {
            WHERE id = ?`
         ).run(
           entry.explicitTitle ? entry.title || existing.title : existing.title,
-          projectId,
+          nextRestoreProjectId,
           sourceUrl,
           localPath,
           vaultRelPath,
@@ -3392,6 +3619,21 @@ export class StudyDeskHomeService {
     return toDeskItemRow(row);
   }
 
+  private findOpenableItem(itemId: unknown): DeskItemRow | DeskErrorResult {
+    const checked = validateId(itemId, '条目 ID');
+    if (!checked.ok) return errorResult('INVALID_INPUT', checked.error);
+    const row = this.database()
+      .prepare(
+        `SELECT * FROM study_desk_items
+         WHERE id = ?
+           AND (hidden = 0 OR (hidden = 1 AND distilled_at IS NOT NULL AND claim_id = 'credential'))
+         LIMIT 1`
+      )
+      .get(checked.value) as Row | undefined;
+    if (!row) return errorResult('ITEM_NOT_FOUND', '条目不存在或已从案头移除');
+    return toDeskItemRow(row);
+  }
+
   resolveOpenSource(itemId: unknown): DeskOpenSourceResolution {
     try {
       const row = this.findVisibleItem(itemId);
@@ -3436,7 +3678,7 @@ export class StudyDeskHomeService {
 
   resolveOpenNote(itemId: unknown): DeskOpenNoteResolution {
     try {
-      const row = this.findVisibleItem(itemId);
+      const row = this.findOpenableItem(itemId);
       if ('ok' in row) return row;
       if (row.kind === 'todo') return errorResult('NO_NOTE', 'Todo 条目没有成品笔记');
       const db = this.database();

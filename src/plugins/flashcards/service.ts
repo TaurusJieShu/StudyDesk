@@ -9,6 +9,7 @@ import {
   type FlashcardRecord,
   type FlashcardReviewLog,
   type FlashcardsSummary,
+  type FsrsIntervalPreview,
   type ListDueCardsOptions,
   type ParsedFlashcard,
   type SubmitReviewInput,
@@ -393,6 +394,12 @@ export class FlashcardsService {
 
   getSummary(): FlashcardsSummary {
     return this.db().getSummary(this.now().toISOString());
+  }
+
+  /** FSRS preview for one persisted card, without mutating scheduling state. */
+  previewCard(cardId: string): FsrsIntervalPreview[] | null {
+    const card = this.db().getCard(cardId);
+    return card ? previewIntervals(card, this.now()) : null;
   }
 
   listDecks(): FlashcardDeckSummary[] {

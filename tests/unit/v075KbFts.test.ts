@@ -289,7 +289,8 @@ describe('v0.7.5 kb_chunks_fts lifecycle', () => {
       INSERT INTO kb_chunks (id, kind, title, content, source_path, content_hash, updated_at)
       VALUES
         ('legacy-1', 'vault_note', '旧笔记', '旧笔记正文：反向传播与链式法则。', 'notes/legacy-1.md', 'hash-1', '2026-12-24T00:00:00.000Z'),
-        ('legacy-2', 'vault_note', '无关笔记', '这份笔记只讲红黑树。', 'notes/legacy-2.md', 'hash-2', '2026-12-24T00:00:00.000Z');
+        ('legacy-2', 'vault_note', '无关笔记', '这份笔记只讲红黑树。', 'notes/legacy-2.md', 'hash-2', '2026-12-24T00:00:00.000Z'),
+        ('legacy-lesson', 'lesson_note', '课程笔记', '课程正文：反向传播与链式法则。', 'lesson-note://legacy-lesson', 'hash-3', '2026-12-24T00:00:00.000Z');
     `);
     legacy.close();
 
@@ -298,17 +299,21 @@ describe('v0.7.5 kb_chunks_fts lifecycle', () => {
     try {
       const status = migrated.getStatus(KEYWORD_CONFIG);
       expect(status.ftsEnabled).toBe(true);
-      expect(status.chunkCount).toBe(2);
+      expect(status.chunkCount).toBe(3);
+      expect(migrated.hasLegacyUnscopedVaultNotes()).toBe(true);
       const audit = inspectDb(legacyPath, (db) => ({
         rows: Number(
           (db.prepare('SELECT COUNT(*) AS n FROM kb_chunks_fts').get() as { n: number }).n
         ),
         inSync: kbFtsIndexInSync(db)
       }));
-      expect(audit).toEqual({ rows: 2, inSync: true });
+      expect(audit).toEqual({ rows: 3, inSync: true });
 
+      // R2 #01 fail-closed: legacy unscoped vault_note rows stay hidden until reindexed.
       const hit = await migrated.search('反向传播', 5, KEYWORD_CONFIG);
       expect(hit.hits).toHaveLength(1);
+      expect(hit.hits[0]?.id).toBe('legacy-lesson');
+      expect(hit.hits[0]?.kind).toBe('lesson_note');
       expect(hit.hits[0]?.snippet).toContain('反向传播');
       expect(hit.hits[0]?.matchedTerms).toContain('反向传播');
     } finally {
@@ -317,7 +322,7 @@ describe('v0.7.5 kb_chunks_fts lifecycle', () => {
 
     // A missing FTS row is detected and repaired at the next startup.
     inspectDb(legacyPath, (db) => {
-      db.prepare('DELETE FROM kb_chunks_fts WHERE chunk_id = ?').run('legacy-1');
+      db.prepare('DELETE FROM kb_chunks_fts WHERE chunk_id = ?').run('legacy-lesson');
     });
     const reopened = new KbStore(legacyPath);
     reopened.init();
@@ -326,6 +331,7 @@ describe('v0.7.5 kb_chunks_fts lifecycle', () => {
       expect(inspectDb(legacyPath, (db) => kbFtsIndexInSync(db))).toBe(true);
       const hit = await reopened.search('反向传播', 5, KEYWORD_CONFIG);
       expect(hit.hits).toHaveLength(1);
+      expect(hit.hits[0]?.id).toBe('legacy-lesson');
     } finally {
       reopened.close();
     }

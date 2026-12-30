@@ -11,6 +11,7 @@ import { StudyStore } from '../../src/entities/store/studyStore';
 import {
   callTest,
   launchApp,
+  openVaultSaveFromCompanion,
   readStoredCards,
   REPO_ROOT,
   snapshot,
@@ -821,7 +822,7 @@ describe('v0.7.5 可观察 UX 静默 E2E：待蒸馏素材观察 / Chrome 配对
       )?.revision;
       if (typeof revisionBeforeVault !== 'number') throw new Error('lesson note revision missing');
 
-      await page.getByTestId('btn-save-md-vault').click();
+      await openVaultSaveFromCompanion(page);
       await expect(page.locator('.vault-save-inline')).toBeVisible({ timeout: 10_000 });
       await page.getByTestId('vault-save-subject').fill('数据结构');
       await page.getByTestId('vault-save-course').fill('二叉树基础');

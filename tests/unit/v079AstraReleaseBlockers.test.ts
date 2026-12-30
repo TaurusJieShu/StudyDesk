@@ -367,8 +367,8 @@ describe('v0.7.9 Vault publish lock live-run authority', () => {
 });
 
 describe('v0.7.9 release guardrails', () => {
-  it('pins package.json to the v0.7.9 release version', () => {
-    expect(JSON.parse(fs.readFileSync('package.json', 'utf8')).version).toBe('0.7.9');
+  it('pins package.json to the current release version', () => {
+    expect(JSON.parse(fs.readFileSync('package.json', 'utf8')).version).toBe('0.7.10');
   });
 
   it('does not reintroduce automatic conflict-resend code', () => {

@@ -4,6 +4,60 @@ All notable changes to StudyDesk (学习台) are recorded in this file. The
 project follows [Semantic Versioning](https://semver.org/) for its release
 versions.
 
+## [0.7.10] — 2026-12-31
+
+StudyDesk v0.7.10 completes the single-video automated distillation MCP loop
+(closing [#23](https://github.com/TaurusJieShu/StudyDesk/issues/23)), slims the
+learning-stage right sidebar with a new Finished Notes tab, guarantees note
+screenshot insertion with dual-focus shortcuts, restores 1× playback speed
+before offline ASR, and hardens security, privacy, and stability across the
+whole workbench.
+
+### Single-video distillation MCP loop (#23)
+
+- Added six core MCP tools (`get_app_status`, `start_video_distill`,
+  `get_task`, `retry_task`, `cancel_task`, `read_note`), expanding the surface
+  to **52 core tools** (54 when local useful-frame sample collection is enabled).
+- Covers URL submission, task progress polling, checkpoint/failure retries,
+  cancellation, and safe note reading end to end.
+- `scripts/mcp.mjs --check` verifies live backend capabilities in real mode
+  while keeping offline `--demo --check` registration verification intact.
+
+### Learning stage and companion notes
+
+- Slimmed the learning-stage right sidebar to **Companion | Finished |
+  Excerpts** (伴看｜成品｜摘录).
+- Added the Finished Notes tab to read previously distilled Markdown notes
+  alongside the video, matching lessons and Bilibili parts precisely, with
+  timestamp jump links, image lightbox preview, and multi-note switching.
+- Fixed screenshot capture dropping cards without inserting them into companion
+  notes; added fixed-width direct-insert buttons in the companion bar and
+  dual-focus shortcuts (`⌘⇧S` / `Ctrl+Shift+S` to insert directly, `⌘⌥S` /
+  `Ctrl+Alt+S` to crop and insert), bringing the shortcut reference to 36
+  commands with zero conflicts.
+
+### Offline ASR and distillation reliability
+
+- Restored 2×/3× speed-recorded audio (including constant-speed single
+  extension segments) to 1× via `ffmpeg` `atempo` prior to offline ASR.
+- Fixed exit audio-tail persistence, cross-checkpoint deduplication, and manual
+  frame-mark protection.
+
+### Security, privacy, and stability
+
+- Strictly isolated knowledge bases across upgrades and vault switches, with
+  immediate embedding stop support.
+- Redacted URL query parameters, OAuth `#access_token` fragments, logs, course
+  titles, and Windows paths.
+- Prevented duplicate main windows on cold start and added durable offline audio
+  transaction persistence with restart catch-up/merge in the Chrome MV3
+  extension.
+- Hardened PDF/PPT keyboard paging draft safety and zoom anchor math, mistake
+  practice V3 blackboard concurrency/overwrite safety/flush-on-leave/resume
+  question restoration, flashcard deck switching isolation and incremental sync,
+  editor click-column mapping, trailing `【series】` pool grouping, and
+  thumbnail cache budget cleanup.
+
 ## [0.7.9] — 2026-12-30
 
 StudyDesk v0.7.9 is the first public release with verified macOS and Windows

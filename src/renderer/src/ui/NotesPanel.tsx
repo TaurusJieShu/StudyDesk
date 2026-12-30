@@ -25,7 +25,8 @@ import type {
   NotesExportResponse,
   PromoteManualSessionInput,
   SaveLessonNoteInput,
-  SaveLessonNoteToVaultInput
+  SaveLessonNoteToVaultInput,
+  VaultNoteReadResult
 } from '../../../shared/ipc';
 import type { ModuleSurfaceMode } from '../../../shared/modules';
 import type { OrganizeResult } from '../../../shared/organize';
@@ -41,10 +42,15 @@ import { CardItem } from './CardItem';
 import { EmptyState } from './EmptyState';
 import {
   BookVaultIcon,
+  CaptureFrameIcon,
   ClockIcon,
   CrosshairIcon,
+  CodeIcon,
+  AudioRecActiveIcon,
   DistillQueueIcon,
   ExpandIcon,
+  ImagePlusIcon,
+  MoreIcon,
   PopoutIcon,
   SplitPaneIcon,
   TrashIcon,
@@ -68,6 +74,18 @@ import {
 } from './LiveMarkdownEditor';
 import { StableActionButton } from './StableActionButton';
 import { getCurrentPlaybackTimeSeconds } from '../features/studyDesk/playbackClockStore';
+import type { PendingNoteInsertEntry } from '../features/studyDesk/useStudyDesk';
+import {
+  companionLessonTitle,
+  resolveDefaultNotesTab,
+  type NotesPaneTab
+} from '../features/studyDesk/distilledNoteMatching';
+import {
+  DistilledNoteReaderPane,
+  resolveDeskBridge,
+  resolveNotesDotVisible,
+  useDistilledNoteMatch
+} from './DistilledNoteReaderPane';
 import {
   DRAFT_RECOVERY_PREFIX,
   allocateClientSaveSeq,
@@ -91,8 +109,8 @@ import {
   type LessonNoteEditEpoch
 } from './lessonNoteSaveQueue';
 import '../styles/live-markdown.css';
+import '../styles/distilled-reader.css';
 
-type NotesViewMode = 'notes' | 'cards';
 type NotesModalKind = 'recent' | 'vault' | 'afterclass';
 
 function NotesModal({
@@ -185,8 +203,17 @@ interface NotesPanelProps {
   cardsState: CardsUiState;
   surfaceMode: ModuleSurfaceMode;
   layoutOrientation?: 'horizontal' | 'vertical';
-  focusRequest: { cardId: string; nonce: number } | null;
+  focusRequest: {
+    cardId: string;
+    nonce: number;
+    autoInsertNote?: boolean;
+    courseUrl?: string;
+    anchor?: string;
+  } | null;
+  pendingNoteInserts?: ReadonlyArray<PendingNoteInsertEntry>;
+  onConsumePendingNoteInsert?: (target: { lessonKey: string; cardId: string }) => void;
   onStartSelection: () => void;
+  onCaptureVideoFrame?: () => Promise<boolean> | boolean | void;
   onRequestAudio: () => void | Promise<boolean | void>;
   onDraft: (cardId: string, value: string) => void;
   onSaveNote: (cardId: string, note: string) => void;
@@ -210,6 +237,8 @@ interface NotesPanelProps {
   onSyncLessonNoteRefs?: (payload: LessonNoteSyncRefsPayload) => Promise<boolean>;
   onSaveLessonNoteToVault: (input: SaveLessonNoteToVaultInput) => Promise<LessonNoteActionResult>;
   onListLessonNotes?: (day?: string) => Promise<LessonNoteRecord[]>;
+  onReadVaultNote?: (relPath: string) => Promise<VaultNoteReadResult>;
+  onOpenVaultNote?: (relPath: string) => void;
   onOpenCourse?: (url: string) => Promise<boolean>;
   onNavigateTasks?: () => void;
   onRetryCardTranscribe?: (cardId: string) => Promise<void>;
@@ -282,21 +311,235 @@ export function notesEditorRecoveryLock(input: {
   );
 }
 
+export const NOTES_COMPANION_TAB_ID = 'notes-mode-notes';
+export const NOTES_DISTILLED_TAB_ID = 'notes-mode-distilled';
+export const NOTES_EXCERPTS_TAB_ID = 'notes-mode-cards';
+
 /**
  * Dual-Track Foreground Notes Workspace:
  * - Strictly hides background auto-distill frames (`card.track === 'distill'`), so the
  *   foreground stays serene for Markdown writing and intentional manual captures (`S` / `A`).
  * - Per-lesson Markdown note is strictly scoped to `canonicalizeLessonUrl(course.url)`
  *   and auto-saved to private store (automatically fed into the lesson's VPM pack), with
- *   optional 1-click "存入 Vault".
+ *   optional 1-click "存入 Vault" in the bottom status row.
  */
+export interface CaptureSeenState {
+  ready: boolean;
+  cardsDay: string;
+  ids: Set<string>;
+}
+
+/**
+ * Advances the fallback `cards` diff tracker without swallowing the first
+ * fresh manual capture arriving after an empty cold start or day rollover.
+ */
+export function advanceCaptureSeenState(input: {
+  seen: CaptureSeenState;
+  cards: ReadonlyArray<CardDto>;
+  cardsDay: string;
+  captureDay: string;
+}): {
+  nextSeen: CaptureSeenState;
+  newCards: CardDto[];
+  canCaptureToday: boolean;
+} {
+  const { seen, cards, cardsDay, captureDay } = input;
+  const canCaptureToday = !cardsDay || !captureDay || cardsDay === captureDay;
+  if (!seen.ready || (seen.cardsDay && seen.cardsDay !== cardsDay)) {
+    // Cold start or browse-day switch only establishes the baseline `seen.ids`
+    // for that day's snapshot. Cross-day fresh captures arrive explicitly via
+    // `pendingNoteInserts`; same-day fallback diffs only run when prevDay === nextDay.
+    return {
+      nextSeen: {
+        ready: true,
+        cardsDay,
+        ids: new Set(cards.map((card) => card.id))
+      },
+      newCards: [],
+      canCaptureToday
+    };
+  }
+  const nextIds = new Set(seen.ids);
+  const nextSeen: CaptureSeenState = {
+    ready: true,
+    cardsDay,
+    ids: nextIds
+  };
+  const newCards: CardDto[] = [];
+  for (const card of cards) {
+    if (nextIds.has(card.id)) continue;
+    nextIds.add(card.id);
+    if (canCaptureToday) newCards.push(card);
+  }
+  return { nextSeen, newCards, canCaptureToday };
+}
+
+export interface PendingAutoCaptureEntry {
+  lessonKey: string;
+  day: string;
+  cardId: string;
+  card: CardDto;
+}
+
+export interface CaptureDrainPlan {
+  consumeExplicit: Array<{ lessonKey: string; cardId: string }>;
+  alreadyReferencedIds: string[];
+  fetchCardIds: string[];
+  remainingFallback: PendingAutoCaptureEntry[];
+  toInsert: CardDto[];
+  explicitByCardId: Map<string, PendingNoteInsertEntry>;
+  readOnlyNotifyCards: CardDto[];
+}
+
+/**
+ * Pure drain planner shared by `NotesPanel` and unit tests:
+ * - Preserves queue order for explicit entries and never consumes entries for other lessons.
+ * - Immediately marks already-inserted / already-referenced / ineligible entries consumed.
+ * - On `recoveryLocked` (readOnly recovery draft), blocks writes, emits one-shot toast
+ *   targets, and consumes matching explicit entries so remounting never replays them.
+ */
+export function planPendingCaptureDrain(input: {
+  explicitEntries: ReadonlyArray<PendingNoteInsertEntry>;
+  fallbackEntries: ReadonlyArray<PendingAutoCaptureEntry>;
+  cards: ReadonlyArray<CardDto>;
+  extraCards: ReadonlyMap<string, CardDto>;
+  currentLessonKey: string;
+  currentCourseUrl: string;
+  cardsDay: string;
+  canCaptureToday: boolean;
+  currentMarkdown: string;
+  insertedCardIds: ReadonlySet<string>;
+  recoveryLocked: boolean;
+  notifiedReadOnlyIds: ReadonlySet<string>;
+}): CaptureDrainPlan {
+  const {
+    explicitEntries,
+    fallbackEntries,
+    cards,
+    extraCards,
+    currentLessonKey,
+    currentCourseUrl,
+    cardsDay,
+    canCaptureToday,
+    currentMarkdown,
+    insertedCardIds,
+    recoveryLocked,
+    notifiedReadOnlyIds
+  } = input;
+
+  const consumeExplicit: Array<{ lessonKey: string; cardId: string }> = [];
+  const alreadyReferencedIds: string[] = [];
+  const fetchCardIds: string[] = [];
+  const explicitByCardId = new Map<string, PendingNoteInsertEntry>();
+  const toInsertById = new Map<string, CardDto>();
+
+  // 1. Drain explicit insert queue first (never gated on `cardsDay === captureDay`).
+  for (const entry of explicitEntries) {
+    if (entry.lessonKey && entry.lessonKey !== currentLessonKey) {
+      continue;
+    }
+    if (insertedCardIds.has(entry.cardId)) {
+      consumeExplicit.push({ lessonKey: entry.lessonKey, cardId: entry.cardId });
+      continue;
+    }
+    if (markdownReferencesCard(currentMarkdown, entry.cardId)) {
+      alreadyReferencedIds.push(entry.cardId);
+      consumeExplicit.push({ lessonKey: entry.lessonKey, cardId: entry.cardId });
+      continue;
+    }
+    const resolvedCard =
+      cards.find((item) => item.id === entry.cardId) ?? extraCards.get(entry.cardId) ?? null;
+    if (!resolvedCard) {
+      fetchCardIds.push(entry.cardId);
+      continue;
+    }
+    if (!isEligibleAutoInsertCaptureCard(resolvedCard, currentCourseUrl)) {
+      consumeExplicit.push({ lessonKey: entry.lessonKey, cardId: entry.cardId });
+      continue;
+    }
+    explicitByCardId.set(entry.cardId, entry);
+    toInsertById.set(entry.cardId, resolvedCard);
+  }
+
+  // 2. Drain same-day fallback `cards` diff queue.
+  const remainingFallback: PendingAutoCaptureEntry[] = [];
+  for (const entry of fallbackEntries) {
+    if (!canCaptureToday || entry.lessonKey !== currentLessonKey || entry.day !== cardsDay) {
+      continue;
+    }
+    if (insertedCardIds.has(entry.cardId)) continue;
+    if (markdownReferencesCard(currentMarkdown, entry.cardId)) {
+      alreadyReferencedIds.push(entry.cardId);
+      continue;
+    }
+    if (!isEligibleAutoInsertCaptureCard(entry.card, currentCourseUrl)) continue;
+    if (!toInsertById.has(entry.cardId)) toInsertById.set(entry.cardId, entry.card);
+  }
+
+  const candidateCards = [...toInsertById.values()];
+  if (recoveryLocked && candidateCards.length > 0) {
+    const readOnlyNotifyCards: CardDto[] = [];
+    for (const card of candidateCards) {
+      const explicitEntry = explicitByCardId.get(card.id);
+      if (explicitEntry) {
+        consumeExplicit.push({ lessonKey: explicitEntry.lessonKey, cardId: explicitEntry.cardId });
+      }
+      if (!notifiedReadOnlyIds.has(card.id)) {
+        readOnlyNotifyCards.push(card);
+      }
+    }
+    return {
+      consumeExplicit,
+      alreadyReferencedIds,
+      fetchCardIds,
+      remainingFallback,
+      toInsert: [],
+      explicitByCardId,
+      readOnlyNotifyCards
+    };
+  }
+
+  return {
+    consumeExplicit,
+    alreadyReferencedIds,
+    fetchCardIds,
+    remainingFallback,
+    toInsert: candidateCards,
+    explicitByCardId,
+    readOnlyNotifyCards: []
+  };
+}
+
+export function formatCaptureInsertedToast(input: {
+  confirmed: ReadonlyArray<Pick<CardDto, 'anchor' | 'anchorSeconds'>>;
+  viewMode: NotesPaneTab;
+}): string {
+  const firstAnchor =
+    input.confirmed[0]?.anchor || formatAnchor(input.confirmed[0]?.anchorSeconds ?? 0);
+  if (input.viewMode === 'notes') {
+    return input.confirmed.length === 1
+      ? `已插帧 · ${firstAnchor}`
+      : `已插帧 · ${input.confirmed.length} 张截图`;
+  }
+  return input.confirmed.length === 1
+    ? `已插帧入伴看 · ${firstAnchor}`
+    : `已插帧入伴看 · ${input.confirmed.length} 张截图`;
+}
+
+export function formatCaptureReadOnlyToast(anchor: string): string {
+  return `已落卡 · ${anchor}（当前有待处理的恢复草稿，处理后可插图）`;
+}
+
 export function NotesPanel({
   state,
   cardsState,
   surfaceMode,
   layoutOrientation = 'horizontal',
   focusRequest,
+  pendingNoteInserts,
+  onConsumePendingNoteInsert,
   onStartSelection,
+  onCaptureVideoFrame,
   onRequestAudio,
   onDraft,
   onSaveNote,
@@ -323,6 +566,8 @@ export function NotesPanel({
       : Promise.resolve(false),
   onSaveLessonNoteToVault,
   onListLessonNotes,
+  onReadVaultNote,
+  onOpenVaultNote,
   onOpenCourse,
   onNavigateTasks,
   onRetryCardTranscribe
@@ -333,15 +578,18 @@ export function NotesPanel({
   const insertedCardIdsRef = useRef<Set<string>>(new Set());
   const inlineInsertBusyRef = useRef(false);
   const recoveryRestoreRef = useRef(false);
-  const pendingAutoCapturesRef = useRef<
-    Array<{ lessonKey: string; day: string; cardId: string; card: CardDto }>
-  >([]);
+  const pendingAutoCapturesRef = useRef<PendingAutoCaptureEntry[]>([]);
+  const explicitInsertQueueRef = useRef<Map<string, PendingNoteInsertEntry>>(new Map());
+  const pendingCardFetchRef = useRef<Set<string>>(new Set());
+  const notifiedReadOnlyIdsRef = useRef<Set<string>>(new Set());
+  const lastProcessedFocusNonceRef = useRef<number>(0);
   const [captureQueueTick, setCaptureQueueTick] = useState(0);
-  const captureSeenRef = useRef<{
-    ready: boolean;
-    cardsDay: string;
-    ids: Set<string>;
-  }>({ ready: false, cardsDay: '', ids: new Set() });
+  const captureSeenRef = useRef<CaptureSeenState>({
+    ready: false,
+    cardsDay: '',
+    ids: new Set()
+  });
+  const [captureFrameBusy, setCaptureFrameBusy] = useState(false);
 
   // Foreground shows ONLY manual captures (never background auto-distill spam!)
   const manualCards = useMemo(
@@ -350,7 +598,19 @@ export function NotesPanel({
   );
 
   const previousCountRef = useRef(manualCards.length);
-  const [viewMode, setViewMode] = useState<NotesViewMode>('notes');
+  const [viewMode, setViewMode] = useState<NotesPaneTab>('notes');
+  const manualTabByLessonRef = useRef<Map<string, NotesPaneTab>>(new Map());
+  const autoDefaultLessonRef = useRef<string | null>(null);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [moreMenuPos, setMoreMenuPos] = useState<{ top: number; left: number } | null>(null);
+  const moreTriggerRef = useRef<HTMLButtonElement>(null);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
+  const recentLoadedRef = useRef(false);
+  const [manualDistilledSelection, setManualDistilledSelection] = useState<{
+    lessonKey: string;
+    relPath: string;
+  } | null>(null);
+  const [autoDistilledRelPath, setAutoDistilledRelPath] = useState<string | null>(null);
   const [sourceMode, setSourceMode] = useState(false);
   const [markdown, setMarkdown] = useState('');
   const [markdownOwnerKey, setMarkdownOwnerKey] = useState<string>(
@@ -407,10 +667,19 @@ export function NotesPanel({
     const base = noteShortcutLabels();
     const saveLabel = formatShortcutLabel(effectiveShortcuts['notes.saveNote']) || '未分配';
     const tsLabel = formatShortcutLabel(effectiveShortcuts['notes.insertTimestamp']) || '未分配';
+    const captureFrameLabel =
+      formatShortcutLabel(effectiveShortcuts['notes.captureVideoFrame']) || '未分配';
+    const selectCaptureLabel =
+      formatShortcutLabel(effectiveShortcuts['notes.selectCaptureFrame']) || '未分配';
+    const legacyCaptureLabel =
+      formatShortcutLabel(effectiveShortcuts['workbench.captureFrame']) || 'S';
     return {
       ...base,
       save: saveLabel,
       insertTimestamp: tsLabel,
+      captureVideoFrame: captureFrameLabel,
+      selectCaptureFrame: selectCaptureLabel,
+      legacyCaptureFrame: legacyCaptureLabel,
       placeholder: `随手记（${tsLabel} 插时刻 · ${base.pasteImage} 贴图${saveLabel !== '未分配' ? ` · ${saveLabel} 保存` : ''}）`
     };
   }, [effectiveShortcuts]);
@@ -670,9 +939,22 @@ export function NotesPanel({
       setRecoveryDraft(null);
       setFailedImageInsert(null);
       insertedCardIdsRef.current = new Set();
+      notifiedReadOnlyIdsRef.current = new Set();
+      pendingCardFetchRef.current = new Set();
       pendingAutoCapturesRef.current = pendingAutoCapturesRef.current.filter(
         (item) => item.lessonKey === currentLessonKey
       );
+      if (pendingNoteInserts === undefined) {
+        for (const [id, entry] of explicitInsertQueueRef.current) {
+          if (entry.lessonKey && entry.lessonKey !== currentLessonKey) {
+            // Preserve entries scoped to other lessons for when the user returns.
+            continue;
+          }
+          if (!entry.lessonKey) {
+            explicitInsertQueueRef.current.delete(id);
+          }
+        }
+      }
     }
 
     lastLessonKeyRef.current = currentLessonKey;
@@ -754,7 +1036,6 @@ export function NotesPanel({
         loadingLessonRef.current.epoch === loadEpoch
           ? loadingLessonRef.current
           : null;
-      loadingLessonRef.current = null;
       const dbMd = record?.markdown ?? '';
       const loadedRev = record?.revision ?? 0;
       const loadedEpoch = saveQueue.createEpoch(loadKey, loadedRev);
@@ -775,13 +1056,6 @@ export function NotesPanel({
           recoveryMarkdown: recoveredBeforeRead?.markdown ?? '',
           userMarkdown: stagedMd
         });
-        editorRef.current?.rebaseHistory(dbMd, mergedMd);
-        setMarkdown(mergedMd);
-        setMarkdownOwnerKey(loadKey);
-        rememberInsertedCardRefs(mergedMd);
-        setSavedVaultPath(record?.vaultRelPath ?? null);
-        setDraftConflict(null);
-        setRecoveryDraft(null);
         const mergeSeq = allocateClientSaveSeq();
         dirtyMarkdownRef.current = {
           dirty: true,
@@ -791,6 +1065,14 @@ export function NotesPanel({
           seq: mergeSeq,
           epoch: loadedEpoch
         };
+        loadingLessonRef.current = null;
+        editorRef.current?.rebaseHistory(dbMd, mergedMd);
+        setMarkdown(mergedMd);
+        setMarkdownOwnerKey(loadKey);
+        rememberInsertedCardRefs(mergedMd);
+        setSavedVaultPath(record?.vaultRelPath ?? null);
+        setDraftConflict(null);
+        setRecoveryDraft(null);
         const label =
           record?.courseTitle ||
           formatLessonLabel(currentCourseTitleRef.current, activeUrl) ||
@@ -819,6 +1101,8 @@ export function NotesPanel({
 
       // Never clobber local typing if the user already modified an already-loaded note.
       if (dirtyMarkdownRef.current.dirty && dirtyMarkdownRef.current.lessonKey === loadKey) {
+        loadingLessonRef.current = null;
+        setCaptureQueueTick((tick) => tick + 1);
         return;
       }
       // Astra #02-11①: read the crash recovery copy BEFORE publishing the DB
@@ -831,6 +1115,18 @@ export function NotesPanel({
       if (hasDistinctRecovery && recovered) {
         // Lock editing until the user explicitly restores or discards the
         // recovery copy; never let a keystroke silently replace it.
+        // Assign `dirtyMarkdownRef` BEFORE clearing `loadingLessonRef` or calling
+        // setState so any synchronous effect flush sees the real DB revision/epoch.
+        const recoverySyncSeq = allocateClientSaveSeq();
+        dirtyMarkdownRef.current = {
+          dirty: false,
+          value: dbMd,
+          lessonKey: loadKey,
+          revision: loadedRev,
+          seq: recoverySyncSeq,
+          epoch: loadedEpoch
+        };
+        loadingLessonRef.current = null;
         setRecoveryDraft(recovered);
         setMarkdown(dbMd);
         setMarkdownOwnerKey(loadKey);
@@ -838,31 +1134,16 @@ export function NotesPanel({
         setSavedVaultPath(record?.vaultRelPath ?? null);
         setSaveStatus('saved');
         setDraftConflict(null);
-        dirtyMarkdownRef.current = {
-          dirty: false,
-          value: dbMd,
-          lessonKey: loadKey,
-          revision: loadedRev,
-          seq: allocateClientSaveSeq(),
-          epoch: loadedEpoch
-        };
         const protectedText = `${dbMd}\n${recovered.markdown}`;
         syncLessonNoteRefsNow(
           loadKey,
-          dirtyMarkdownRef.current.seq,
+          recoverySyncSeq,
           protectedText,
           record?.courseTitle || currentCourseTitleRef.current
         );
         setCaptureQueueTick((tick) => tick + 1);
         return;
       }
-      editorRef.current?.rebaseHistory(dbMd, dbMd);
-      setMarkdown(dbMd);
-      setMarkdownOwnerKey(loadKey);
-      rememberInsertedCardRefs(dbMd);
-      setSavedVaultPath(record?.vaultRelPath ?? null);
-      setSaveStatus(dbMd ? 'saved' : 'idle');
-      setDraftConflict(null);
       const loadSyncSeq = allocateClientSaveSeq();
       dirtyMarkdownRef.current = {
         dirty: false,
@@ -873,6 +1154,14 @@ export function NotesPanel({
         seq: loadSyncSeq,
         epoch: loadedEpoch
       };
+      loadingLessonRef.current = null;
+      editorRef.current?.rebaseHistory(dbMd, dbMd);
+      setMarkdown(dbMd);
+      setMarkdownOwnerKey(loadKey);
+      rememberInsertedCardRefs(dbMd);
+      setSavedVaultPath(record?.vaultRelPath ?? null);
+      setSaveStatus(dbMd ? 'saved' : 'idle');
+      setDraftConflict(null);
       // P0-2 / Astra R9: include citations from any unpersisted recovery copy so a reload
       // never drops protection for a card that only exists in the recovery draft yet.
       const protectedText = dbMd;
@@ -1303,7 +1592,10 @@ export function NotesPanel({
     };
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
-      if ((window as unknown as { __studydeskShortcutCapture?: boolean }).__studydeskShortcutCapture) return;
+      if (
+        (window as unknown as { __studydeskShortcutCapture?: boolean }).__studydeskShortcutCapture
+      )
+        return;
       if (event.target instanceof Element && event.target.closest('.vault-module')) return;
       const bindings = effectiveShortcutsRef.current;
       const command = resolveNoteEditorShortcutCommand(
@@ -1387,6 +1679,11 @@ export function NotesPanel({
         setRecentNotes(list.filter((item) => item.markdown.trim().length > 0).slice(0, 12));
       })
       .finally(() => setLoadingRecent(false));
+  };
+
+  const openRecentNotesFromMenu = (): void => {
+    setMoreMenuOpen(false);
+    handleToggleRecentNotes();
   };
 
   const handleJumpRecentNote = (note: LessonNoteRecord): void => {
@@ -1574,9 +1871,7 @@ export function NotesPanel({
     const targetCourseTitle = originOverride?.courseTitle ?? currentCourseTitle;
     const targetLessonKey = originOverride?.lessonKey ?? currentLessonKey;
     const targetDocEpoch = originOverride?.docEpoch ?? docEpochRef.current;
-    const anchorSeconds =
-      originOverride?.anchorSeconds ??
-      readCurrentSeconds();
+    const anchorSeconds = originOverride?.anchorSeconds ?? readCurrentSeconds();
     if (!targetCourseUrl || !targetLessonKey) {
       onToast('error', '先打开一个媒体页，再把图片内嵌进伴看笔记');
       return false;
@@ -1741,44 +2036,57 @@ export function NotesPanel({
   };
 
   const captureDay = state?.captureDay || state?.day || '';
+  const viewModeRef = useRef<NotesPaneTab>(viewMode);
+  viewModeRef.current = viewMode;
 
-  // Item #244 / Astra R1/R2 P1-8: track seen card IDs globally across lesson
-  // switches so a fresh S-capture arriving on the exact same render as A->B is
-  // never swallowed, queue ALL newly arrived manual S-capture cards keyed by
-  // (lessonKey, day, cardId), and dequeue ONLY after verifying the card ref is
-  // actually present in Markdown.
+  const controllerQueueManaged = pendingNoteInserts !== undefined;
+
+  // Legacy fallback: when rendered without the controller-managed queue,
+  // accept explicit `autoInsertNote: true` payloads via `focusRequest`.
+  useEffect(() => {
+    if (controllerQueueManaged) return;
+    if (!focusRequest || focusRequest.autoInsertNote !== true) return;
+    if (!focusRequest.cardId || focusRequest.nonce === lastProcessedFocusNonceRef.current) return;
+    lastProcessedFocusNonceRef.current = focusRequest.nonce;
+    if (insertedCardIdsRef.current.has(focusRequest.cardId)) return;
+    const targetLessonKey =
+      canonicalizeLessonUrl(focusRequest.courseUrl ?? '') || currentLessonKey;
+    const existing = explicitInsertQueueRef.current.get(focusRequest.cardId);
+    if (existing && existing.lessonKey === targetLessonKey) return;
+    explicitInsertQueueRef.current.set(focusRequest.cardId, {
+      cardId: focusRequest.cardId,
+      lessonKey: targetLessonKey,
+      nonce: focusRequest.nonce,
+      ...(focusRequest.courseUrl ? { courseUrl: focusRequest.courseUrl } : {}),
+      ...(focusRequest.anchor ? { anchor: focusRequest.anchor } : {})
+    });
+    setCaptureQueueTick((value) => value + 1);
+  }, [controllerQueueManaged, currentLessonKey, focusRequest]);
+
+  // Item #244 / Item 318: merge explicit capture queue (primary, controller-owned)
+  // with the same-day `cards` diff fallback queue, enforce strict idempotency,
+  // consume handled entries explicitly, and surface readOnly recovery refusal once.
   useEffect(() => {
     const cards = cardsState.cards;
     const cardsDay = cardsState.day || '';
-    const seen = captureSeenRef.current;
-    if (!seen.ready) {
-      // Wait until the first cards payload / snapshot establishes the day's card list,
-      // so pre-existing cards are seeded and never mistaken for a fresh S capture.
-      if (!cardsDay && cards.length === 0) return;
-      captureSeenRef.current = {
-        ready: true,
-        cardsDay,
-        ids: new Set(cards.map((card) => card.id))
-      };
-      return;
-    }
+    const prevCardsDay = captureSeenRef.current.cardsDay;
+    const seenResult = advanceCaptureSeenState({
+      seen: captureSeenRef.current,
+      cards,
+      cardsDay,
+      captureDay
+    });
+    captureSeenRef.current = seenResult.nextSeen;
 
-    const canCaptureToday = !cardsDay || !captureDay || cardsDay === captureDay;
-    if (seen.cardsDay !== cardsDay) {
-      seen.cardsDay = cardsDay;
+    const canCaptureToday = seenResult.canCaptureToday;
+    if (prevCardsDay !== cardsDay) {
       pendingAutoCapturesRef.current = pendingAutoCapturesRef.current.filter(
         (item) => item.lessonKey === currentLessonKey && item.day === cardsDay
       );
-      if (!canCaptureToday) {
-        for (const card of cards) seen.ids.add(card.id);
-        return;
-      }
     }
 
     const queuedIds = new Set(pendingAutoCapturesRef.current.map((item) => item.cardId));
-    for (const card of cards) {
-      if (seen.ids.has(card.id)) continue;
-      seen.ids.add(card.id);
+    for (const card of seenResult.newCards) {
       if (!canCaptureToday || !currentCourseUrl || !currentLessonKey) continue;
       if (insertedCardIdsRef.current.has(card.id) || queuedIds.has(card.id)) continue;
       if (!isEligibleAutoInsertCaptureCard(card, currentCourseUrl)) continue;
@@ -1791,37 +2099,108 @@ export function NotesPanel({
       queuedIds.add(card.id);
     }
 
-    // Hold queued S captures while a paste/toolbar inline image upload is in flight;
-    // the upload's `finally` bumps `captureQueueTick` to replay them immediately.
+    // Hold queued captures while a paste/toolbar inline image upload or the
+    // lesson's initial DB read is in flight; completion bumps `captureQueueTick`.
     if (inlineInsertBusyRef.current) return;
-    if (!canCaptureToday || !currentCourseUrl || !currentLessonKey) return;
-    if (pendingAutoCapturesRef.current.length === 0) return;
+    if (!currentCourseUrl || !currentLessonKey) return;
+    if (
+      loadingLessonRef.current?.lessonKey === currentLessonKey ||
+      loadFailedLessonRef.current?.lessonKey === currentLessonKey
+    ) {
+      return;
+    }
 
     const currentMarkdown =
       dirtyMarkdownRef.current.lessonKey === currentLessonKey
         ? dirtyMarkdownRef.current.value
         : displayedMarkdown;
-    const remaining: typeof pendingAutoCapturesRef.current = [];
-    const toInsert: CardDto[] = [];
-    for (const entry of pendingAutoCapturesRef.current) {
-      if (entry.lessonKey !== currentLessonKey || entry.day !== cardsDay) {
-        continue;
+
+    const explicitEntries: ReadonlyArray<PendingNoteInsertEntry> = controllerQueueManaged
+      ? (pendingNoteInserts ?? [])
+      : [...explicitInsertQueueRef.current.values()];
+
+    const consumeExplicitEntry = (target: { lessonKey: string; cardId: string }): void => {
+      if (controllerQueueManaged) {
+        onConsumePendingNoteInsert?.(target);
+      } else {
+        explicitInsertQueueRef.current.delete(target.cardId);
       }
-      if (insertedCardIdsRef.current.has(entry.cardId)) continue;
-      if (markdownReferencesCard(currentMarkdown, entry.cardId)) {
-        insertedCardIdsRef.current.add(entry.cardId);
-        continue;
-      }
-      if (!isEligibleAutoInsertCaptureCard(entry.card, currentCourseUrl)) continue;
-      toInsert.push(entry.card);
+    };
+
+    const recoveryLocked = notesEditorRecoveryLock({
+      recoveryMarkdown: recoveryDraft?.markdown,
+      recoveryLessonKey: recoveryDraft?.lessonKey,
+      currentLessonKey,
+      restoring: recoveryRestoreRef.current
+    });
+
+    const plan = planPendingCaptureDrain({
+      explicitEntries,
+      fallbackEntries: pendingAutoCapturesRef.current,
+      cards,
+      extraCards,
+      currentLessonKey,
+      currentCourseUrl,
+      cardsDay,
+      canCaptureToday,
+      currentMarkdown,
+      insertedCardIds: insertedCardIdsRef.current,
+      recoveryLocked,
+      notifiedReadOnlyIds: notifiedReadOnlyIdsRef.current
+    });
+
+    for (const cardId of plan.alreadyReferencedIds) {
+      insertedCardIdsRef.current.add(cardId);
     }
-    pendingAutoCapturesRef.current = remaining;
+    for (const target of plan.consumeExplicit) {
+      consumeExplicitEntry(target);
+    }
+    for (const cardId of plan.fetchCardIds) {
+      if (pendingCardFetchRef.current.has(cardId)) continue;
+      pendingCardFetchRef.current.add(cardId);
+      void getCardByIdCompat(cardId).then((fetched) => {
+        const dto =
+          fetched && typeof fetched === 'object' && 'id' in fetched
+            ? (fetched as CardDto)
+            : null;
+        if (!dto || !dto.imageUrl) return;
+        setExtraCards((prev) => {
+          if (prev.has(dto.id)) return prev;
+          const next = new Map(prev);
+          next.set(dto.id, dto);
+          return next;
+        });
+        setCaptureQueueTick((value) => value + 1);
+      });
+    }
+    pendingAutoCapturesRef.current = plan.remainingFallback;
+
+    if (recoveryLocked) {
+      for (const card of plan.readOnlyNotifyCards) {
+        notifiedReadOnlyIdsRef.current.add(card.id);
+        const anchor = card.anchor || formatAnchor(card.anchorSeconds);
+        onToast('info', formatCaptureReadOnlyToast(anchor));
+      }
+      return;
+    }
+
+    const toInsert = plan.toInsert;
     if (toInsert.length === 0) return;
 
     const combinedSnippet = toInsert.map((card) => buildInlineImageMarkdown(card)).join('\n\n');
+    const activeTab = viewModeRef.current;
+    const insertSelection =
+      activeTab === 'notes' && editorRef.current?.getSelection
+        ? editorRef.current.getSelection()
+        : null;
+    const needsBlankSeparator =
+      currentMarkdown.trim().length > 0 &&
+      (!insertSelection || insertSelection.start === currentMarkdown.length) &&
+      !currentMarkdown.endsWith('\n\n');
+    const snippetToInsert = needsBlankSeparator ? `\n${combinedSnippet}` : combinedSnippet;
     let didInsert = false;
-    if (editorRef.current) {
-      didInsert = editorRef.current.insertSnippet(combinedSnippet, {
+    if (activeTab === 'notes' && editorRef.current) {
+      didInsert = editorRef.current.insertSnippet(snippetToInsert, {
         immediate: true,
         blockLevel: true
       });
@@ -1830,7 +2209,7 @@ export function NotesPanel({
         currentMarkdown,
         currentMarkdown.length,
         currentMarkdown.length,
-        combinedSnippet,
+        snippetToInsert,
         { blockLevel: true }
       );
       handleMarkdownChange(inserted.markdown, { immediate: true });
@@ -1841,12 +2220,16 @@ export function NotesPanel({
         ? dirtyMarkdownRef.current.value
         : displayedMarkdown;
     const confirmed: CardDto[] = [];
-    const unconfirmed: typeof pendingAutoCapturesRef.current = [];
+    const unconfirmed: PendingAutoCaptureEntry[] = [];
     for (const card of toInsert) {
+      const explicitEntry = plan.explicitByCardId.get(card.id);
       if (didInsert && markdownReferencesCard(afterMarkdown, card.id)) {
         insertedCardIdsRef.current.add(card.id);
+        if (explicitEntry) {
+          consumeExplicitEntry({ lessonKey: explicitEntry.lessonKey, cardId: explicitEntry.cardId });
+        }
         confirmed.push(card);
-      } else {
+      } else if (!explicitEntry) {
         unconfirmed.push({
           lessonKey: currentLessonKey,
           day: cardsDay,
@@ -1856,22 +2239,33 @@ export function NotesPanel({
       }
     }
     if (unconfirmed.length > 0) {
-      pendingAutoCapturesRef.current = [...remaining, ...unconfirmed];
+      pendingAutoCapturesRef.current = [...plan.remainingFallback, ...unconfirmed];
     }
-    if (confirmed.length === 1) {
-      onToast('success', `已把 ${confirmed[0]!.anchor} 框选截图内联进伴看笔记`);
-    } else if (confirmed.length > 1) {
-      onToast('success', `已把 ${confirmed.length} 张框选截图内联进伴看笔记`);
+    if (confirmed.length > 0) {
+      if (activeTab === 'notes') {
+        window.requestAnimationFrame(() => {
+          editorRef.current?.focus();
+        });
+      }
+      onToast('success', formatCaptureInsertedToast({ confirmed, viewMode: activeTab }));
     }
   }, [
     captureDay,
     captureQueueTick,
     cardsState.cards,
     cardsState.day,
+    controllerQueueManaged,
     currentLessonKey,
     currentCourseUrl,
     displayedMarkdown,
-    onToast
+    extraCards,
+    getCardByIdCompat,
+    onConsumePendingNoteInsert,
+    onToast,
+    pendingNoteInserts,
+    recoveryDraft?.lessonKey,
+    recoveryDraft?.markdown,
+    viewMode
   ]);
 
   const lessonGroups = useMemo(() => {
@@ -1981,8 +2375,180 @@ export function NotesPanel({
 
   const isBottomDock = surfaceMode === 'docked' && layoutOrientation === 'vertical';
   const audioBusy = Boolean(audio?.grabbing) || audioPending;
-  const audioActiveLabel = audio?.grabbing ? '转写中…' : '录音中…';
-  const hasAfterClassContent = visibleCards.length > 0 || (state?.notes ?? []).length > 0;
+
+  const deskBridge = useMemo(() => resolveDeskBridge(), []);
+  const distilledLessonLabel = useMemo(
+    () => formatLessonLabel(currentCourseTitle, currentCourseUrl),
+    [currentCourseTitle, currentCourseUrl]
+  );
+  const distilledMatch = useDistilledNoteMatch({
+    notes: state?.notes ?? [],
+    courseUrl: currentCourseUrl,
+    courseTitle: currentCourseTitle,
+    lessonLabel: distilledLessonLabel,
+    deskBridge
+  });
+  // The dot only reflects a settled exact/verifiable match for this lesson;
+  // weak title/course candidates never light up the dot or auto-open.
+  const hasMatchedDistilled = resolveNotesDotVisible({
+    settled: distilledMatch.settled,
+    hasCandidates: distilledMatch.match.candidates.length > 0,
+    hasDeskNote: Boolean(distilledMatch.deskNote),
+    hasPreferred: Boolean(distilledMatch.match.preferredRelPath)
+  });
+  const currentManualDistilledRelPath =
+    manualDistilledSelection?.lessonKey === currentLessonKey
+      ? manualDistilledSelection.relPath
+      : null;
+  const activeDistilledMenuRelPath =
+    currentManualDistilledRelPath ??
+    autoDistilledRelPath ??
+    distilledMatch.match.preferredRelPath ??
+    '';
+  const recentAvailability = useMemo(() => {
+    const map = new Map<string, LessonNoteRecord>();
+    for (const note of recentNotes) {
+      if (note.courseUrl) map.set(canonicalizeLessonUrl(note.courseUrl), note);
+    }
+    if (!recentLoadedRef.current && onListLessonNotes && currentLessonKey) {
+      recentLoadedRef.current = true;
+      void onListLessonNotes()
+        .then((list) => {
+          setRecentNotes(list.filter((item) => item.markdown.trim().length > 0).slice(0, 12));
+        })
+        .catch(() => undefined);
+    }
+    return map;
+  }, [currentLessonKey, onListLessonNotes, recentNotes]);
+  const selfHasRecent = Boolean(currentLessonKey && onListLessonNotes);
+  const otherRecent = [...recentAvailability.entries()].some(([key]) => key !== currentLessonKey);
+  const canOpenRecent = Boolean(
+    onListLessonNotes && (selfHasRecent || otherRecent || recentAvailability.size > 0)
+  );
+  useEffect(() => {
+    setManualDistilledSelection((prev) =>
+      prev && prev.lessonKey === currentLessonKey ? prev : null
+    );
+    setAutoDistilledRelPath(null);
+  }, [currentLessonKey]);
+  useEffect(() => {
+    if (!currentLessonKey) {
+      autoDefaultLessonRef.current = null;
+      setViewMode('notes');
+      return;
+    }
+    if (autoDefaultLessonRef.current === currentLessonKey) return;
+    if (!distilledMatch.settled) return;
+    autoDefaultLessonRef.current = currentLessonKey;
+    const manual = manualTabByLessonRef.current.get(currentLessonKey) ?? null;
+    // Once the desk snapshot settles, only a verified desk binding or exact
+    // non-conflicting course+lesson match opens 成品; weak candidates stay on 伴看.
+    const hasMatch =
+      Boolean(distilledMatch.deskNote) || Boolean(distilledMatch.match.preferredRelPath);
+    setViewMode(resolveDefaultNotesTab(hasMatch, manual));
+  }, [
+    currentLessonKey,
+    distilledMatch.settled,
+    distilledMatch.deskNote,
+    distilledMatch.match.preferredRelPath
+  ]);
+
+  const handleAutoNoteSelected = useCallback((note: { relPath: string }): void => {
+    setAutoDistilledRelPath(note.relPath);
+  }, []);
+
+  const handleManualNoteSelected = useCallback(
+    (note: { relPath: string }): void => {
+      if (!currentLessonKey) return;
+      setManualDistilledSelection({ lessonKey: currentLessonKey, relPath: note.relPath });
+    },
+    [currentLessonKey]
+  );
+
+  const defaultReadVaultNote = useCallback(async (relPath: string): Promise<VaultNoteReadResult> => {
+    if (typeof window !== 'undefined' && window.studydesk?.readVaultNote) {
+      return window.studydesk.readVaultNote(relPath);
+    }
+    return { ok: false, relPath, error: '成品读取接口尚未就绪' };
+  }, []);
+
+  const handleCaptureFrameClick = (): void => {
+    if (captureFrameBusy) return;
+    setCaptureFrameBusy(true);
+    const runner =
+      onCaptureVideoFrame ??
+      (() =>
+        typeof window !== 'undefined' && window.studydesk?.captureVideoFrame
+          ? window.studydesk.captureVideoFrame()
+          : Promise.resolve(false));
+    void Promise.resolve(runner())
+      .catch(() => false)
+      .finally(() => {
+        setCaptureFrameBusy(false);
+      });
+  };
+
+  const chooseTab = (tab: NotesPaneTab): void => {
+    if (currentLessonKey) manualTabByLessonRef.current.set(currentLessonKey, tab);
+    setMoreMenuOpen(false);
+    setViewMode(tab);
+  };
+
+  const openLibraryNote = (relPath: string): void => {
+    if (onOpenVaultNote) {
+      onOpenVaultNote(relPath);
+      return;
+    }
+    onToast('info', '笔记库模块尚未就绪');
+  };
+
+  const openObsidianNote = (relPath: string): void => {
+    const bridge = typeof window !== 'undefined' ? window.studydesk?.vaultWorkspace : undefined;
+    if (!bridge?.openInObsidian) {
+      onToast('info', 'Obsidian 打开接口尚未就绪');
+      return;
+    }
+    void bridge
+      .openInObsidian({ relPath })
+      .then((result) => {
+        if (!result.ok) onToast('error', result.error);
+      })
+      .catch((error) => {
+        onToast('error', error instanceof Error ? error.message : '无法在 Obsidian 中打开');
+      });
+  };
+
+  const toggleMoreMenu = (): void => {
+    if (moreMenuOpen) {
+      setMoreMenuOpen(false);
+      return;
+    }
+    const rect = moreTriggerRef.current?.getBoundingClientRect();
+    if (rect) setMoreMenuPos({ top: rect.bottom + 5, left: Math.max(8, rect.right - 188) });
+    setMoreMenuOpen(true);
+  };
+  useEffect(() => {
+    if (!moreMenuOpen || typeof window === 'undefined') return;
+    const onPointerDown = (event: PointerEvent): void => {
+      const target = event.target as Node | null;
+      if (
+        (target && moreMenuRef.current?.contains(target)) ||
+        (target && moreTriggerRef.current?.contains(target))
+      ) {
+        return;
+      }
+      setMoreMenuOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') setMoreMenuOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [moreMenuOpen]);
 
   const handleRequestAudioClick = (): void => {
     if (audioBusy) return;
@@ -2035,65 +2601,64 @@ export function NotesPanel({
         </div>
       ) : null}
 
-      <div className="panel-toolbar">
+      <div className="panel-toolbar notes-topbar">
         <div className="toolbar-left">
-          <div className="mode-seg" role="tablist" aria-label="笔记视图模式">
+          <div className="mode-seg notes-tabs" role="tablist" aria-label="笔记视图模式">
             <button
               type="button"
               role="tab"
               aria-selected={viewMode === 'notes'}
               className={`seg-btn${viewMode === 'notes' ? ' is-active' : ''}`}
-              onClick={() => setViewMode('notes')}
+              onClick={() => chooseTab('notes')}
               data-testid="notes-mode-notes"
+              aria-label="伴看"
             >
-              伴看笔记
+              伴看
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'distilled'}
+              className={`seg-btn${viewMode === 'distilled' ? ' is-active' : ''}`}
+              onClick={() => chooseTab('distilled')}
+              data-testid="notes-mode-distilled"
+              aria-label="成品"
+              title={hasMatchedDistilled ? '本课已有成品笔记' : '成品笔记'}
+            >
+              成品
+              {hasMatchedDistilled ? (
+                <span
+                  className="notes-tab-badge"
+                  aria-label="本课已有成品笔记"
+                  data-testid="distilled-tab-dot"
+                />
+              ) : null}
             </button>
             <button
               type="button"
               role="tab"
               aria-selected={viewMode === 'cards'}
               className={`seg-btn${viewMode === 'cards' ? ' is-active' : ''}`}
-              onClick={() => setViewMode('cards')}
+              onClick={() => chooseTab('cards')}
               data-testid="notes-mode-cards"
+              aria-label="摘录"
             >
-              摘录 <span className="mono note-count">{visibleCards.length}</span>
+              摘录
             </button>
           </div>
         </div>
 
         <div className="toolbar-actions">
           <button
-            className={`paper-button primary compact note-lock-btn${
-              state?.selectionActive ? ' is-alt-state' : ''
-            }`}
+            className={`notes-icon-action${state?.selectionActive ? ' is-busy' : ''}`}
             type="button"
             onClick={onStartSelection}
             disabled={Boolean(state?.selectionActive)}
-            title="框选重点画面落为手动摘录（快捷键 S）"
+            title={`自由框选插帧 (${noteHints.selectCaptureFrame} / ${noteHints.legacyCaptureFrame})`}
+            aria-label="自由框选插帧"
             data-testid="btn-select"
           >
-            <span className="note-lock-layer">
-              <CrosshairIcon size={13} />
-              框选
-              <kbd>S</kbd>
-            </span>
-            <span className="note-lock-layer is-alt" aria-hidden="true">
-              框选中…
-            </span>
-          </button>
-          <button
-            className={`paper-button compact note-lock-btn${imageBusy ? ' is-alt-state' : ''}`}
-            type="button"
-            onClick={handlePickInlineImage}
-            disabled={imageBusy}
-            title={`插入图片（PNG / JPG / WebP，≤ 10 MiB；支持在编辑器中 ${noteHints.pasteImage} 粘贴截图或图片文件路径）`}
-            data-testid="btn-insert-image"
-          >
-            <span className="note-lock-layer">插图</span>
-            <span className="note-lock-layer is-alt" aria-hidden="true">
-              <span className="spinner" aria-hidden="true" />
-              处理中…
-            </span>
+            <CrosshairIcon size={15} />
           </button>
           <input
             ref={imageInputRef}
@@ -2106,70 +2671,249 @@ export function NotesPanel({
             aria-hidden="true"
           />
           <button
-            className={`paper-button compact note-lock-btn audio-grab-btn${
-              audioBusy ? ' is-alt-state' : ''
-            }`}
+            className={`notes-icon-action${audioBusy ? ' is-recording' : ''}`}
             type="button"
             onClick={handleRequestAudioClick}
             disabled={audioBusy}
-            title="抓取最近 30 秒语音转写（快捷键 A）"
+            title="语音转写 (A)"
+            aria-label="语音转写"
+            aria-pressed={audioBusy}
             data-testid="btn-audio"
           >
-            <span className="note-lock-layer">
-              <WaveIcon size={13} />
-              转写
-              <kbd>A</kbd>
-            </span>
-            <span className="note-lock-layer is-alt" aria-hidden="true">
-              <span className="spinner" aria-hidden="true" />
-              <span className="note-lock-status">
-                <span className="note-lock-status-label">{audioActiveLabel}</span>
-                <span className="note-lock-status-sizer" aria-hidden="true">
-                  转写中…
-                </span>
-                <span className="note-lock-status-sizer" aria-hidden="true">
-                  录音中…
-                </span>
-              </span>
-            </span>
+            {audioBusy ? <AudioRecActiveIcon size={15} /> : <WaveIcon size={15} />}
           </button>
-          <button
-            className="ghost-button compact"
-            type="button"
-            onClick={() => setActiveModal('afterclass')}
-            disabled={!hasAfterClassContent}
-            title={`打开「${scopeLabel}」素材整理：导出素材包、提示词或送入蒸馏池`}
-            aria-label="打开素材整理"
-            data-testid="btn-promote-quick"
-          >
-            <DistillQueueIcon size={13} />
-            整理
-          </button>
-          {surfaceMode !== 'detached' ? (
+          <div className="notes-more-anchor">
             <button
-              className="icon-button"
+              ref={moreTriggerRef}
+              className={`notes-icon-action${moreMenuOpen ? ' is-recording' : ''}`}
               type="button"
-              onClick={onToggleFocus}
-              aria-label={surfaceMode === 'focused' ? '返回分屏学习台' : '放大伴看笔记页'}
-              title={surfaceMode === 'focused' ? '返回分屏学习台' : '放大伴看笔记页'}
-              data-testid="toggle-notes-focus"
+              onClick={toggleMoreMenu}
+              aria-haspopup="menu"
+              aria-expanded={moreMenuOpen}
+              title="更多"
+              aria-label="更多"
+              data-testid="notes-more-menu-trigger"
             >
-              {surfaceMode === 'focused' ? <SplitPaneIcon size={13} /> : <ExpandIcon size={13} />}
+              <MoreIcon size={15} />
             </button>
-          ) : null}
-          {onDetachWindow && surfaceMode !== 'detached' ? (
-            <button
-              className="icon-button"
-              type="button"
-              onClick={onDetachWindow}
-              aria-label="独立窗口打开伴看笔记"
-              title="独立窗口打开"
-            >
-              <PopoutIcon size={13} />
-            </button>
-          ) : null}
+            {moreMenuOpen ? (
+              <div
+                ref={moreMenuRef}
+                className="notes-more-menu"
+                role="menu"
+                aria-label="更多操作"
+                style={
+                  moreMenuPos
+                    ? ({ position: 'fixed', top: moreMenuPos.top, left: moreMenuPos.left } as const)
+                    : undefined
+                }
+                data-testid="notes-more-menu"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={openRecentNotesFromMenu}
+                  disabled={!canOpenRecent}
+                  data-testid="btn-recent-lesson-notes"
+                >
+                  <ClockIcon size={12} />
+                  历史笔记
+                </button>
+                {viewMode === 'distilled' && activeDistilledMenuRelPath ? (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => openLibraryNote(activeDistilledMenuRelPath)}
+                    >
+                      <BookVaultIcon size={12} />
+                      在笔记库打开
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => openObsidianNote(activeDistilledMenuRelPath)}
+                    >
+                      在 Obsidian 打开
+                    </button>
+                  </>
+                ) : null}
+                {viewMode === 'notes' ? (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        openVaultSave();
+                      }}
+                      disabled={!displayedMarkdown.trim() || Boolean(draftConflict)}
+                    >
+                      <BookVaultIcon size={12} />
+                      存入 Vault
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setActiveModal('afterclass');
+                      }}
+                      data-testid="notes-more-promote"
+                    >
+                      <DistillQueueIcon size={12} />
+                      素材整理
+                    </button>
+                  </>
+                ) : null}
+                <div className="notes-more-sep" role="separator" />
+                {surfaceMode !== 'detached' ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      onToggleFocus();
+                    }}
+                    data-testid="toggle-notes-focus"
+                  >
+                    {surfaceMode === 'focused' ? (
+                      <SplitPaneIcon size={12} />
+                    ) : (
+                      <ExpandIcon size={12} />
+                    )}
+                    {surfaceMode === 'focused' ? '返回分屏学习台' : '放大笔记页'}
+                  </button>
+                ) : null}
+                {onDetachWindow && surfaceMode !== 'detached' ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      onDetachWindow();
+                    }}
+                  >
+                    <PopoutIcon size={12} />
+                    独立窗口打开
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
         </div>
       </div>
+
+      {viewMode === 'notes' ? (
+        <div className="notes-subbar" data-testid="notes-companion-subbar">
+          <span
+            className="notes-subbar-course"
+            title={
+              companionLessonTitle({
+                courseTitle: currentCourseTitle,
+                fallbackLabel: distilledLessonLabel,
+                deskTitle: distilledMatch.deskNote?.title ?? null
+              }) || '伴看笔记'
+            }
+            data-testid="notes-companion-title"
+          >
+            {companionLessonTitle({
+              courseTitle: currentCourseTitle,
+              fallbackLabel: distilledLessonLabel,
+              deskTitle: distilledMatch.deskNote?.title ?? null
+            }) || '伴看笔记'}
+          </span>
+          <div className="notes-subbar-actions">
+            <button
+              type="button"
+              className={`notes-icon-action is-small${captureFrameBusy ? ' is-busy' : ''}`}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={handleCaptureFrameClick}
+              disabled={captureFrameBusy}
+              title={`直接插帧入笔记 (${noteHints.captureVideoFrame})`}
+              aria-label="直接插帧入笔记"
+              data-testid="btn-capture-frame"
+              data-companion-only="true"
+            >
+              {captureFrameBusy ? (
+                <span className="spinner" aria-hidden="true" />
+              ) : (
+                <CaptureFrameIcon size={14} />
+              )}
+            </button>
+            <button
+              type="button"
+              className={`notes-icon-action is-small${imageBusy ? ' is-busy' : ''}`}
+              onClick={handlePickInlineImage}
+              disabled={imageBusy}
+              title={`插图（PNG / JPG / WebP，≤ 10 MiB；也可 ${noteHints.pasteImage} 粘贴）`}
+              aria-label="插图"
+              data-testid="btn-insert-image"
+              data-companion-only="true"
+            >
+              {imageBusy ? (
+                <span className="spinner" aria-hidden="true" />
+              ) : (
+                <ImagePlusIcon size={14} />
+              )}
+            </button>
+            <button
+              type="button"
+              className="notes-icon-action is-small"
+              onClick={insertCurrentTimestamp}
+              title={`插时刻（${noteHints.insertTimestamp}）`}
+              aria-label="插时刻"
+              data-testid="btn-insert-timestamp"
+              data-companion-only="true"
+            >
+              <ClockIcon size={14} />
+            </button>
+            <button
+              type="button"
+              className={`notes-icon-action is-small${sourceMode ? ' is-source' : ''}`}
+              onClick={() => setSourceMode((prev) => !prev)}
+              title={sourceMode ? '回到实时渲染' : '切换源码编辑'}
+              aria-label={sourceMode ? '回到实时渲染' : '切换源码编辑'}
+              data-testid="btn-toggle-md-source"
+              data-companion-only="true"
+            >
+              <CodeIcon size={14} />
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {viewMode === 'distilled' ? (
+        <DistilledNoteReaderPane
+          courseUrl={currentCourseUrl}
+          courseTitle={currentCourseTitle}
+          notes={state?.notes ?? []}
+          match={distilledMatch.match}
+          deskNote={distilledMatch.deskNote}
+          matchLoading={distilledMatch.loading}
+          cardsById={cardsById}
+          onSeek={onSeek}
+          onLoadNote={onReadVaultNote ?? defaultReadVaultNote}
+          onOpenInLibrary={openLibraryNote}
+          onRefreshMatch={() => {
+            distilledMatch.refresh();
+          }}
+          initialRelPath={currentManualDistilledRelPath}
+          onNoteSelected={handleAutoNoteSelected}
+          onManualNoteSelected={handleManualNoteSelected}
+        />
+      ) : null}
+
+      {viewMode === 'cards' ? (
+        <div className="notes-subbar" data-testid="notes-excerpts-subbar">
+          <span className="notes-subbar-course" title={distilledLessonLabel}>
+            摘录 · {distilledLessonLabel || '当前来源'}
+          </span>
+          <div className="notes-subbar-actions">
+            <span className="notes-subbar-hint mono">{visibleCards.length} 条</span>
+          </div>
+        </div>
+      ) : null}
 
       {viewMode === 'notes' ? (
         <section
@@ -2177,68 +2921,6 @@ export function NotesPanel({
           aria-label="当前前台 Markdown 笔记"
           data-testid="lesson-markdown-notebook"
         >
-          <div className="md-notebook-bar">
-            <span className="md-notebook-label">
-              {currentLessonKey
-                ? formatLessonLabel(currentCourseTitle, currentCourseUrl)
-                : '伴看笔记'}
-            </span>
-            <div className="md-notebook-tools">
-              {onListLessonNotes ? (
-                <button
-                  type="button"
-                  className={`footnote-link${activeModal === 'recent' ? ' is-active' : ''}`}
-                  onClick={handleToggleRecentNotes}
-                  title="快速切换到最近写过笔记的来源"
-                  data-testid="btn-recent-lesson-notes"
-                >
-                  历史笔记
-                </button>
-              ) : null}
-              <button
-                type="button"
-                className="footnote-link"
-                onClick={insertCurrentTimestamp}
-                title={`在光标处插入当前视频时间锚点（${noteHints.insertTimestamp}）`}
-                data-testid="btn-insert-timestamp"
-              >
-                <ClockIcon size={11} />
-                插时刻
-              </button>
-              <button
-                type="button"
-                className={`footnote-link note-lock-btn${sourceMode ? ' is-alt-state' : ''}`}
-                onClick={() => setSourceMode((prev) => !prev)}
-                title={
-                  sourceMode
-                    ? '返回实时渲染编辑'
-                    : '切换整篇 Markdown 源码（极端复制/批量替换兜底）'
-                }
-                data-testid="btn-toggle-md-source"
-              >
-                <span className="note-lock-layer">源码</span>
-                <span className="note-lock-layer is-alt" aria-hidden="true">
-                  实时
-                </span>
-              </button>
-              <button
-                type="button"
-                className="footnote-link"
-                disabled={!displayedMarkdown.trim() || Boolean(draftConflict)}
-                onClick={openVaultSave}
-                title={
-                  draftConflict
-                    ? '当前笔记存在未处理版本冲突，请先处理后再存入 Vault'
-                    : '把这篇手写 Markdown（含引用截图）存入 Obsidian Vault'
-                }
-                data-testid="btn-save-md-vault"
-              >
-                <BookVaultIcon size={11} />
-                存入 Vault
-              </button>
-            </div>
-          </div>
-
           <LiveMarkdownEditor
             key={currentLessonKey || '__empty__'}
             ref={editorRef}
@@ -2251,6 +2933,7 @@ export function NotesPanel({
             getCurrentTimeSeconds={readCurrentSeconds}
             cardsById={cardsById}
             sourceMode={sourceMode}
+            onToggleSourceMode={() => setSourceMode((prev) => !prev)}
             resetKey={currentLessonKey}
             readOnly={notesEditorRecoveryLock({
               recoveryMarkdown: recoveryDraft?.markdown,
@@ -2263,8 +2946,8 @@ export function NotesPanel({
             placeholder={noteHints.placeholder}
           />
 
-          <div className="md-notebook-foot">
-            <span>
+          <div className="md-notebook-foot is-companion">
+            <span className="md-notebook-foot-status">
               {saveStatus === 'saving'
                 ? '保存中…'
                 : savedVaultPath
@@ -2273,12 +2956,35 @@ export function NotesPanel({
                     ? '当前草稿已保存'
                     : '按来源自动隔离'}
             </span>
-            {displayedMarkdown.length > 0 ? (
-              <span className="mono">{displayedMarkdown.length} 字</span>
-            ) : null}
+            <span className="md-notebook-foot-right">
+              {displayedMarkdown.length > 0 ? (
+                <span className="mono">{displayedMarkdown.length} 字</span>
+              ) : null}
+              {displayedMarkdown.length > 0 ? (
+                <span className="foot-sep" aria-hidden="true">
+                  ·
+                </span>
+              ) : null}
+              <button
+                type="button"
+                className="notes-subbar-vault"
+                disabled={!displayedMarkdown.trim() || Boolean(draftConflict)}
+                onClick={openVaultSave}
+                title={
+                  draftConflict
+                    ? '当前笔记存在未处理版本冲突，请先处理后再存入 Vault'
+                    : '把这篇手写 Markdown（含引用截图）存入 Obsidian Vault'
+                }
+                data-testid="btn-save-md-vault"
+                data-companion-only="true"
+              >
+                <BookVaultIcon size={11} />
+                存入 Vault
+              </button>
+            </span>
           </div>
         </section>
-      ) : (
+      ) : viewMode === 'cards' ? (
         <div className="cards-scroll notes-cards-view" ref={scrollRef}>
           {hasOtherLessonCards || availableDays.length > 1 ? (
             <div
@@ -2450,7 +3156,7 @@ export function NotesPanel({
             </div>
           )}
         </div>
-      )}
+      ) : null}
 
       {/* Non-destructive floating notices: fixed overlays never push the editor down. */}
       {recoveryDraft && !draftConflict ? (

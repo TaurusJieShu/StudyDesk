@@ -179,8 +179,8 @@ test('真实 Chrome MV3 扩展 ↔ 真实 StudyDesk Electron 全链路（健康�
       worker = await context.waitForEvent('serviceworker', { timeout: MAX_STEP_TIMEOUT_MS });
     const extensionId = new URL(worker.url()).host;
     const manifestVersion = await worker.evaluate(() => chrome.runtime.getManifest().version);
-    // v0.7.9 aligns extension manifest version with package.json (0.7.9).
-    expect(manifestVersion).toBe('0.7.9');
+    // v0.7.10 aligns extension manifest version with package.json (0.7.10).
+    expect(manifestVersion).toBe('0.7.10');
     log(`MV3 扩展已加载: id=${extensionId} v${manifestVersion} serviceWorker=${worker.url()}`);
 
     // 1) 配置只写 chrome.storage.local（与 Popup「保存并检测」同键），不打印 token。

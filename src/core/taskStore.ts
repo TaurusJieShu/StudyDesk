@@ -79,6 +79,7 @@ export interface CreateTaskRecordExtendedInput extends CreateTaskRecordInput {
   source?: string;
   sessionId?: string;
   hasAudio?: boolean;
+  captureAudio?: boolean;
   cardIds?: string[];
   audioCardIds?: string[];
   replacedFrames?: number;
@@ -309,6 +310,10 @@ function rowToTask(row: Row): DistillTask {
       row.has_audio === null || row.has_audio === undefined
         ? undefined
         : booleanOrFalse(row.has_audio),
+    captureAudio:
+      row.capture_audio === null || row.capture_audio === undefined
+        ? undefined
+        : booleanOrFalse(row.capture_audio),
     cardIds: parseStringArrayJson(row.card_ids_json),
     audioCardIds: parseStringArrayJson(row.audio_card_ids_json),
     frameLimitReached: booleanOrFalse(row.frame_limit_reached),
@@ -407,6 +412,7 @@ export class TaskStore implements TaskStoreLike {
         source TEXT,
         session_id TEXT,
         has_audio INTEGER,
+        capture_audio INTEGER,
         card_ids_json TEXT NOT NULL DEFAULT '[]',
         audio_card_ids_json TEXT NOT NULL DEFAULT '[]',
         frame_limit_reached INTEGER NOT NULL DEFAULT 0,
@@ -475,6 +481,7 @@ export class TaskStore implements TaskStoreLike {
       ['source', 'TEXT'],
       ['session_id', 'TEXT'],
       ['has_audio', 'INTEGER'],
+      ['capture_audio', 'INTEGER'],
       ['card_ids_json', "TEXT NOT NULL DEFAULT '[]'"],
       ['audio_card_ids_json', "TEXT NOT NULL DEFAULT '[]'"],
       ['frame_limit_reached', 'INTEGER NOT NULL DEFAULT 0'],
@@ -567,6 +574,8 @@ export class TaskStore implements TaskStoreLike {
       source: stringOrNull(input.source) ?? undefined,
       sessionId: stringOrNull(input.sessionId) ?? undefined,
       hasAudio: input.hasAudio === undefined ? undefined : input.hasAudio === true,
+      captureAudio:
+        input.captureAudio === undefined ? undefined : input.captureAudio === true,
       cardIds: stringArrayOrEmpty(input.cardIds),
       audioCardIds: stringArrayOrEmpty(input.audioCardIds),
       frameLimitReached: input.frameLimitReached === true,
@@ -598,12 +607,12 @@ export class TaskStore implements TaskStoreLike {
            id, pack_id, kind, status, title, subject, course, lesson, source_url, local_path, day,
            progress, progress_label, frame_count, segment_count, duration_seconds, coverage_note,
            asr_mode, pending_audio_chunks, failed_audio_chunks, asr_provider, audio_chunk_count,
-           audio_recorded_seconds, source, session_id, has_audio, card_ids_json, audio_card_ids_json,
+           audio_recorded_seconds, source, session_id, has_audio, capture_audio, card_ids_json, audio_card_ids_json,
            frame_limit_reached, replaced_frames, ai_draft_path, ai_draft_model, ai_draft_at, video_storage,
            vault_video_rel_path, vault_video_sha256, vault_video_bytes, source_original_path,
            draft_generation_seq, error, created_at, updated_at, content_profile, media_key,
            project_id, project_removed_at, archived_at, interrupted_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         task.id,
@@ -632,6 +641,7 @@ export class TaskStore implements TaskStoreLike {
         task.source ?? null,
         task.sessionId ?? null,
         task.hasAudio === undefined ? null : task.hasAudio ? 1 : 0,
+        task.captureAudio === undefined ? null : task.captureAudio ? 1 : 0,
         JSON.stringify(task.cardIds ?? []),
         JSON.stringify(task.audioCardIds ?? []),
         task.frameLimitReached === true ? 1 : 0,
@@ -749,6 +759,11 @@ export class TaskStore implements TaskStoreLike {
           ? undefined
           : input.hasAudio === true
         : existing.hasAudio,
+      captureAudio: has('captureAudio')
+        ? input.captureAudio === undefined
+          ? undefined
+          : input.captureAudio === true
+        : existing.captureAudio,
       cardIds: has('cardIds') ? stringArrayOrEmpty(input.cardIds) : (existing.cardIds ?? []),
       audioCardIds: has('audioCardIds')
         ? stringArrayOrEmpty(input.audioCardIds)
@@ -820,7 +835,7 @@ export class TaskStore implements TaskStoreLike {
            pack_id = ?, progress = ?, progress_label = ?, frame_count = ?, segment_count = ?,
            duration_seconds = ?, coverage_note = ?, asr_mode = ?, pending_audio_chunks = ?,
            failed_audio_chunks = ?, asr_provider = ?, audio_chunk_count = ?,
-           audio_recorded_seconds = ?, source = ?, session_id = ?, has_audio = ?,
+           audio_recorded_seconds = ?, source = ?, session_id = ?, has_audio = ?, capture_audio = ?,
            card_ids_json = ?, audio_card_ids_json = ?, frame_limit_reached = ?, replaced_frames = ?, ai_draft_path = ?,
            ai_draft_model = ?, ai_draft_at = ?, video_storage = ?, vault_video_rel_path = ?,
            vault_video_sha256 = ?, vault_video_bytes = ?, source_original_path = ?,
@@ -852,6 +867,7 @@ export class TaskStore implements TaskStoreLike {
           next.source ?? null,
           next.sessionId ?? null,
           next.hasAudio === undefined ? null : next.hasAudio ? 1 : 0,
+          next.captureAudio === undefined ? null : next.captureAudio ? 1 : 0,
           JSON.stringify(next.cardIds ?? []),
           JSON.stringify(next.audioCardIds ?? []),
           next.frameLimitReached === true ? 1 : 0,

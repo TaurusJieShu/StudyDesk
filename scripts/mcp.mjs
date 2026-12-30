@@ -8,9 +8,16 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { DESK_MCP_TOOL_NAMES } from './desk-mcp-tools.mjs';
-import { STUDYDESK_GUIDE_URI, TOOL_ANNOTATIONS } from './mcp-guide.mjs';
+import {
+  STUDYDESK_CORE_TOOL_NAMES,
+  STUDYDESK_GUIDE_URI,
+  STUDYDESK_SERVER_VERSION,
+  STUDYDESK_TOOL_NAMES,
+  TOOL_ANNOTATIONS
+} from './mcp-guide.mjs';
 import { readFrameFeedbackEnabled } from './notes-mcp-server.mjs';
 import { FRAME_FEEDBACK_TOOL_NAMES } from './vpm-pack-tools.mjs';
+import { VIDEO_DISTILL_TOOL_NAMES } from './video-mcp-tools.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '..');
@@ -77,6 +84,12 @@ export const EXPECTED_MCP_TOOLS = [
   'mark_frame_feedback',
   'get_frame_feedback',
   'search_knowledge_base',
+  'get_app_status',
+  'start_video_distill',
+  'get_task',
+  'retry_task',
+  'cancel_task',
+  'read_note',
   'practice_overview',
   'practice_upload_image',
   'practice_save_questions',
@@ -99,6 +112,15 @@ export class LaunchError extends Error {}
 export const CORE_MCP_TOOLS = Object.freeze(
   EXPECTED_MCP_TOOLS.filter((name) => !FRAME_FEEDBACK_TOOL_NAMES.includes(name))
 );
+
+if (
+  CORE_MCP_TOOLS.length !== STUDYDESK_CORE_TOOL_NAMES.length ||
+  CORE_MCP_TOOLS.some((name) => !STUDYDESK_CORE_TOOL_NAMES.includes(name)) ||
+  EXPECTED_MCP_TOOLS.length !== STUDYDESK_TOOL_NAMES.length ||
+  EXPECTED_MCP_TOOLS.some((name) => !STUDYDESK_TOOL_NAMES.includes(name))
+) {
+  throw new Error('MCP launcher tool catalog drifted from scripts/mcp-guide.mjs');
+}
 
 export function defaultUserDataDir({
   platform = process.platform,
@@ -166,6 +188,45 @@ function toolAnnotationProblem(tool) {
     }
   }
   return '';
+}
+
+/**
+ * Validates the live tools/list against the frozen core set plus exactly the
+ * optional frame-feedback tools allowed by the current setting snapshot.
+ */
+export function validateMcpToolCatalog(tools, { frameFeedbackEnabled = false } = {}) {
+  if (!Array.isArray(tools)) throw new Error('MCP tools/list 未返回数组');
+  const names = tools.map((tool) => (typeof tool?.name === 'string' ? tool.name : ''));
+  if (names.some((name) => !name)) throw new Error('MCP tools/list 包含缺少 name 的工具');
+  if (new Set(names).size !== names.length) throw new Error('MCP tools/list 包含重名工具');
+  const expected = frameFeedbackEnabled ? EXPECTED_MCP_TOOLS : CORE_MCP_TOOLS;
+  const expectedSet = new Set(expected);
+  const missing = expected.filter((name) => !names.includes(name));
+  const extra = names.filter((name) => !expectedSet.has(name));
+  if (missing.length > 0 || extra.length > 0) {
+    throw new Error(
+      `MCP 工具集与契约不一致（默认 ${CORE_MCP_TOOLS.length} 个核心工具；开启本机样本库后 ${EXPECTED_MCP_TOOLS.length} 个）：` +
+        `缺少 ${missing.length} 个（${missing.join(', ') || '无'}）；多出 ${extra.length} 个（${extra.join(', ') || '无'}）`
+    );
+  }
+  for (const name of FRAME_FEEDBACK_TOOL_NAMES) {
+    const present = names.includes(name);
+    if (present !== frameFeedbackEnabled) {
+      throw new Error(
+        `模块级可选工具 ${name} 与 frameFeedbackEnabled=${String(frameFeedbackEnabled)} 不一致`
+      );
+    }
+  }
+  const annotationProblems = tools
+    .map((tool) => {
+      const problem = toolAnnotationProblem(tool);
+      return problem ? `${tool.name}: ${problem}` : '';
+    })
+    .filter(Boolean);
+  if (annotationProblems.length > 0) {
+    throw new Error(`MCP 工具缺少有效 ToolAnnotations：${annotationProblems.join('；')}`);
+  }
+  return { toolNames: names, expectedTools: [...expected], frameFeedbackEnabled };
 }
 
 export function normalizeMcpClient(raw) {
@@ -561,7 +622,7 @@ async function runMcpCheck({ apiUrl, token, demoNotice = '', demo = false }) {
     const init = await client.rawRequest('initialize', {
       protocolVersion: '2024-11-05',
       capabilities: {},
-      clientInfo: { name: 'studydesk-mcp-check', version: '0.7.9' }
+      clientInfo: { name: 'studydesk-mcp-check', version: STUDYDESK_SERVER_VERSION }
     });
     if (!init?.serverInfo?.name) throw new Error('MCP initialize 返回缺少 serverInfo');
     if (!init?.capabilities?.tools || !init?.capabilities?.resources) {
@@ -569,30 +630,10 @@ async function runMcpCheck({ apiUrl, token, demoNotice = '', demo = false }) {
     }
     const toolList = await client.rawRequest('tools/list', {});
     const toolEntries = Array.isArray(toolList.tools) ? toolList.tools : [];
-    const toolNames = toolEntries.map((tool) => tool.name);
     const feedbackEnabled = demo ? false : readFrameFeedbackEnabled();
-    const expectedTools = feedbackEnabled ? EXPECTED_MCP_TOOLS : CORE_MCP_TOOLS;
-    if (toolNames.length !== expectedTools.length) {
-      throw new Error(
-        `MCP 工具数量应为 ${expectedTools.length} 个（默认 46 个核心工具；开启本机样本库后 48 个），实际 ${toolNames.length} 个`
-      );
-    }
-    const missingTools = expectedTools.filter((name) => !toolNames.includes(name));
-    const extraTools = toolNames.filter((name) => !expectedTools.includes(name));
-    if (missingTools.length > 0 || extraTools.length > 0) {
-      throw new Error(
-        `MCP 工具集与契约不一致：缺少 ${missingTools.length} 个（${missingTools.join(', ') || '无'}）；多出 ${extraTools.length} 个（${extraTools.join(', ') || '无'}）`
-      );
-    }
-    const annotationProblems = toolEntries
-      .map((tool) => {
-        const problem = toolAnnotationProblem(tool);
-        return problem ? `${tool.name}: ${problem}` : '';
-      })
-      .filter(Boolean);
-    if (annotationProblems.length > 0) {
-      throw new Error(`MCP 工具缺少有效 ToolAnnotations：${annotationProblems.join('；')}`);
-    }
+    const { toolNames } = validateMcpToolCatalog(toolEntries, {
+      frameFeedbackEnabled: feedbackEnabled
+    });
     const resourcesList = await client.rawRequest('resources/list', {});
     const resources = Array.isArray(resourcesList?.resources) ? resourcesList.resources : [];
     const guideResource = resources.find((resource) => resource?.uri === STUDYDESK_GUIDE_URI);
@@ -615,20 +656,54 @@ async function runMcpCheck({ apiUrl, token, demoNotice = '', demo = false }) {
     if (!guideText.includes('# StudyDesk MCP Agent Guide')) {
       throw new Error(`MCP resources/read 未返回 ${STUDYDESK_GUIDE_URI} 的 Markdown 指南正文`);
     }
+    if (!guideText.includes(`Tools currently exposed: ${toolNames.length}`)) {
+      throw new Error(`${STUDYDESK_GUIDE_URI} 暴露工具数 ${toolNames.length} 与 tools/list 不一致`);
+    }
+    for (const name of VIDEO_DISTILL_TOOL_NAMES) {
+      if (!guideText.includes(name)) {
+        throw new Error(`${STUDYDESK_GUIDE_URI} 缺少单视频工具说明：${name}`);
+      }
+    }
     const packsResult = toolResultData(await client.callTool('list_packs', {}));
     const packs = Array.isArray(packsResult.packs) ? packsResult.packs : [];
     const lines = [];
     lines.push('StudyDesk MCP 自检');
     lines.push(
       demo
-        ? `模式：演示素材（独立 demo store；${demoNotice || '2 帧 / 6 秒音频 / 时长 10 秒，覆盖不完整'}）`
+        ? `模式：离线演示模式（独立 demo store；${demoNotice || '2 帧 / 6 秒音频 / 时长 10 秒，覆盖不完整'}）`
         : '模式：本机 StudyDesk 应用（配置自动读取，不显示 token）'
     );
+    if (demo) {
+      lines.push('说明：离线演示模式仅验证工具注册（52 工具），未连接桌面端');
+    }
     lines.push(`接收端：${apiUrl} ✓`);
     lines.push('本地令牌：已配置（不显示）');
     lines.push(
       `MCP 工具：${toolNames.length} 个（全部带 annotations）✓（${toolNames.join(', ')}）`
     );
+    if (demo) {
+      lines.push(
+        '单视频工具：get_app_status, start_video_distill, get_task, retry_task, cancel_task, read_note（6 个 Issue #23 工具已注册；离线演示模式未连接桌面端，未验证后端闭环）'
+      );
+    } else {
+      const appStatus = toolResultData(await client.callTool('get_app_status', {}));
+      const capabilities = Array.isArray(appStatus.capabilities) ? appStatus.capabilities : [];
+      const missing = Array.isArray(appStatus.missing_capabilities)
+        ? appStatus.missing_capabilities
+        : [];
+      const compatible = appStatus.compatible === true;
+      lines.push(
+        `单视频后端：compatible=${String(compatible)} · video_api=${String(appStatus.video_api)} · capabilities=${capabilities.length} 个 · missing=${missing.length > 0 ? missing.join(', ') : '无'}`
+      );
+      if (!compatible) {
+        throw new Error(
+          `单视频后端不兼容：missing_capabilities=${missing.join(', ') || '无'}。请升级并重启桌面端后重试。`
+        );
+      }
+      lines.push(
+        `单视频闭环工具：get_app_status, start_video_distill, get_task, retry_task, cancel_task, read_note ✓（6 个 Issue #23 工具契约齐备）`
+      );
+    }
     lines.push(
       `MCP 资源：${STUDYDESK_GUIDE_URI}（resources/list + resources/read，${guideText.length} 字符）✓`
     );
@@ -918,7 +993,7 @@ function usage() {
 
 用法：
   node scripts/mcp.mjs                 连接正在运行的 StudyDesk（自动读取本机 config.json 的 receiverUrl / receiverToken）
-  node scripts/mcp.mjs --check         自检：列 46 个核心工具（开启样本收集后 48 个）且全部带 ToolAnnotations、读 studydesk://guide、取 pack、全量分页读转录、get_frame_at 拿真图（不打印 token）
+  node scripts/mcp.mjs --check         自检：校验 52 个核心工具（开启样本收集后 54 个）全集、无缺失/多余/重名且全部带 ToolAnnotations、读 studydesk://guide、取 pack、全量分页读转录、get_frame_at 拿真图（不打印 token）
   node scripts/mcp.mjs --demo          使用独立演示 store（首次运行自动把内置合成样本复制到用户可写目录），不需要启动 StudyDesk 应用
   node scripts/mcp.mjs --demo --check  演示模式自检
   node scripts/mcp.mjs --read-artifact <artifact.id> <artifact.sha256>

@@ -1,11 +1,213 @@
 export const PLACEHOLDER_IMAGE =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAbCAYAAAA6aQxyAAAAjklEQVR4AdXBsQ3DMBAEwdWBfShiV2rhofgrYAEsj8XIjg0HFkAKvpltP48LY4W30TqOagbCnDAnzAlzwpwwV7ipZrDSaJ07hLnCYqN1PtUMZilMMlrnFzWDmYQ58aCawWzCnHhIzWCFwiQ1g29G66xUWKxmsJIwV7hptM4/EeaEOWFOmBPmhLltP48LYy97Hhgr7pOSvQAAAABJRU5ErkJggg==';
 
+// Offscreen runs as a module, but stays import-free so the standalone syntax /
+// VM harnesses can exercise it. These small helpers mirror lib/audioStore.js
+// and lib/recorderStatus.js.
+const SEALED_AUDIO_DB_NAME = 'studydesk_sealed_audio';
+const SEALED_AUDIO_STORE = 'sealed_segments';
+let sealedAudioDbPromise = null;
+
+function nonEmptyString(value) {
+  return typeof value === 'string' && value.trim() ? value.trim() : '';
+}
+
+function hasValidUploadReceipt(upload) {
+  if (!upload || typeof upload !== 'object') return false;
+  return upload.ok === true && nonEmptyString(upload.cardId).length > 0;
+}
+
+function monitorPlaybackStatus(monitor) {
+  if (!monitor || typeof monitor !== 'object' || monitor.enabled === false) {
+    return {
+      state: 'unavailable',
+      restored: false,
+      label: monitor && monitor.error ? `本地回放未启用：${monitor.error}` : '本地回放未启用'
+    };
+  }
+  const state = typeof monitor.state === 'string' ? monitor.state : 'unknown';
+  if (state === 'running') return { state, restored: true, label: '本地回放已恢复' };
+  if (state === 'suspended') {
+    return { state, restored: false, label: '本地回放未恢复（监听仍被挂起）' };
+  }
+  if (state === 'closed') return { state, restored: false, label: '本地回放已关闭' };
+  return { state: 'unknown', restored: false, label: '本地回放状态未知' };
+}
+
+function idbRequest(request) {
+  return new Promise((resolve, reject) => {
+    if (!request) {
+      resolve(null);
+      return;
+    }
+    request.onsuccess = (event) =>
+      resolve((event && event.target && event.target.result) ?? request.result ?? null);
+    request.onerror = (event) =>
+      reject(
+        (event && event.target && event.target.error) || request.error || new Error('IndexedDB 请求失败')
+      );
+  });
+}
+
+const OFFLINE_STORAGE_WARNING = '离线存储已满/写入失败，请勿关闭浏览器并点击重试';
+
+function waitForIdbTransaction(tx, request) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let requestDone = false;
+    let txDone = false;
+    let requestResult = null;
+    const fail = (error, fallbackMessage) => {
+      if (settled) return;
+      settled = true;
+      reject(error || new Error(fallbackMessage));
+    };
+    const maybeResolve = () => {
+      if (settled || !requestDone || !txDone) return;
+      settled = true;
+      resolve(requestResult);
+    };
+    if (!tx) {
+      fail(new Error('IndexedDB 事务不可用'), 'IndexedDB 事务不可用');
+      return;
+    }
+    if (!request) {
+      fail(new Error('IndexedDB 请求不可用'), 'IndexedDB 请求不可用');
+      return;
+    }
+    tx.oncomplete = () => {
+      txDone = true;
+      maybeResolve();
+    };
+    tx.onabort = (event) => {
+      fail((event && event.target && event.target.error) || tx.error, 'IndexedDB 事务已中止');
+    };
+    tx.onerror = (event) => {
+      fail((event && event.target && event.target.error) || tx.error, 'IndexedDB 事务失败');
+    };
+    request.onsuccess = (event) => {
+      requestResult = (event && event.target && event.target.result) ?? request.result ?? null;
+      requestDone = true;
+      maybeResolve();
+    };
+    request.onerror = (event) => {
+      fail((event && event.target && event.target.error) || request.error, 'IndexedDB 请求失败');
+    };
+  });
+}
+
+function openSealedAudioStore() {
+  if (sealedAudioDbPromise) return sealedAudioDbPromise;
+  const pending = new Promise((resolve) => {
+    const factory = globalThis.indexedDB;
+    if (!factory || typeof factory.open !== 'function') {
+      resolve(null);
+      return;
+    }
+    let request;
+    try {
+      request = factory.open(SEALED_AUDIO_DB_NAME, 1);
+    } catch {
+      resolve(null);
+      return;
+    }
+    request.onupgradeneeded = () => {
+      try {
+        const db = request.result;
+        if (
+          db &&
+          typeof db.createObjectStore === 'function' &&
+          !db.objectStoreNames?.contains?.(SEALED_AUDIO_STORE)
+        ) {
+          db.createObjectStore(SEALED_AUDIO_STORE, { keyPath: 'operationId' });
+        }
+      } catch {
+        /* existing store is fine */
+      }
+    };
+    request.onsuccess = () => resolve(request.result || null);
+    request.onerror = () => resolve(null);
+    request.onblocked = () => resolve(null);
+  }).then((db) => {
+    if (!db && sealedAudioDbPromise === pending) {
+      sealedAudioDbPromise = null;
+    }
+    return db;
+  });
+  sealedAudioDbPromise = pending;
+  return pending;
+}
+
+async function persistSealedSegmentDetailed(record) {
+  if (!record || !nonEmptyString(record.operationId)) {
+    return { ok: false, error: '离线存储记录缺少 operationId' };
+  }
+  const db = await openSealedAudioStore();
+  if (!db || typeof db.transaction !== 'function') {
+    return { ok: false, error: 'IndexedDB 不可用' };
+  }
+  try {
+    const tx = db.transaction(SEALED_AUDIO_STORE, 'readwrite');
+    const store = tx.objectStore(SEALED_AUDIO_STORE);
+    await waitForIdbTransaction(tx, store.put({ ...record }));
+    return { ok: true, error: null };
+  } catch (error) {
+    return { ok: false, error: errText(error) || 'IndexedDB 写入失败' };
+  }
+}
+
+async function persistSealedSegment(record) {
+  const result = await persistSealedSegmentDetailed(record);
+  return result.ok;
+}
+
+async function deleteSealedSegment(operationId) {
+  if (!nonEmptyString(operationId)) return false;
+  const db = await openSealedAudioStore();
+  if (!db || typeof db.transaction !== 'function') return false;
+  try {
+    const tx = db.transaction(SEALED_AUDIO_STORE, 'readwrite');
+    const store = tx.objectStore(SEALED_AUDIO_STORE);
+    await waitForIdbTransaction(tx, store.delete(operationId));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function listSealedSegments() {
+  const db = await openSealedAudioStore();
+  if (!db) return [];
+  try {
+    const tx = db.transaction(SEALED_AUDIO_STORE, 'readonly');
+    const store = tx.objectStore(SEALED_AUDIO_STORE);
+    const result =
+      typeof store.getAll === 'function'
+        ? await idbRequest(store.getAll())
+        : typeof store.values === 'function'
+          ? await idbRequest(store.values())
+          : [];
+    return (Array.isArray(result) ? result : []).filter((entry) => entry && entry.operationId);
+  } catch {
+    return [];
+  }
+}
+
 let active = null;
 let starting = null;
 let lastCompleted = null;
+// P1-4: serialized offscreen creation/disposal so two concurrent starts can
+// never race createDocument/closeDocument.
+let documentLifecycleChain = Promise.resolve();
+// P1-4: rolled/stopped segments restored from IndexedDB at boot (blob + meta
+// only, never the auth token) and waiting for a confirmed cardId receipt.
+let restoredDurableSegments = [];
+let durableRestorePromise = null;
 /** Unconfirmed segment uploads stay queued (with their blobs) for retry (M09). */
 const pendingSegmentUploads = [];
+/** Confirmed upload receipts awaiting background session-merge ACK (keyed by operationId). */
+const pendingUploadedSettlements = new Map();
+let lastStorageError = null;
 /** P0-6: detached Lesson A upload chains that continue while Lesson B records. */
 const backgroundUploadJobs = new Set();
 const backgroundUploadSessionByJob = new Map();
@@ -132,32 +334,369 @@ function pendingSegmentError() {
   return null;
 }
 
+function settlementKeyFor(record) {
+  if (!record || typeof record !== 'object') return '';
+  return (
+    nonEmptyString(record.operationId) ||
+    (nonEmptyString(record.sessionId) && nonEmptyString(record.cardId)
+      ? `${nonEmptyString(record.sessionId)}:${Number(record.segmentIndex) || 0}:${nonEmptyString(record.cardId)}`
+      : '')
+  );
+}
+
+function buildUploadSettlementRecord(source, entry) {
+  const meta = source && source.meta && typeof source.meta === 'object' ? source.meta : {};
+  const upload = entry && entry.upload && typeof entry.upload === 'object' ? entry.upload : {};
+  return {
+    ok: !!entry.ok,
+    cardId: nonEmptyString(upload.cardId) || null,
+    anchor: upload.anchor || null,
+    error: entry.error || null,
+    ...(entry.uploadConfigStale === true ? { credential_stale: true } : {}),
+    segmentIndex: Number(entry.segmentIndex) || 0,
+    sessionId: nonEmptyString(meta.sessionId) || null,
+    localSessionId:
+      meta.localSessionId !== undefined && meta.localSessionId !== null
+        ? meta.localSessionId
+        : null,
+    operationId: nonEmptyString(entry.operationId) || null,
+    idempotentReplay: upload.idempotent_replay === true,
+    duplicate: upload.duplicate === true
+  };
+}
+
+function pendingUploadedSettlementsList() {
+  return Array.from(pendingUploadedSettlements.values());
+}
+
+function unackedSettlementsBySessionId() {
+  const out = {};
+  for (const record of pendingUploadedSettlements.values()) {
+    const key = nonEmptyString(record && record.sessionId);
+    if (!key) continue;
+    out[key] = (out[key] || 0) + 1;
+  }
+  return out;
+}
+
+function unackedOperationIds() {
+  return Array.from(pendingUploadedSettlements.keys());
+}
+
+function applySettlementAck(response) {
+  if (!response || response.ok !== true || !Array.isArray(response.ackedOperationIds)) return;
+  for (const id of response.ackedOperationIds) {
+    const key = nonEmptyString(id);
+    if (key) pendingUploadedSettlements.delete(key);
+  }
+}
+
+function buildPendingAudioPayload(extraUploaded = null) {
+  const mergedUploaded = new Map();
+  for (const [key, item] of pendingUploadedSettlements.entries()) {
+    mergedUploaded.set(key, item);
+  }
+  if (Array.isArray(extraUploaded)) {
+    for (const item of extraUploaded) {
+      if (!item || typeof item !== 'object') continue;
+      const key = settlementKeyFor(item);
+      if (key && !mergedUploaded.has(key)) mergedUploaded.set(key, item);
+    }
+  }
+  const memoryOnly = memoryOnlyPendingCount();
+  return {
+    type: 'SD_BG_PENDING_AUDIO_UPDATE',
+    pendingUploads: pendingSegmentUploads.length,
+    remainingBySessionId: allPendingRemainingBySessionId(),
+    pendingError: pendingSegmentError(),
+    backgroundUploads: backgroundUploadJobs.size,
+    backgroundUploadsBySessionId: backgroundUploadsBySessionId(),
+    durableAudioCount: durablePendingCount(),
+    memoryOnlyPendingCount: memoryOnly,
+    storageError: pendingStorageError(),
+    storageBlocked: memoryOnly > 0,
+    pendingSettlementCount: pendingUploadedSettlements.size,
+    unackedSettlementsBySessionId: unackedSettlementsBySessionId(),
+    unackedOperationIds: unackedOperationIds(),
+    uploaded: Array.from(mergedUploaded.values()),
+    lastCompleted
+  };
+}
+
 /**
  * M09 follow-up: report the unconfirmed segment count plus the most recent
- * error to the Service Worker so Popup can show the retry bar even when the
- * recording stop response has already returned.
+ * error and any uploaded receipts awaiting background merge confirmation.
  */
-function reportPendingAudioState() {
-  if (typeof chrome === 'undefined' || !chrome.runtime) return;
-  if (typeof chrome.runtime.sendMessage !== 'function') return;
+function reportPendingAudioState(extraUploaded = null) {
+  if (typeof chrome === 'undefined' || !chrome.runtime) return null;
+  if (typeof chrome.runtime.sendMessage !== 'function') return null;
   try {
-    const pending = chrome.runtime.sendMessage({
-      type: 'SD_BG_PENDING_AUDIO_UPDATE',
-      pendingUploads: pendingSegmentUploads.length,
-      remainingBySessionId: pendingRemainingBySessionId(),
-      pendingError: pendingSegmentError(),
-      backgroundUploads: backgroundUploadJobs.size,
-      backgroundUploadsBySessionId: backgroundUploadsBySessionId(),
-      lastCompleted
-    });
-    if (pending && typeof pending.catch === 'function') pending.catch(() => undefined);
+    const pending = chrome.runtime.sendMessage(buildPendingAudioPayload(extraUploaded));
+    if (pending && typeof pending.then === 'function') {
+      return withTimeout(pending, 5000, null)
+        .then((response) => {
+          applySettlementAck(response);
+          return response;
+        })
+        .catch(() => null);
+    }
+    return Promise.resolve(null);
   } catch {
     /* status reporting is best-effort */
+    return Promise.resolve(null);
   }
+}
+
+function durablePendingCount() {
+  const ids = new Set();
+  for (const entry of restoredDurableSegments) {
+    if (!entry.uploaded && entry.operationId) ids.add(entry.operationId);
+  }
+  for (const item of pendingSegmentUploads) {
+    if (
+      item.entry &&
+      !item.entry.ok &&
+      item.entry.persisted === true &&
+      item.entry.operationId
+    ) {
+      ids.add(item.entry.operationId);
+    }
+  }
+  return ids.size;
+}
+
+function memoryOnlyPendingCount() {
+  const ids = new Set();
+  for (let index = 0; index < pendingSegmentUploads.length; index += 1) {
+    const item = pendingSegmentUploads[index];
+    const entry = item && item.entry;
+    if (!entry || entry.ok || entry.persisted === true) continue;
+    ids.add(nonEmptyString(entry.operationId) || `mem-${index}`);
+  }
+  return ids.size;
+}
+
+function pendingStorageError() {
+  for (let index = pendingSegmentUploads.length - 1; index >= 0; index -= 1) {
+    const item = pendingSegmentUploads[index];
+    const entry = item && item.entry;
+    if (!entry || entry.ok || entry.persisted === true) continue;
+    const message = nonEmptyString(entry.persistError);
+    if (message) return message.slice(0, 500);
+  }
+  return memoryOnlyPendingCount() > 0
+    ? nonEmptyString(lastStorageError) || OFFLINE_STORAGE_WARNING
+    : null;
+}
+
+function durableRemainingBySessionId() {
+  const out = {};
+  const seen = new Set();
+  const add = (sessionId, operationId = '') => {
+    const key = nonEmptyString(sessionId);
+    if (!key) return;
+    if (operationId) {
+      if (seen.has(operationId)) return;
+      seen.add(operationId);
+    }
+    out[key] = (out[key] || 0) + 1;
+  };
+  for (const entry of restoredDurableSegments) {
+    if (!entry.uploaded) add(entry.sessionId, entry.operationId);
+  }
+  for (const item of pendingSegmentUploads) {
+    if (!item.entry || item.entry.ok || item.entry.persisted !== true) continue;
+    add(pendingSessionIdOfItem(item), item.entry.operationId);
+  }
+  return out;
+}
+
+function allPendingRemainingBySessionId() {
+  const out = {};
+  const seen = new Set();
+  const add = (sessionId, operationId = '') => {
+    const key = nonEmptyString(sessionId);
+    if (!key) return;
+    if (operationId) {
+      if (seen.has(operationId)) return;
+      seen.add(operationId);
+    }
+    out[key] = (out[key] || 0) + 1;
+  };
+  for (const entry of restoredDurableSegments) {
+    if (!entry.uploaded) add(entry.sessionId, entry.operationId);
+  }
+  for (const item of pendingSegmentUploads) {
+    if (!item.entry || item.entry.ok) continue;
+    add(pendingSessionIdOfItem(item), item.entry.operationId);
+  }
+  return out;
+}
+
+function notifyStorageWriteBlocked(detail, ownerEntry = null) {
+  lastStorageError = nonEmptyString(detail) || OFFLINE_STORAGE_WARNING;
+  void reportPendingAudioState();
+  if (
+    ownerEntry &&
+    active &&
+    !active.finishing &&
+    Array.isArray(active.segmentUploads) &&
+    active.segmentUploads.includes(ownerEntry) &&
+    active.recorder &&
+    active.recorder.state !== 'inactive'
+  ) {
+    active.interruptedAt = active.interruptedAt || new Date().toISOString();
+    active.restartError = OFFLINE_STORAGE_WARNING;
+    void sealInterruptedRecording(active);
+  }
+}
+
+function durableRecordFrom(source, entry) {
+  if (!source || !entry || !entry.blob) return null;
+  const operationId = nonEmptyString(entry.operationId) || nonEmptyString(source.operationId);
+  if (!operationId) return null;
+  const meta = source.meta && typeof source.meta === 'object' ? source.meta : {};
+  return {
+    operationId,
+    sessionId: nonEmptyString(meta.sessionId),
+    segmentIndex: entry.segmentIndex,
+    segmentTotal: entry.segmentTotal,
+    receiverOrigin: source.receiverOrigin || '',
+    mimeType: source.mimeType,
+    meta,
+    metaPatch: entry.metaPatch || null,
+    wallDurationMs: entry.wallDurationMs ?? null,
+    segmentPrefix: source.segmentPrefix || source.operationId || '',
+    startedAt: source.startedAt || null,
+    blob: entry.blob,
+    bytes: entry.blob.size,
+    attempts: entry.attempts || 0
+  };
+}
+
+async function persistSegmentDurably(source, entry, options = {}) {
+  const afterUploadFailure = options.afterUploadFailure === true;
+  const record = durableRecordFrom(source, entry);
+  if (!record) {
+    if (afterUploadFailure && entry && entry.persisted !== true && entry.blob) {
+      entry.persisted = false;
+      entry.persistError = '离线存储记录无效，仅保留在内存中';
+      queueUnconfirmedSegment(source, entry);
+      notifyStorageWriteBlocked(entry.persistError, entry);
+    }
+    return false;
+  }
+  const result = await persistSealedSegmentDetailed(record);
+  if (result.ok) {
+    entry.persisted = true;
+    entry.persistError = null;
+    if (!restoredDurableSegments.some((item) => item.operationId === record.operationId)) {
+      restoredDurableSegments.push({
+        sessionId: record.sessionId,
+        operationId: record.operationId,
+        uploaded: false
+      });
+    }
+    if (memoryOnlyPendingCount() === 0) lastStorageError = null;
+    return true;
+  }
+  // Keep an already-committed IDB record marked persisted when a metadata-only
+  // update aborts (IDB rolls back only that write). For a brand-new segment,
+  // record the failure immediately, and once the network attempt also fails,
+  // keep the blob solely in memory, warn explicitly, and stop accumulating
+  // more offline slices on the owning recorder until recovered.
+  if (entry.persisted !== true) {
+    entry.persisted = false;
+    entry.persistError = result.error || OFFLINE_STORAGE_WARNING;
+    if (afterUploadFailure) {
+      queueUnconfirmedSegment(source, entry);
+      notifyStorageWriteBlocked(entry.persistError, entry);
+    }
+  }
+  return false;
+}
+
+async function clearDurableSegment(entry) {
+  const operationId = entry && nonEmptyString(entry.operationId);
+  if (!operationId) return;
+  try {
+    await deleteSealedSegment(operationId);
+  } catch {
+    /* ignore */
+  }
+  for (const item of restoredDurableSegments) {
+    if (item.operationId === operationId) item.uploaded = true;
+  }
+}
+
+function restoreSealedAudioSegments() {
+  if (durableRestorePromise) return durableRestorePromise;
+  durableRestorePromise = (async () => {
+    let records = [];
+    try {
+      records = await listSealedSegments();
+    } catch {
+      records = [];
+    }
+    for (const record of records) {
+      if (!record || !nonEmptyString(record.operationId) || !record.blob) continue;
+      const operationId = record.operationId;
+      if (pendingSegmentUploads.some((item) => item.entry && item.entry.operationId === operationId)) {
+        continue;
+      }
+      const baseMeta = record.meta && typeof record.meta === 'object' ? record.meta : {};
+      const source = {
+        receiverOrigin: record.receiverOrigin || '',
+        tokenFingerprint: '',
+        mimeType: record.mimeType || 'audio/webm;codecs=opus',
+        meta: baseMeta,
+        operationId: record.segmentPrefix || operationId,
+        segmentPrefix: record.segmentPrefix || record.operationId,
+        startedAt: record.startedAt || null
+      };
+      const entry = {
+        segmentIndex: Number(record.segmentIndex) || 0,
+        segmentTotal:
+          record.segmentTotal === null || record.segmentTotal === undefined
+            ? null
+            : Number(record.segmentTotal),
+        operationId,
+        blob: record.blob,
+        bytes: Number(record.bytes) || record.blob.size || 0,
+        attempts: Number(record.attempts) || 0,
+        ok: false,
+        upload: null,
+        error: null,
+        metaPatch: record.metaPatch || null,
+        clockPromise: null,
+        wallDurationMs:
+          record.wallDurationMs === null || record.wallDurationMs === undefined
+            ? null
+            : Number(record.wallDurationMs),
+        persisted: true
+      };
+      pendingSegmentUploads.push({ source, entry });
+      restoredDurableSegments.push({
+        sessionId: nonEmptyString(baseMeta.sessionId),
+        operationId,
+        uploaded: false
+      });
+    }
+    // P1-4: browser restart recovery — try once to re-upload restored
+    // segments to their original receiver; failures stay durably queued.
+    if (pendingSegmentUploads.some((item) => item.entry && !item.entry.ok)) {
+      void retryPendingUploads().catch(() => undefined);
+    }
+    return records.length;
+  })();
+  return durableRestorePromise;
 }
 
 /** M09: roll a recording segment long before the receiver's 64 MiB ceiling. */
 export const MAX_SEGMENT_BYTES = 16 * 1024 * 1024;
+// P1-4: also bound a single sealed slice by wall-clock time so long 128 kbps
+// recordings never accumulate unbounded in-memory blobs before a byte roll.
+export const MAX_SEGMENT_DURATION_MS = 5 * 60 * 1000;
 const MAX_SEGMENT_UPLOAD_RETRIES = 2;
 
 /** Per-segment idempotency key: retries of the same segment never create a second card. */
@@ -381,10 +920,21 @@ function uploadViaWs(config, meta, blob, mimeType) {
         return;
       }
       if (message.type === 'saved') {
+        const cardId = typeof message.cardId === 'string' ? message.cardId.trim() : '';
+        if (!cardId) {
+          // P1-5: a "saved" frame without a cardId is not proof of a card.
+          finish({
+            ok: false,
+            transport: 'websocket',
+            missingReceipt: true,
+            error: 'WebSocket saved 回执缺少 cardId：已保留分片待重试'
+          });
+          return;
+        }
         finish({
           ok: true,
           transport: 'websocket',
-          cardId: message.cardId || null,
+          cardId,
           anchor: message.anchor || null,
           idempotent_replay: message.idempotent_replay === true,
           duplicate: message.duplicate === true,
@@ -499,7 +1049,8 @@ async function uploadViaBinary(config, meta, blob, mimeType) {
       },
       body: blob,
       signal: controller.signal,
-      cache: 'no-store'
+      cache: 'no-store',
+      redirect: 'error'
     });
     const text = await res.text();
     let json = null;
@@ -516,10 +1067,19 @@ async function uploadViaBinary(config, meta, blob, mimeType) {
         error: (json && json.error) || `HTTP ${res.status}`
       };
     }
+    const cardId = json && typeof json.cardId === 'string' ? json.cardId.trim() : '';
+    if (!cardId) {
+      return {
+        ok: false,
+        transport: 'binary',
+        missingReceipt: true,
+        error: '二进制上传返回 2xx 但没有 cardId：结果未知，已保留分片待重试'
+      };
+    }
     return {
       ok: true,
       transport: 'binary',
-      cardId: (json && json.cardId) || null,
+      cardId,
       anchor: (json && json.anchor) || null,
       idempotent_replay: !!(json && json.idempotent_replay),
       duplicate: !!(json && json.duplicate),
@@ -823,7 +1383,7 @@ async function uploadRecordingBlob(source, entry, meta, blob, mimeType) {
   }
 }
 
-async function deliverSegmentUpload(source, entry) {
+async function deliverSegmentUpload(source, entry, options = {}) {
   if (!entry.blob) return entry;
   const enqueuedOrigin = typeof source.receiverOrigin === 'string' ? source.receiverOrigin : '';
   const enqueuedFingerprint =
@@ -844,8 +1404,15 @@ async function deliverSegmentUpload(source, entry) {
   );
   entry.attempts += 1;
   entry.upload = upload;
-  entry.ok = !!upload.ok;
-  entry.error = upload.ok ? null : upload.error || '上传失败';
+  // P1-5: only a valid business receipt carrying a real cardId proves the
+  // receiver wrote the card. HTTP 2xx with an empty body / WS "saved" without
+  // cardId is an UNKNOWN outcome: keep the blob and retry with the same key.
+  entry.ok = hasValidUploadReceipt(upload);
+  entry.error = entry.ok
+    ? null
+    : upload && upload.ok === true
+      ? '接收端未返回有效 cardId：结果未知，已保留分片待重试'
+      : (upload && upload.error) || '上传失败';
   if (upload.configStale === true) entry.uploadConfigStale = true;
   if (!entry.ok && upload.authFailed === true) {
     entry.uploadConfigStale = true;
@@ -856,9 +1423,15 @@ async function deliverSegmentUpload(source, entry) {
     entry.authBlockedFingerprint = null;
   }
   if (entry.ok) {
+    const settlement = buildUploadSettlementRecord(source, entry);
+    const settlementKey = settlementKeyFor(settlement);
+    if (settlementKey) pendingUploadedSettlements.set(settlementKey, settlement);
     entry.blob = null;
+    entry.persistError = null;
+    await clearDurableSegment(entry);
     const index = pendingSegmentUploads.findIndex((item) => item.entry === entry);
     if (index >= 0) pendingSegmentUploads.splice(index, 1);
+    if (memoryOnlyPendingCount() === 0) lastStorageError = null;
   } else {
     // Every unconfirmed outcome, including config/port rejection before any
     // network I/O, stays in the isolated pending queue with its blob intact.
@@ -866,8 +1439,14 @@ async function deliverSegmentUpload(source, entry) {
       { ...source, receiverOrigin: enqueuedOrigin, tokenFingerprint: enqueuedFingerprint },
       entry
     );
+    // P1-4: after a transient failure (offline / timeout), persist the sealed
+    // blob to IndexedDB and await the transaction result so counts and storage
+    // warnings reflect true durability before reporting state.
+    await persistSegmentDurably(source, entry, { afterUploadFailure: true });
   }
-  reportPendingAudioState();
+  if (options.reportState !== false) {
+    void reportPendingAudioState();
+  }
   return entry;
 }
 
@@ -918,7 +1497,9 @@ function enqueueSegmentUpload(record, blob, segmentIndex, segmentTotal, options 
     clockPromise: options.clockPromise || null,
     wallDurationMs: normalizeSegmentDurationMs(
       options.wallDurationMs !== undefined ? options.wallDurationMs : null
-    )
+    ),
+    persisted: false,
+    persistError: null
   };
   record.segmentUploads.push(entry);
   const run = async () => {
@@ -931,6 +1512,10 @@ function enqueueSegmentUpload(record, blob, segmentIndex, segmentTotal, options 
       }
       entry.clockPromise = null;
     }
+    // P1-4: persist the sealed blob (metadata + target origin, never a token)
+    // to extension IndexedDB BEFORE any network attempt so a browser restart
+    // or SW sleep cannot lose it. It is only deleted after a valid cardId ACK.
+    await persistSegmentDurably(source, entry);
     return deliverSegmentUpload(source, entry);
   };
   record.uploadChain = record.uploadChain.then(run, run);
@@ -997,22 +1582,14 @@ async function retryPendingUploads() {
   const results = [];
   for (const item of snapshot) {
     if (item.entry.ok || !item.entry.blob) continue;
-    const entry = await deliverSegmentUpload(item.source, item.entry);
-    results.push({
-      ok: !!entry.ok,
-      cardId: (entry.upload && entry.upload.cardId) || null,
-      anchor: (entry.upload && entry.upload.anchor) || null,
-      error: entry.error || null,
-      ...(entry.uploadConfigStale === true ? { credential_stale: true } : {}),
-      segmentIndex: entry.segmentIndex,
-      sessionId: (item.source.meta && item.source.meta.sessionId) || null,
-      operationId: entry.operationId || null
-    });
+    const entry = await deliverSegmentUpload(item.source, item.entry, { reportState: false });
+    results.push(buildUploadSettlementRecord(item.source, entry));
   }
-  reportPendingAudioState();
+  const ack = await reportPendingAudioState(results);
   return {
     results,
-    remainingBySessionId: pendingRemainingBySessionId()
+    remainingBySessionId: allPendingRemainingBySessionId(),
+    ackedOperationIds: ack && Array.isArray(ack.ackedOperationIds) ? ack.ackedOperationIds : []
   };
 }
 
@@ -1031,7 +1608,12 @@ function attachRecorder(record, recorder) {
     record.segmentChunks.push(data);
     record.segmentBytes += data.size;
     record.recordedBytes += data.size;
-    if (record.segmentBytes >= MAX_SEGMENT_BYTES && !record.finishing && !record.rotating) {
+    const segmentAgeMs = Date.now() - (record.segmentStartedAt || record.startedAt || Date.now());
+    if (
+      (record.segmentBytes >= MAX_SEGMENT_BYTES || segmentAgeMs >= MAX_SEGMENT_DURATION_MS) &&
+      !record.finishing &&
+      !record.rotating
+    ) {
       void rotateSegment(record);
     }
   };
@@ -1040,6 +1622,13 @@ function attachRecorder(record, recorder) {
   };
   recorder.onerror = (event) => {
     console.warn('[studydesk] recorder error', errObj(event && event.error));
+    // P1-5: a recorder error is an explicit interruption. Never keep
+    // reporting "recording" for a dead recorder.
+    record.interruptedAt = new Date().toISOString();
+    record.restartError = errText((event && event.error) || new Error('录音器错误'));
+    if (active === record && !record.finishing) {
+      void sealInterruptedRecording(record);
+    }
   };
 }
 
@@ -1077,6 +1666,7 @@ function startNextRecorder(record) {
 async function rotateSegment(record) {
   if (!record || record.finishing || record.rotating) return;
   record.rotating = true;
+  let sealAfterRoll = false;
   const task = (async () => {
     try {
       if (record.recorder && record.recorder.state !== 'inactive') {
@@ -1095,7 +1685,24 @@ async function rotateSegment(record) {
       const segmentIndex = record.segmentIndex;
       record.segmentIndex += 1;
       const ending = record.finishing || record.track.readyState === 'ended';
-      if (!ending) startNextRecorder(record);
+      if (!ending) {
+        if (memoryOnlyPendingCount() > 0) {
+          record.interruptedAt = record.interruptedAt || new Date().toISOString();
+          record.restartError = OFFLINE_STORAGE_WARNING;
+          sealAfterRoll = true;
+        } else {
+          // P1-5: never silently continue with a dead recorder after a roll. A
+          // failed restart seals what we already have and marks the
+          // interruption instant instead of pretending recording continued.
+          const nextRecorder = startNextRecorder(record);
+          if (!nextRecorder) {
+            record.interruptedAt = new Date().toISOString();
+            // finishRecording awaits record.rotatePromise, so seal AFTER this
+            // roll task clears it instead of deadlocking on ourselves.
+            sealAfterRoll = true;
+          }
+        }
+      }
       const clockPromise =
         blob.size > 0
           ? requestSegmentClock(record, segmentIndex, segmentStartedAt, segmentEndedAt, {
@@ -1115,6 +1722,31 @@ async function rotateSegment(record) {
   })();
   record.rotatePromise = task;
   await task;
+  if (sealAfterRoll && active === record && !record.finishing) {
+    await sealInterruptedRecording(record);
+  }
+}
+
+/**
+ * P1-5: recorder died mid-recording (roll restart failure / recorder error).
+ * Seal the already-captured audio immediately and report the interruption
+ * instant so the SW can settle the tail honestly instead of showing a fake
+ * "recording" state forever.
+ */
+async function sealInterruptedRecording(record) {
+  if (!record) return { ok: false, error: '录音会话不存在' };
+  const interruptedAt = record.interruptedAt || new Date().toISOString();
+  try {
+    const result = await finishRecording('recorder-interrupted', record.ownerId || null, {
+      interruptedAt,
+      captions: [],
+      captionIntervals: [],
+      captionCoverageSeconds: null
+    });
+    return { ...result, interruptedAt };
+  } catch (error) {
+    return { ok: false, interruptedAt, error: errText(error) };
+  }
 }
 
 async function startRecording(msg) {
@@ -1122,6 +1754,13 @@ async function startRecording(msg) {
   // that fails to start must never tear down the first tab's active session.
   if (active) return { ok: false, error: `已有录音在进行（${active.label}）` };
   if (starting) return { ok: false, error: `另一标签页正在启动录音（${starting.label}）` };
+  if (memoryOnlyPendingCount() > 0) {
+    return {
+      ok: false,
+      code: 'storage_full',
+      error: `${OFFLINE_STORAGE_WARNING}（当前有 ${memoryOnlyPendingCount()} 段录音仅在内存中，已暂停新建离线录音）`
+    };
+  }
   const { streamId, tabId = null, label = `audio-${Date.now()}`, meta = {}, config = {} } = msg;
   if (!streamId) return { ok: false, error: '缺少音频流 ID' };
   if (!config || !config.receiverUrl || !config.token) {
@@ -1135,11 +1774,13 @@ async function startRecording(msg) {
   const segmentPrefix =
     (typeof msg.segmentOperationIdPrefix === 'string' && msg.segmentOperationIdPrefix.trim()) ||
     operationId;
-  starting = { ownerId, label, startedAt: Date.now() };
+  const startToken = { ownerId, label, startedAt: Date.now(), aborted: false };
+  starting = startToken;
   const abortStarting = (error) => {
     clearStarting(ownerId);
     return { ok: false, error, ownerId, code: 'start_failed' };
   };
+  const startCancelled = () => starting !== startToken || startToken.aborted === true;
   const startedAt = Date.now();
   let stream;
   try {
@@ -1149,6 +1790,16 @@ async function startRecording(msg) {
     });
   } catch (error) {
     return abortStarting(`getUserMedia 失败：${errText(error)}`);
+  }
+  // P1-8: ABORT arrived while getUserMedia was still pending (late streamId /
+  // SW-side timeout). Drop the stream instead of starting a surprise recording.
+  if (startCancelled()) {
+    try {
+      stream.getTracks().forEach((item) => item.stop());
+    } catch {
+      /* ignore */
+    }
+    return { ok: false, ownerId, code: 'start_aborted', error: '录音启动已取消（迟到音频流已释放）' };
   }
   const track = stream.getAudioTracks()[0];
   if (!track) {
@@ -1176,11 +1827,26 @@ async function startRecording(msg) {
     monitor = {
       enabled: true,
       state: monitorContext.state,
-      sampleRate: monitorContext.sampleRate
+      sampleRate: monitorContext.sampleRate,
+      resumed: monitorContext.state === 'running'
     };
   } catch (error) {
     monitor = { enabled: false, error: errText(error) };
   }
+  if (startCancelled()) {
+    await releaseStream(stream, monitorSource, monitorContext);
+    return { ok: false, ownerId, code: 'start_aborted', error: '录音启动已取消（迟到音频流已释放）' };
+  }
+  const autoTrack =
+    msg.autoTrack === true ||
+    meta.kind === 'web_distill' ||
+    meta.track === 'distill' ||
+    (typeof meta.sessionId === 'string' && /^auto-/.test(meta.sessionId));
+  const localSessionId = Number(
+    msg.localSessionId !== undefined && msg.localSessionId !== null
+      ? msg.localSessionId
+      : meta.localSessionId
+  );
   const chosenMime = chooseMimeType();
   const record = {
     label,
@@ -1188,6 +1854,8 @@ async function startRecording(msg) {
     ownerId,
     operationId,
     segmentPrefix,
+    autoTrack,
+    localSessionId: Number.isFinite(localSessionId) && localSessionId > 0 ? localSessionId : null,
     meta: { ...meta, operationId },
     receiverOrigin: receiverOriginForUrl(config.receiverUrl),
     tokenFingerprint: tokenFingerprint(config.token),
@@ -1213,17 +1881,27 @@ async function startRecording(msg) {
     stopResolve: null,
     stopReason: null,
     finishing: false,
-    restartError: null
+    restartError: null,
+    interruptedAt: null
   };
   const recorder = startNextRecorder(record);
   if (!recorder) {
     await releaseStream(stream, monitorSource, monitorContext);
     return abortStarting(`MediaRecorder 初始化失败：${record.restartError || '未知错误'}`);
   }
+  if (startCancelled()) {
+    try {
+      if (recorder.state !== 'inactive') recorder.stop();
+    } catch {
+      /* ignore */
+    }
+    await releaseStream(stream, monitorSource, monitorContext);
+    return { ok: false, ownerId, code: 'start_aborted', error: '录音启动已取消（迟到音频流已释放）' };
+  }
   record.mimeType = recorder.mimeType || record.mimeType;
   clearStarting(ownerId);
   track.addEventListener('ended', () => {
-    if (active && !active.finishing) void finishRecording('track-ended');
+    if (active && !active.finishing) void finishRecording('track-ended', active.ownerId || null);
   });
   active = record;
   return {
@@ -1233,9 +1911,13 @@ async function startRecording(msg) {
     operationId,
     startedAt: new Date(startedAt).toISOString(),
     mimeType: record.mimeType,
-    monitor,
+    monitor: {
+      ...monitor,
+      playback: monitorPlaybackStatus(monitor)
+    },
     track: snapshotTrack(track),
-    segmentBytesLimit: MAX_SEGMENT_BYTES
+    segmentBytesLimit: MAX_SEGMENT_BYTES,
+    autoTrack
   };
 }
 
@@ -1292,7 +1974,10 @@ function patchMeta(patch, ownerId, operationId = '') {
 async function finishRecording(reason = 'manual', ownerId = null, finalMetaPatch = null) {
   const record = active;
   if (!record) return { ok: false, error: '当前没有进行中的录音' };
-  if (ownerId && record.ownerId && record.ownerId !== ownerId) {
+  // P0-2: never stop an active recording without a matching explicit owner.
+  // An empty ownerId used to stop whatever recorder was active (another tab's
+  // manual recording). Require the owner the caller believes it owns.
+  if (!ownerId || !record.ownerId || record.ownerId !== ownerId) {
     return { ok: false, code: 'not_owner', error: '当前录音属于另一个标签会话，已拒绝停止' };
   }
   if (record.finishing) return { ok: false, error: '录音正在收尾，请稍候' };
@@ -1368,34 +2053,58 @@ async function finishRecording(reason = 'manual', ownerId = null, finalMetaPatch
         ...(lastSegment.error ? { error: lastSegment.error } : {})
       }
     : { ok: false, transport: 'none', error: '没有可上传的录音分片' };
-  const success = segments.length > 0 && failed.length === 0;
+  const interrupted = !!record.restartError || !!record.interruptedAt;
+  const success = segments.length > 0 && failed.length === 0 && !interrupted;
   const result = {
     ok: success,
     label: record.label,
     ownerId: record.ownerId || null,
     operationId: record.operationId || record.meta.operationId || null,
     sessionId: (record.meta && record.meta.sessionId) || null,
+    localSessionId: record.localSessionId ?? null,
     durationMs,
     blobBytes: segments.reduce((sum, segment) => sum + (segment.bytes || 0), 0),
     mimeType: record.mimeType,
     stopReason: reason,
-    monitor: record.monitor,
+    monitor: {
+      ...record.monitor,
+      state: record.monitorContext ? record.monitorContext.state : record.monitor?.state,
+      playback: monitorPlaybackStatus({
+        ...record.monitor,
+        state: record.monitorContext ? record.monitorContext.state : record.monitor?.state
+      })
+    },
+    recorderState: record.recorder ? record.recorder.state : 'inactive',
+    trackState: record.track ? record.track.readyState : 'ended',
+    interrupted,
+    interruptedAt: record.interruptedAt || null,
+    restartError: record.restartError || null,
+    autoTrack: record.autoTrack === true,
     segmentTotal: record.segmentTotal,
     segments,
     pendingUploads: pendingSegmentUploads.length,
-    remainingBySessionId: pendingRemainingBySessionId(),
+    remainingBySessionId: allPendingRemainingBySessionId(),
     pendingError: pendingSegmentError(),
     backgroundUploadsBySessionId: backgroundUploadsBySessionId(),
+    durableAudioCount: durablePendingCount(),
+    memoryOnlyPendingCount: memoryOnlyPendingCount(),
+    storageError: pendingStorageError(),
+    storageBlocked: memoryOnlyPendingCount() > 0,
+    pendingSettlementCount: pendingUploadedSettlements.size,
+    unackedSettlementsBySessionId: unackedSettlementsBySessionId(),
+    unackedOperationIds: unackedOperationIds(),
     upload,
-    error: success
-      ? null
+    error: interrupted
+      ? `录音在 ${record.interruptedAt || new Date().toISOString()} 中断：${record.restartError || '录音器停止'}`
       : failed.length > 0
         ? failed
             .map(
               (segment) => `分片 ${segment.segmentIndex} 上传失败：${segment.error || '未知错误'}`
             )
             .join('；')
-        : '上传失败',
+        : success
+          ? null
+          : '上传失败',
     at: new Date().toISOString()
   };
   lastCompleted = result;
@@ -1416,6 +2125,52 @@ async function rotateLesson(message = {}) {
   const ownerId = typeof message.ownerId === 'string' ? message.ownerId : '';
   if (ownerId && record.ownerId && record.ownerId !== ownerId) {
     return { ok: false, code: 'not_owner', error: '当前录音属于另一个标签会话，已拒绝切换讲次' };
+  }
+  // P0-2: dual strong validation. The old track must be an AUTOMATIC track and
+  // its owner / source tab / operationId / sessionId must all match, or we
+  // only switch the screenshot session and never touch this recorder.
+  if (record.autoTrack !== true) {
+    return {
+      ok: false,
+      code: 'not_automatic',
+      error: '当前录音不是自动蒸馏轨（可能是手动录音），已拒绝换讲'
+    };
+  }
+  if (!ownerId || !record.ownerId || ownerId !== record.ownerId) {
+    return {
+      ok: false,
+      code: 'not_owner',
+      error: '缺少或错误的录音 owner，已拒绝切换讲次'
+    };
+  }
+  const requestedTabId = Number(message.tabId);
+  if (
+    Number.isFinite(requestedTabId) &&
+    requestedTabId > 0 &&
+    Number(record.tabId) !== requestedTabId
+  ) {
+    return {
+      ok: false,
+      code: 'context_mismatch',
+      error: '换讲来源标签与录音标签不一致，已拒绝切换讲次'
+    };
+  }
+  const expectedSessionId = nonEmptyString(message.expectedSessionId);
+  const currentSessionId = nonEmptyString(record.meta && record.meta.sessionId);
+  if (expectedSessionId && currentSessionId && expectedSessionId !== currentSessionId) {
+    return {
+      ok: false,
+      code: 'stale_lesson',
+      error: '录音已切换到新的讲次，忽略旧讲次的换讲请求'
+    };
+  }
+  const expectedOperationId = nonEmptyString(message.expectedOperationId);
+  if (expectedOperationId && record.operationId && expectedOperationId !== record.operationId) {
+    return {
+      ok: false,
+      code: 'stale_lesson',
+      error: '录音分片已滚动到新的操作号，忽略旧讲次的换讲请求'
+    };
   }
   if (record.finishing) return { ok: false, error: '录音正在收尾，请稍候' };
   const nextMeta = message.meta && typeof message.meta === 'object' ? message.meta : null;
@@ -1488,7 +2243,7 @@ async function rotateLesson(message = {}) {
                 captionCoverageSeconds: null
               };
         if (
-          (!Array.isArray(patch.captions) || patch.captions.length === 0) &&
+          !Object.prototype.hasOwnProperty.call(patch, 'captions') &&
           Array.isArray(record.meta.captions) &&
           record.meta.captions.length > 0
         ) {
@@ -1508,6 +2263,16 @@ async function rotateLesson(message = {}) {
                 : null
           };
         }
+        // P1-7: preserve truncation metadata on the final slice of Lesson A.
+        if (
+          patch.captionsTruncated === undefined &&
+          record.meta.captionsTruncated !== undefined
+        ) {
+          patch = { ...patch, captionsTruncated: record.meta.captionsTruncated === true };
+        }
+        if (patch.truncated !== undefined && patch.captionsTruncated === undefined) {
+          patch = { ...patch, captionsTruncated: patch.truncated === true };
+        }
         enqueueSegmentUpload(record, blob, segmentIndex, null, {
           metaPatch: patch,
           wallDurationMs: Math.max(0, segmentEndedAt - lessonStartedAt)
@@ -1521,6 +2286,7 @@ async function rotateLesson(message = {}) {
         );
         return {
           sessionId: lessonSessionId,
+          localSessionId: record.localSessionId,
           label: lessonLabel,
           ownerId: lessonOwnerId,
           previousOperationId,
@@ -1559,6 +2325,10 @@ async function rotateLesson(message = {}) {
         nextOperationId;
       record.operationId = nextOperationId;
       record.segmentPrefix = nextSegmentPrefix;
+      record.localSessionId = Number.isFinite(Number(message.localSessionId))
+        ? Number(message.localSessionId)
+        : record.localSessionId;
+      record.interruptedAt = null;
       record.segmentIndex = 0;
       record.segmentTotal = null;
       record.segmentUploads = [];
@@ -1583,7 +2353,12 @@ async function rotateLesson(message = {}) {
       record.startedAt = nextStartedAtMs;
       record.segmentStartedAt = nextStartedAtMs;
       record.restartError = null;
-      const nextRecorder = startNextRecorder(record);
+      const blockedByStorage = memoryOnlyPendingCount() > 0;
+      const nextRecorder = blockedByStorage ? null : startNextRecorder(record);
+      if (blockedByStorage) {
+        record.interruptedAt = record.interruptedAt || new Date().toISOString();
+        record.restartError = OFFLINE_STORAGE_WARNING;
+      }
 
       if (lessonEntries.length > 0) {
         trackBackgroundUpload(
@@ -1623,10 +2398,13 @@ async function rotateLesson(message = {}) {
         return {
           ...immediateSummary,
           ok: false,
+          ...(blockedByStorage ? { code: 'storage_full' } : {}),
           rotated: false,
           stopped: true,
           audioPending: lessonEntries.length > 0,
-          error: `新讲次 MediaRecorder 初始化失败：${record.restartError || '未知错误'}`
+          error: blockedByStorage
+            ? OFFLINE_STORAGE_WARNING
+            : `新讲次 MediaRecorder 初始化失败：${record.restartError || '未知错误'}`
         };
       }
       record.mimeType = nextRecorder.mimeType || record.mimeType;
@@ -1663,24 +2441,46 @@ function getState() {
       ? {
           label: active.label,
           ownerId: active.ownerId || null,
+          // P1-3/P0-2: authoritative context for SW restart recovery and owner
+          // verification — tab, clock checkpoints, old session/operation ids.
+          tabId: Number.isFinite(Number(active.tabId)) ? Number(active.tabId) : null,
           operationId: active.operationId || null,
           sessionId: (active.meta && active.meta.sessionId) || null,
+          localSessionId: active.localSessionId ?? null,
+          autoTrack: active.autoTrack === true,
           startedAt: active.startedAt,
+          segmentStartedAt: active.segmentStartedAt || null,
           elapsedMs: Date.now() - active.startedAt,
           bytesSoFar: active.recordedBytes,
           segmentBytes: active.segmentBytes,
           segmentIndex: active.segmentIndex,
           recorderState: active.recorder ? active.recorder.state : 'inactive',
+          recorderActive: !!(active.recorder && active.recorder.state === 'recording'),
+          trackReadyState: active.track ? active.track.readyState : 'ended',
           mimeType: active.mimeType,
           monitor: active.monitor,
-          uploading: !!active.finishing
+          playback: monitorPlaybackStatus({
+            ...(active.monitor || {}),
+            state: active.monitorContext ? active.monitorContext.state : active.monitor?.state
+          }),
+          uploading: !!active.finishing,
+          interruptedAt: active.interruptedAt || null,
+          restartError: active.restartError || null
         }
       : null,
     pendingUploads: pendingSegmentUploads.length,
-    remainingBySessionId: pendingRemainingBySessionId(),
+    remainingBySessionId: allPendingRemainingBySessionId(),
     pendingError: pendingSegmentError(),
     backgroundUploads: backgroundUploadJobs.size,
     backgroundUploadsBySessionId: backgroundUploadsBySessionId(),
+    durableAudioCount: durablePendingCount(),
+    memoryOnlyPendingCount: memoryOnlyPendingCount(),
+    storageError: pendingStorageError(),
+    storageBlocked: memoryOnlyPendingCount() > 0,
+    pendingSettlementCount: pendingUploadedSettlements.size,
+    unackedSettlementsBySessionId: unackedSettlementsBySessionId(),
+    unackedOperationIds: unackedOperationIds(),
+    uploaded: pendingUploadedSettlementsList(),
     lastCompleted
   };
 }
@@ -1690,6 +2490,15 @@ function registerOffscreenMessageHandler() {
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!message || message.target !== 'offscreen') return false;
     const run = async () => {
+      // P1-4: finish the IndexedDB boot restore before answering STATE/PING/
+      // RETRY so restored blobs are counted and retried, never reported lost.
+      if (durableRestorePromise) {
+        try {
+          await durableRestorePromise;
+        } catch {
+          /* restore failure keeps in-memory state */
+        }
+      }
       switch (message.type) {
         case 'SD_OFFSCREEN_PING':
           return {
@@ -1698,16 +2507,27 @@ function registerOffscreenMessageHandler() {
               ? {
                   label: active.label,
                   ownerId: active.ownerId || null,
+                  tabId: Number.isFinite(Number(active.tabId)) ? Number(active.tabId) : null,
+                  sessionId: (active.meta && active.meta.sessionId) || null,
+                  recorderState: active.recorder ? active.recorder.state : 'inactive',
                   elapsedMs: Date.now() - active.startedAt,
                   uploading: !!active.finishing
                 }
               : null,
             starting: starting ? { label: starting.label, ownerId: starting.ownerId } : null,
             pendingUploads: pendingSegmentUploads.length,
-            remainingBySessionId: pendingRemainingBySessionId(),
+            remainingBySessionId: allPendingRemainingBySessionId(),
             pendingError: pendingSegmentError(),
             backgroundUploads: backgroundUploadJobs.size,
-            backgroundUploadsBySessionId: backgroundUploadsBySessionId()
+            backgroundUploadsBySessionId: backgroundUploadsBySessionId(),
+            durableAudioCount: durablePendingCount(),
+            memoryOnlyPendingCount: memoryOnlyPendingCount(),
+            storageError: pendingStorageError(),
+            storageBlocked: memoryOnlyPendingCount() > 0,
+            pendingSettlementCount: pendingUploadedSettlements.size,
+            unackedSettlementsBySessionId: unackedSettlementsBySessionId(),
+            unackedOperationIds: unackedOperationIds(),
+            uploaded: pendingUploadedSettlementsList()
           };
         case 'SD_OFFSCREEN_START':
           return await startRecording(message);
@@ -1733,12 +2553,21 @@ function registerOffscreenMessageHandler() {
             remainingBySessionId: retry.remainingBySessionId,
             backgroundUploads: backgroundUploadJobs.size,
             backgroundUploadsBySessionId: backgroundUploadsBySessionId(),
+            durableAudioCount: durablePendingCount(),
+            memoryOnlyPendingCount: memoryOnlyPendingCount(),
+            storageError: pendingStorageError(),
+            storageBlocked: memoryOnlyPendingCount() > 0,
+            pendingSettlementCount: pendingUploadedSettlements.size,
+            unackedSettlementsBySessionId: unackedSettlementsBySessionId(),
+            unackedOperationIds: unackedOperationIds(),
+            ackedOperationIds: retry.ackedOperationIds,
             pendingError: pendingSegmentError()
           };
         }
         case 'SD_OFFSCREEN_ABORT': {
           const ownerId = typeof message.ownerId === 'string' ? message.ownerId : '';
           if (starting && (!ownerId || starting.ownerId === ownerId)) {
+            starting.aborted = true;
             starting = null;
             return { ok: true, aborted: 'starting' };
           }
@@ -1770,3 +2599,4 @@ function registerOffscreenMessageHandler() {
 }
 
 registerOffscreenMessageHandler();
+void restoreSealedAudioSegments();

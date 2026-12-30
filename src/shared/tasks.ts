@@ -55,6 +55,8 @@ export interface DistillTask {
   sessionId?: string;
   /** True when the task owns or references recorded audio, even if its duration is unknown. */
   hasAudio?: boolean;
+  /** Effective audio-capture intent persisted at creation (never inferred from material). */
+  captureAudio?: boolean;
   /** Explicit member card IDs (extension promotion / membership persistence). */
   cardIds?: string[];
   /** Explicit audio card IDs referenced by this task. */
@@ -151,6 +153,8 @@ export interface StartWebDistillInput {
   captureAudio?: boolean;
   /** ASR execution mode for background distill: realtime rolling vs offline batch submission. */
   asrMode?: 'realtime' | 'offline';
+  /** Explicit ASR engine lock for this run (settings provider is used when omitted). */
+  asrProvider?: 'local-whisper' | 'macos-speech' | 'openai-api';
   /** Opt-in consent to fall back to full-viewport capture when no video frame can be extracted (default false). */
   allowViewportFallback?: boolean;
   /** Optional frame sampling strategy for download_url mode. */
@@ -228,6 +232,7 @@ export interface UpdateDistillTaskInput {
   source?: string;
   sessionId?: string;
   hasAudio?: boolean;
+  captureAudio?: boolean;
   cardIds?: string[];
   audioCardIds?: string[];
   frameLimitReached?: boolean;

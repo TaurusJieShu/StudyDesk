@@ -25,6 +25,20 @@ async function captureWindow(app: ElectronApplication, name: string): Promise<st
   return outPath;
 }
 
+/**
+ * #312: history and focus/detach actions moved into the compact `…` menu.
+ * Open the menu, click the requested item, and wait for the menu to close.
+ */
+async function openNotesMoreAction(page: Page, testId: string): Promise<void> {
+  await page.getByTestId('notes-more-menu-trigger').click();
+  const item = page.getByTestId(testId);
+  if (await item.isVisible().catch(() => false)) {
+    await item.click();
+    return;
+  }
+  await page.getByTestId('notes-more-menu').waitFor({ state: 'detached', timeout: 10_000 });
+}
+
 async function setContentSize(
   app: ElectronApplication,
   width: number,
@@ -204,14 +218,14 @@ test('遮挡：课程→队列/笔记/设置→返回、笔记与策略弹层、
     expect(Math.abs((restoredSlot?.y ?? 0) - (baseSlot?.y ?? 0))).toBeLessThanOrEqual(2);
 
     // 2) Course -> focused notes page -> return; then docked NotesModal overlay on split screen.
-    await page.getByTestId('toggle-notes-focus').click();
+    await openNotesMoreAction(page, 'toggle-notes-focus');
     await expect(page.getByTestId('notes-module')).toBeVisible();
     await expectCourseVisible(app, false, 'hidden on focused notes page');
-    await page.getByTestId('toggle-notes-focus').click();
+    await openNotesMoreAction(page, 'toggle-notes-focus');
     await expect(page.getByTestId('course-viewport-slot')).toBeVisible();
     await expectCourseVisible(app, true, 'restored from focused notes');
 
-    await page.getByTestId('btn-recent-lesson-notes').click();
+    await openNotesMoreAction(page, 'btn-recent-lesson-notes');
     const notesOverlay = page.locator('.notes-modal-overlay');
     await expect(notesOverlay).toBeVisible();
     // NotesModal must be portaled to document.body, full viewport width, and native view hidden.
@@ -249,7 +263,7 @@ test('遮挡：课程→队列/笔记/设置→返回、笔记与策略弹层、
     await expect
       .poll(async () => (await snapshot(app!)).diagnostics.selectionActive, { timeout: 6_000 })
       .toBe(true);
-    await page.getByTestId('btn-recent-lesson-notes').click();
+    await openNotesMoreAction(page, 'btn-recent-lesson-notes');
     await expectCourseVisible(app, false, 'hidden during selection when modal opens');
     await expect
       .poll(async () => (await snapshot(app!)).diagnostics.selectionActive, { timeout: 6_000 })
@@ -743,11 +757,12 @@ test('笔记 #1 与三端点 #2：单行提示、工具栏不裁切、Windows �
       };
     });
     expect(phInfo.spanHeight).toBeLessThanOrEqual(phInfo.lineHeight * 1.3);
-    // Toolbar actions live inside a horizontal scroll strip (no CSS clipping cut-off); scroll them into view and check reachability.
+    // #312: topbar actions stay a fixed 3×28px cluster ending inside the panel.
     expect(phInfo.toolbarViewportRight).toBeLessThanOrEqual(1441);
-    await page.getByTestId('btn-promote-quick').scrollIntoViewIfNeeded();
-    const widePromoteBox = await page.getByTestId('btn-promote-quick').boundingBox();
-    expect((widePromoteBox?.x ?? 0) + (widePromoteBox?.width ?? 0)).toBeLessThanOrEqual(1441);
+    const wideActionsBox = await page
+      .locator('.notes-panel .panel-toolbar .toolbar-actions')
+      .boundingBox();
+    expect((wideActionsBox?.x ?? 0) + (wideActionsBox?.width ?? 0)).toBeLessThanOrEqual(1441);
     // Narrow window 900x640: placeholder remains single-line and toolbar buttons reachable & unclipped inside scroll container.
     await setContentSize(app, 900, 640);
     const narrowPh = await placeholder.evaluate((el) => {
@@ -756,10 +771,13 @@ test('笔记 #1 与三端点 #2：单行提示、工具栏不裁切、Windows �
       return { height: spanBox.height, lineHeight: parseFloat(getComputedStyle(span).lineHeight) };
     });
     expect(narrowPh.height).toBeLessThanOrEqual(narrowPh.lineHeight * 1.3);
-    const promoteBtn = page.getByTestId('btn-promote-quick');
-    await expect(promoteBtn).toBeAttached();
-    await promoteBtn.scrollIntoViewIfNeeded();
-    const promoteBox = await promoteBtn.boundingBox();
+    const narrowActions = page.locator('.notes-panel .panel-toolbar .toolbar-actions');
+    await expect(narrowActions).toBeAttached();
+    const narrowActionsBox = await narrowActions.boundingBox();
+    await page.getByTestId('notes-more-menu-trigger').click();
+    const promoteBox = await page.getByTestId('notes-more-promote').boundingBox();
+    await page.keyboard.press('Escape');
+    expect(narrowActionsBox).not.toBeNull();
     expect(promoteBox).not.toBeNull();
     const panelBox = await page.locator('.notes-panel').boundingBox();
     expect((promoteBox?.x ?? 0) + (promoteBox?.width ?? 0)).toBeLessThanOrEqual(
@@ -775,8 +793,9 @@ test('笔记 #1 与三端点 #2：单行提示、工具栏不裁切、Windows �
       });
       window.dispatchEvent(new Event('resize'));
     });
-    await page.getByTestId('toggle-notes-focus').click();
+    await openNotesMoreAction(page, 'toggle-notes-focus');
     await expect(page.getByTestId('notes-module')).toBeVisible();
+    await page.getByTestId('notes-mode-notes').click();
     const winHint = '随手记（Ctrl+Shift+T 插时刻 · Ctrl+V 贴图 · Ctrl+S 保存）';
     await expect(page.getByTestId('live-md-empty-placeholder')).toHaveText(winHint);
     // Windows modifier click via Control+Shift+T inside editor:

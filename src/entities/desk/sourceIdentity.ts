@@ -5,7 +5,12 @@ import { hasNoteContent } from '../notes/notesVault';
 import { splitDocument } from '../notes/frontmatterCodec';
 import { hasControlCharacters } from '../notes/obsidianUri';
 import { computeVideoFileSha256, isAllowedVideoExtension } from '../notes/vaultVideoStorage';
-import { canonicalizeLessonUrl, formatLessonLabel, normalizeCourseUrl } from '../../shared/url';
+import { canonicalizeLessonUrl, normalizeCourseUrl } from '../../shared/url';
+import {
+  isPrivateOrLocalHost,
+  safeUrlDisplayLabel
+} from '../../shared/urlPrivacy';
+import { platformVideoIdFromUrl } from '../../shared/mediaIdentity';
 
 export const SHORT_LINK_HOSTS: ReadonlySet<string> = new Set([
   'b23.tv',
@@ -233,6 +238,36 @@ function rawAuthorityOf(raw: string): string | null {
   return end >= 0 ? withoutScheme.slice(0, end) : withoutScheme;
 }
 
+function isKnownContainerUrl(url: URL, host: string): boolean {
+  const pathname = url.pathname.replace(/\/+$/, '') || '/';
+  const isBilibili = host === 'bilibili.com' || host.endsWith('.bilibili.com');
+  const isYoutube =
+    host === 'youtube.com' ||
+    host.endsWith('.youtube.com') ||
+    host === 'youtu.be' ||
+    host.endsWith('.youtu.be');
+  if (isYoutube) {
+    if (pathname === '/playlist' && !url.searchParams.get('v')) return true;
+    if (pathname === '/watch' && !url.searchParams.get('v')) return true;
+    if (
+      /^\/(?:channel\/[^/]+|@[^/]+|c\/[^/]+|user\/[^/]+|feed\/[^/]+|results|#)/i.test(pathname)
+    ) {
+      return true;
+    }
+    if (pathname === '/' && !url.searchParams.get('v')) return true;
+  }
+  if (isBilibili) {
+    if (host === 'space.bilibili.com') return true;
+    if (pathname === '/video') return true;
+    if (
+      /^\/(?:space\/|v\/|favlist|medialist|list|channel\/|account\/|bangumi\/)/i.test(pathname)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Validates and normalizes a pasted video/web URL without any network access.
  * Short links are rejected so the main process can never follow arbitrary
@@ -291,6 +326,12 @@ export function parseWebSource(raw: unknown): WebSourceParseResult {
   const host = url.hostname.toLowerCase().replace(/\.+$/, '');
   if (!isPlausibleHttpHost(host)) {
     return invalidWeb('pseudo_url', '链接缺少有效域名，请粘贴完整的视频链接');
+  }
+  if (isPrivateOrLocalHost(host)) {
+    return invalidWeb('pseudo_url', '仅支持公开单视频链接，不能使用本机、局域网或私有地址');
+  }
+  if (isKnownContainerUrl(url, host)) {
+    return invalidWeb('invalid_url', '该链接是播放列表、频道或列表页，请粘贴具体单视频链接');
   }
   if (isShortLinkHost(host)) {
     return invalidWeb('short_link', '检测到短链接，无法在本地确认完整视频地址；请粘贴完整视频链接');
@@ -360,6 +401,11 @@ export function parseWebSource(raw: unknown): WebSourceParseResult {
   if (!canonicalUrl) {
     return invalidWeb('invalid_url', '链接格式无效');
   }
+  const mediaIdentity = platform === 'youtube' ? platformVideoIdFromUrl(url.toString()) : null;
+  const youtubeLabel =
+    mediaIdentity?.videoId && /^[A-Za-z0-9_-]{6,20}$/.test(mediaIdentity.videoId)
+      ? `YouTube ${mediaIdentity.videoId}`
+      : null;
   return {
     ok: true,
     status: 'valid',
@@ -369,7 +415,7 @@ export function parseWebSource(raw: unknown): WebSourceParseResult {
     platform,
     bvid: null,
     page: null,
-    label: formatLessonLabel('', canonicalUrl)
+    label: youtubeLabel ?? safeUrlDisplayLabel(canonicalUrl)
   };
 }
 

@@ -176,6 +176,27 @@ describe('no-host-Node MCP runtime and macOS runtime gates', () => {
     expect(entry.env).not.toHaveProperty('STUDYDESK_TOKEN');
   });
 
+  it('ships video-mcp-tools.mjs in both macOS and Windows runtime payload manifests', () => {
+    const mac = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'package-mac.mjs'), 'utf8');
+    const win = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'package-win.mjs'), 'utf8');
+    expect(mac).toContain("'video-mcp-tools.mjs'");
+    expect(win.match(/video-mcp-tools\.mjs/g)?.length ?? 0).toBeGreaterThanOrEqual(3);
+    const payload = fs.readFileSync(
+      path.join(REPO_ROOT, 'scripts', 'video-mcp-tools.mjs'),
+      'utf8'
+    );
+    for (const name of [
+      'get_app_status',
+      'start_video_distill',
+      'get_task',
+      'retry_task',
+      'cancel_task',
+      'read_note'
+    ]) {
+      expect(payload).toContain(name);
+    }
+  });
+
   it('gates macOS native SpeechAnalyzer to darwin with Darwin major >= 25 (macOS 26+)', () => {
     expect(supportsMacOSNativeSpeech('darwin', '23.6.0')).toBe(false); // macOS 14
     expect(supportsMacOSNativeSpeech('darwin', '24.5.0')).toBe(false); // macOS 15
@@ -274,7 +295,7 @@ describe('no-host-Node MCP runtime and macOS runtime gates', () => {
       }
     );
     expect(result.status, `stderr:\n${result.stderr}\nstdout:\n${result.stdout}`).toBe(0);
-    expect(result.stdout).toContain('46 个');
+    expect(result.stdout).toContain('52 个');
     expect(result.stdout).toContain('结论：可连接 ✓');
   }, 35_000);
 });

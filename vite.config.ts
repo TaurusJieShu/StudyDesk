@@ -19,6 +19,11 @@ export default defineConfig({
     // Keep formula fonts on the same local origin as the renderer under its CSP.
     assetsInlineLimit: (file) => (/\.(woff2?|ttf)$/i.test(file) ? false : undefined),
     rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('/node_modules/katex/')) return 'katex';
+        }
+      },
       input: {
         index: path.resolve(root, 'src/renderer/index.html'),
         selector: path.resolve(root, 'src/renderer/selector.html')

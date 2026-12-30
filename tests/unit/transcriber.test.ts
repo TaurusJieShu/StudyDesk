@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildWhisperPrompt,
   createTranscriber,
@@ -9,6 +9,7 @@ import {
   ensureSegmentIds,
   findWhisperModel,
   MAX_WHISPER_PROMPT_CHARS,
+  OpenAiApiTranscriber,
   parseOpenAiTranscriptionBody,
   parseSpeechHelperOutput,
   parseWhisperJson,
@@ -183,6 +184,27 @@ describe('A13 timeEstimated + stable segmentId', () => {
 });
 
 describe('buildWhisperPrompt', () => {
+  it('omits URL credentials from a simulated remote transcription form', async () => {
+    const wav = path.join(tmp, 'test.wav');
+    fs.writeFileSync(wav, 'synthetic wav');
+    const fetchMock = vi.fn(async (_url: unknown, init: RequestInit) => {
+      const prompt = (init.body as FormData).get('prompt');
+      expect(String(prompt)).not.toContain('DEMO_MARKER');
+      expect(String(prompt)).not.toContain('token=');
+      return new Response(JSON.stringify({ text: '测试' }), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const transcriber = new OpenAiApiTranscriber(() => ({ enabled: true, baseUrl: 'https://example.test', apiKey: 'synthetic-key', model: 'whisper-1' }));
+      await transcriber.transcribe(wav, { course: 'https://example.test/v?token=DEMO_MARKER' });
+      expect(fetchMock).toHaveBeenCalledOnce();
+    } finally { vi.unstubAllGlobals(); }
+  });
+  it('strips URL credentials from course and custom terms before building the ASR prompt', () => {
+    const prompt = buildWhisperPrompt('https://example.test/video?token=DEMO_MARKER', ['https://example.test/v?token=DEMO_MARKER']);
+    expect(prompt).not.toContain('DEMO_MARKER');
+    expect(prompt).not.toContain('token=');
+  });
   it('includes the course title and default study terms', () => {
     const prompt = buildWhisperPrompt('12.2 二叉树的中序遍历 · 数据结构');
     expect(prompt).toContain('简体中文');

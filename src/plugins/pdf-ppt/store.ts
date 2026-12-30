@@ -826,6 +826,45 @@ export class PdfPptStore {
     return rows.map(rowToExcerpt);
   }
 
+  /** Excerpt image assets referenced by V3 wrong questions (D01). */
+  listQuestionImageRefs(): string[] {
+    const db = this.database();
+    const hasV3 = db
+      .prepare(
+        "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'practice_v3_questions'"
+      )
+      .get() as Row | undefined;
+    const refs = new Set<string>();
+    if (hasV3) {
+      const rows = db
+        .prepare(
+          "SELECT images_json FROM practice_v3_questions WHERE images_json IS NOT NULL AND images_json != '' AND images_json != '[]'"
+        )
+        .all() as Row[];
+      for (const row of rows) {
+        for (const ref of parseTags(row.images_json)) refs.add(ref);
+      }
+    }
+    // Legacy practice_questions may store the pdf excerpt path directly.
+    const hasLegacy = db
+      .prepare(
+        "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'practice_questions'"
+      )
+      .get() as Row | undefined;
+    const legacy = hasLegacy
+      ? (db
+          .prepare(
+            "SELECT image_rel_path FROM practice_questions WHERE image_rel_path IS NOT NULL AND image_rel_path LIKE 'assets/docs/%'"
+          )
+          .all() as Row[])
+      : [];
+    for (const row of legacy) {
+      const value = asString(row.image_rel_path).trim();
+      if (value) refs.add(value);
+    }
+    return [...refs];
+  }
+
   deleteExcerpt(id: string): boolean {
     if (!SAFE_ID.test(id)) return false;
     const result = this.database().prepare('DELETE FROM pdf_excerpts WHERE id = ?').run(id);

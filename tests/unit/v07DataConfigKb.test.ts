@@ -1192,7 +1192,7 @@ describe('v0.7 D05/D06/D07/D12/D14/D15 KB hardening', () => {
       });
       const config = embeddingConfig(server.url, { dimensions: 3 });
       const result = await kb.reindex({ store, vaultRoot, embeddingConfig: config });
-      expect(result.warning).toBeUndefined();
+      expect(result.warning).toContain('维度不符');
       expect(bodies).toHaveLength(2);
       expect(bodies[0]?.dimensions).toBe(3);
       expect(bodies[1]).not.toHaveProperty('dimensions');
@@ -1433,6 +1433,59 @@ describe('v0.7 D05/D06/D07/D12/D14/D15 KB hardening', () => {
       expect(pruned.warning).toBeUndefined();
       expect(pruned.status.chunkCount).toBe(0);
     } finally {
+      kb.close();
+    }
+  });
+
+  it('D06b: a superseded reindex cancels the old paid request and stops later batches', async () => {
+    const calls: number[] = [];
+    let release: (() => void) | null = null;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const server = await startServer(async (req, res, body) => {
+      calls.push(1);
+      const parsed = JSON.parse(body.toString('utf8')) as { input: string[] };
+      if (calls.length === 1) await gate;
+      sendJson(res, 200, {
+        data: parsed.input.map((_, index) => ({ index, embedding: [1, 0, 0] }))
+      });
+    });
+    const { kb, vaultRoot, vault } = createKb();
+    try {
+      for (let index = 0; index < 20; index += 1) {
+        vault.writeNote({
+          subject: '数据结构',
+          course: '课程',
+          lesson: `取消付费-${index}`,
+          kind: 'preview',
+          body: `# 取消付费 ${index}\n\n正文 ${index}`
+        });
+      }
+      const config = embeddingConfig(server.url);
+      const firstPromise = kb.reindex({ store, vaultRoot, embeddingConfig: config });
+      const deadline = Date.now() + 5000;
+      while (calls.length < 1 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(calls.length).toBe(1);
+      vault.writeNote({
+        subject: '数据结构',
+        course: '课程',
+        lesson: '取消付费-0',
+        kind: 'preview',
+        body: '# 取消付费 0\n\n已更新的正文',
+        overwrite: true
+      });
+      const second = await kb.reindex({ store, vaultRoot, embeddingConfig: config });
+      expect(second.ok).toBe(true);
+      release?.();
+      const first = await firstPromise;
+      expect(first.ok).toBe(false);
+      expect(first.warning).toContain('取消');
+      expect(calls.length).toBeLessThanOrEqual(3);
+    } finally {
+      release?.();
       kb.close();
     }
   });

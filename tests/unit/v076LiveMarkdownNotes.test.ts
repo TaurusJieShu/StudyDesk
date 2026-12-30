@@ -912,28 +912,28 @@ describe('Item #242 / #249: NotesPanel structure, stability and no inline top in
     'utf8'
   );
 
-  it('keeps only 伴看笔记 + 摘录 tabs and removes the 纯文档 / 编辑 / 预览 switches', () => {
+  it('keeps only 伴看 + 成品 + 摘录 tabs and removes the 纯文档 / 编辑 / 预览 switches', () => {
     expect(notesPanelSource).not.toContain('纯文档');
     expect(notesPanelSource).not.toContain('notes-mode-md');
     expect(notesPanelSource).not.toContain('notes-mode-both');
     expect(notesPanelSource).not.toContain('btn-toggle-md-preview');
     expect(notesPanelSource).not.toContain('mdPreview');
-    expect(notesPanelSource).toContain('data-testid="notes-mode-notes"');
-    expect(notesPanelSource).toContain('data-testid="notes-mode-cards"');
-    expect(notesPanelSource).toContain('伴看笔记');
-    expect(notesPanelSource).toContain('摘录 <span className="mono note-count">');
+    expect(notesPanelSource).toContain('notes-mode-notes');
+    expect(notesPanelSource).toContain('notes-mode-cards');
+    expect(notesPanelSource).toContain('notes-mode-distilled');
+    expect(notesPanelSource).toContain('伴看');
+    expect(notesPanelSource).toContain('成品');
+    expect(notesPanelSource).not.toContain('摘录 <span className="mono note-count">');
   });
 
-  it('removes the toolbar 转写中 chip and keeps 原话 A in-place via inline-grid layers', () => {
+  it('removes visible 转写中 chips and keeps the 28px audio icon in place', () => {
     expect(notesPanelSource).not.toContain('inline-status-chip');
     expect(notesPanelSource).not.toContain('audio-status-chip');
     const toolbarLeft = notesPanelSource.slice(
       notesPanelSource.indexOf('<div className="toolbar-left">'),
       notesPanelSource.indexOf('<div className="toolbar-actions">')
     );
-    expect(toolbarLeft).not.toContain('grabbing');
     expect(toolbarLeft).not.toContain('转写中');
-    expect(toolbarLeft).not.toContain('spinner');
     expect(toolbarLeft).toContain('notes-mode-notes');
     expect(toolbarLeft).toContain('notes-mode-cards');
 
@@ -943,17 +943,12 @@ describe('Item #242 / #249: NotesPanel structure, stability and no inline top in
       notesPanelSource.lastIndexOf('<button', audioButtonStart),
       notesPanelSource.indexOf('</button>', audioButtonStart) + '</button>'.length
     );
-    expect(audioButtonSlice).toContain('note-lock-btn');
-    expect(audioButtonSlice).toContain('audio-grab-btn');
-    expect(audioButtonSlice).toContain('note-lock-layer');
-    expect(audioButtonSlice).toContain('note-lock-status-sizer');
-    expect(audioButtonSlice).toContain('录音中…');
-    expect(audioButtonSlice).toContain('转写中…');
-    expect(audioButtonSlice).toContain('spinner');
+    expect(audioButtonSlice).toContain('notes-icon-action');
+    expect(audioButtonSlice).toContain('AudioRecActiveIcon');
+    expect(audioButtonSlice).toContain('title="语音转写 (A)"');
     expect(notesPanelSource).toContain('data-testid="btn-select"');
     expect(notesPanelSource).toContain('data-testid="btn-insert-image"');
-    expect(notesPanelSource).toContain('data-testid="btn-promote-quick"');
-    expect(notesPanelSource).toContain('note-lock-btn');
+    expect(notesPanelSource).not.toContain('data-testid="btn-promote-quick"');
   });
 
   it('renders recent notes / Vault / 课后整理 as fixed modals, never inline above the editor', () => {

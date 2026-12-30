@@ -26,6 +26,14 @@ export function deduplicatePropertyItems(items: string[]): string[] {
   return [...new Set(items.map((item) => item.trim()).filter(Boolean))];
 }
 
+export function isPropertyCompositionEvent(event: {
+  nativeEvent?: { isComposing?: boolean; keyCode?: number };
+  isComposing?: boolean;
+  keyCode?: number;
+}): boolean {
+  return Boolean(event.isComposing || event.nativeEvent?.isComposing || event.keyCode === 229);
+}
+
 type Props = {
   properties: VaultPropertyEntry[];
   editable?: boolean;
@@ -37,6 +45,40 @@ type Props = {
     ops: VaultPropertyPatchOp[]
   ) => Promise<{ ok: boolean; error?: string }> | void;
 };
+
+/**
+ * V10: while an IME composition is active, a blur must defer the scalar commit
+ * until compositionend so the final value is submitted exactly once.
+ */
+export function createPropertyScalarCompositionGate<T>(commit: (value: T) => void) {
+  let composing = false;
+  let deferred: T | null = null;
+  return {
+    start(): void {
+      composing = true;
+    },
+    end(): void {
+      composing = false;
+      const value = deferred;
+      deferred = null;
+      if (value !== null) commit(value);
+    },
+    blur(value: T): 'defer' | 'commit' {
+      if (composing) {
+        deferred = value;
+        return 'defer';
+      }
+      commit(value);
+      return 'commit';
+    },
+    get composing(): boolean {
+      return composing;
+    },
+    get deferred(): T | null {
+      return deferred;
+    }
+  };
+}
 
 export function VaultPropertiesPanel({
   properties,
@@ -60,6 +102,16 @@ export function VaultPropertiesPanel({
   const gridId = useId();
   const inFlight = useRef(false);
   const cancelBlur = useRef(false);
+  const compositionRef = useRef(false);
+  const saveScalarRef = useRef<(p: VaultPropertyEntry) => Promise<void>>(async () => {});
+  const compositionGateRef = useRef<ReturnType<
+    typeof createPropertyScalarCompositionGate<VaultPropertyEntry>
+  > | null>(null);
+  if (!compositionGateRef.current) {
+    compositionGateRef.current = createPropertyScalarCompositionGate<VaultPropertyEntry>((entry) => {
+      void saveScalarRef.current(entry);
+    });
+  }
   const canEdit = editable && !readOnly && !document?.readOnly && !!onPatchProperties;
   const disabled = busy || pending;
 
@@ -108,6 +160,18 @@ export function VaultPropertiesPanel({
     }
     if (await patch({ op: 'set_scalar', key: p.key, value })) setEditing(null);
   }
+  saveScalarRef.current = saveScalar;
+  const handleScalarBlur = (p: VaultPropertyEntry): void => {
+    compositionGateRef.current?.blur(p);
+  };
+  const handleCompositionStart = (): void => {
+    compositionRef.current = true;
+    compositionGateRef.current?.start();
+  };
+  const handleCompositionEnd = (): void => {
+    compositionRef.current = false;
+    compositionGateRef.current?.end();
+  };
   async function addListItem(p: VaultPropertyEntry) {
     const item = (listDrafts[p.key] ?? '').trim();
     if (!item) return;
@@ -241,6 +305,7 @@ export function VaultPropertiesPanel({
                               setListDrafts((prev) => ({ ...prev, [p.key]: e.target.value }))
                             }
                             onKeyDown={(e) => {
+                              if (isPropertyCompositionEvent(e)) return;
                               if (e.key === 'Enter') {
                                 e.preventDefault();
                                 void addListItem(p);
@@ -258,8 +323,11 @@ export function VaultPropertiesPanel({
                           disabled={disabled}
                           value={draft}
                           onChange={(e) => setDraft(e.target.value)}
-                          onBlur={() => void saveScalar(p)}
+                          onBlur={() => handleScalarBlur(p)}
+                          onCompositionStart={handleCompositionStart}
+                          onCompositionEnd={handleCompositionEnd}
                           onKeyDown={(e) => {
+                            if (isPropertyCompositionEvent(e)) return;
                             if (e.key === 'Enter') {
                               e.preventDefault();
                               void saveScalar(p);
@@ -284,8 +352,11 @@ export function VaultPropertiesPanel({
                           disabled={disabled}
                           value={draft}
                           onChange={(e) => setDraft(e.target.value)}
-                          onBlur={() => void saveScalar(p)}
+                          onBlur={() => handleScalarBlur(p)}
+                          onCompositionStart={handleCompositionStart}
+                          onCompositionEnd={handleCompositionEnd}
                           onKeyDown={(e) => {
+                            if (isPropertyCompositionEvent(e)) return;
                             if (e.key === 'Enter') {
                               e.preventDefault();
                               void saveScalar(p);
@@ -350,6 +421,7 @@ export function VaultPropertiesPanel({
                     disabled={disabled}
                     onChange={(e) => setNewValue(e.target.value)}
                     onKeyDown={(e) => {
+                      if (isPropertyCompositionEvent(e)) return;
                       if (e.key === 'Enter') {
                         e.preventDefault();
                         void addProperty();

@@ -161,6 +161,57 @@ describe('vault workspace layout state', () => {
     expect(statusIndex).toBeGreaterThan(-1);
     expect(scrollIndex).toBeGreaterThan(statusIndex);
   });
+  it('hides the close-original action after the copied body changes to C', () => {
+    const dirtyTab = { ...tab, body: 'C', dirty: true, draftRevision: 5 };
+    const html = renderToStaticMarkup(
+      createElement(VaultEditorPane, {
+        ...paneProps,
+        state: { ...readingState, tabs: [dirtyTab] },
+        documents: { [tab.tabId]: { ...readyDocument, body: 'C' } },
+        copySnapshot: {
+          tabId: tab.tabId,
+          body: 'B',
+          contentEpoch: tab.contentEpoch,
+          draftRevision: 4,
+          failedContentEpoch: null
+        }
+      })
+    );
+    expect(html).not.toContain('关闭原草稿');
+  });
+  it('keeps the close-original action only for the unchanged copied snapshot', () => {
+    const failedState = vaultTabsReducer(readingState, {
+      type: 'updateTabDraft',
+      tabId: tab.tabId,
+      body: 'B'
+    });
+    const snapshot = {
+      tabId: tab.tabId,
+      body: 'B',
+      contentEpoch: failedState.tabs[0]!.contentEpoch,
+      draftRevision: failedState.tabs[0]!.draftRevision,
+      failedContentEpoch: null
+    };
+    const html = renderToStaticMarkup(
+      createElement(VaultEditorPane, {
+        ...paneProps,
+        state: {
+          ...failedState,
+          tabs: failedState.tabs.map((item) => ({
+            ...item,
+            missing: true,
+            conflict: { ok: false, code: 'missing', error: 'gone' }
+          }))
+        },
+        documents: {},
+        copySnapshot: snapshot,
+        onCloseFailedTab: noop,
+        conflictTabId: snapshot.tabId,
+        conflictReasons: ['副本已保存至 notes/a-副本.md']
+      })
+    );
+    expect(html).toContain('关闭原草稿');
+  });
 
   it('renders the Paper welcome card with recent paths and an expand affordance', () => {
     const html = renderToStaticMarkup(

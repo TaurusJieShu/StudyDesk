@@ -694,6 +694,8 @@ export function DistillQueueModule({
   const [submittingLocal, setSubmittingLocal] = useState(false);
   const [pickingLocal, setPickingLocal] = useState(false);
   const [menuOpenTaskId, setMenuOpenTaskId] = useState<string | null>(null);
+  /** P1-02: monotonic resume request token; superseded promises never launch. */
+  const resumeRequestRef = useRef<string | null>(null);
   const [menuPlacement, setMenuPlacement] = useState<FloatingPlacement | null>(null);
   const menuBtnRefs = useRef(new Map<string, HTMLButtonElement>());
   const menuPanelRefs = useRef(new Map<string, HTMLDivElement>());
@@ -1833,9 +1835,17 @@ export function DistillQueueModule({
         onToast('error', '该任务缺少可打开的课程链接');
         return;
       }
-      setMenuOpenTaskId(null);
+      // P1-02: one request sequence covers open → probe → start. A stale
+      // promise (menu closed / another resume / stop) may never launch a later
+      // request against a different task.
+      const requestGlyph = `resume:${task.id}`;
+      if (resumeRequestRef.current !== null) return;
+      resumeRequestRef.current = requestGlyph;
+      const isStale = (): boolean => resumeRequestRef.current !== requestGlyph;
       try {
+        setMenuOpenTaskId(null);
         const opened = await onOpenCourse(task.sourceUrl);
+        if (isStale()) return;
         if (!opened) {
           onToast('error', '无法在学习台打开原视频');
           return;
@@ -1858,8 +1868,13 @@ export function DistillQueueModule({
           mediaKey: task.mediaKey ?? undefined,
           pageUrl: task.sourceUrl
         });
+        if (isStale()) return;
         if (!result.ok) {
           onToast('error', result.error || '继续蒸馏失败');
+          return;
+        }
+        if (result.task && result.task.id !== task.id) {
+          onToast('error', '续蒸返回了其他任务，已拒绝切换');
           return;
         }
         onToast(
@@ -1869,7 +1884,10 @@ export function DistillQueueModule({
           }`
         );
       } catch (error) {
+        if (isStale()) return;
         onToast('error', `继续蒸馏失败：${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        if (resumeRequestRef.current === requestGlyph) resumeRequestRef.current = null;
       }
     },
     [onOpenCourse, onStartWebDistill, onToast, state?.settingsSummary]
@@ -3994,6 +4012,7 @@ export function DistillQueueModule({
                 onClick={() => {
                   if (submittingWeb || distillTransition !== null) return;
                   if (autoCapture?.active) {
+                    resumeRequestRef.current = null;
                     void onStopWebDistill();
                   } else {
                     void onStartWebDistill({

@@ -57,6 +57,16 @@ export interface DocumentPageRender {
    */
   sourceVersion?: string;
   previewOnly?: boolean;
+  /**
+   * Whether this exact page image can back a pixel crop. SVG/text-card
+   * fallbacks and failed/non-PNG pages must return false so the reader never
+   * collects a box that can only fail at save time (D08).
+   */
+  canCrop?: boolean;
+  /** Human-readable reason shown in place when canCrop is false. */
+  canCropReason?: string;
+  /** Copy-paste setup hint (e.g. LibreOffice / rsvg-convert / PyMuPDF). */
+  dependencyHint?: string;
   /** True when the document snapshot changed and the page must be reloaded. */
   reloadRequired?: boolean;
   errorKind?: 'password' | 'corrupt' | 'missing_tool' | 'other';
@@ -122,6 +132,16 @@ export interface ExcerptActionResult {
   reloadRequired?: boolean;
 }
 
+/** Narrow excerpt→Practice V3 conversion result (D02). */
+export interface PromoteExcerptToPracticeV3Result {
+  ok: boolean;
+  /** Actual Practice V3 question id (new or existing duplicate). */
+  questionId?: string;
+  /** True when the question content already existed and was reused. */
+  duplicate?: boolean;
+  error?: string;
+}
+
 export interface PdfPptApi {
   pickDocument(): Promise<PickDocumentResult>;
   importDocument(input: ImportDocumentInput): Promise<DocumentActionResult>;
@@ -132,4 +152,10 @@ export interface PdfPptApi {
   listExcerpts(docId?: string): Promise<DocumentExcerpt[]>;
   deleteExcerpt(excerptId: string): Promise<{ ok: boolean; error?: string }>;
   promoteToDistillTask(docId: string): Promise<{ ok: boolean; taskId?: string; error?: string }>;
+  /**
+   * Converts one saved excerpt into a default Practice V3 question. Only the
+   * excerpt id crosses the IPC boundary; the main process resolves the page
+   * image, uploads it to the V3 asset store and saves the question itself.
+   */
+  promoteExcerptToPracticeV3(excerptId: string): Promise<PromoteExcerptToPracticeV3Result>;
 }

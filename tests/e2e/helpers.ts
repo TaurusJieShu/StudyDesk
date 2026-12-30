@@ -19,6 +19,7 @@ export interface LaunchOptions {
   courseUrl?: string;
   receiverPort?: string;
   env?: Record<string, string>;
+  electronArgs?: string[];
 }
 
 export interface TestSnapshot {
@@ -156,7 +157,7 @@ export async function launchApp(
   delete inheritedEnv.FORCE_COLOR;
   const app = await electron.launch({
     executablePath,
-    args: options.packagedExecutable ? [] : [REPO_ROOT],
+    args: options.packagedExecutable ? [] : [...(options.electronArgs ?? []), REPO_ROOT],
     cwd: REPO_ROOT,
     env: {
       ...inheritedEnv,
@@ -209,18 +210,52 @@ export async function showNotesTab(page: Page): Promise<void> {
 }
 
 /**
- * Enters full-document 源码 editing mode and returns the source textarea locator.
+ * Relaxed pre-split default: tests that immediately fill whole-document Markdown
+ * must start in 伴看 and are allowed to open the 源码 fallback.
+ *
+ * After the 312 restart a lesson with a finished note auto-opens 成品; tests
+ * promoting a note into Vault should call `ensureCompanionNotesTab` instead.
  * Live Preview (v0.7.6 #243) edits one block at a time; tests that fill/read whole
  * multi-line Markdown documents use the built-in 源码 mode.
  */
 export async function openSourceEditor(page: Page): Promise<ReturnType<Page['getByTestId']>> {
-  await showNotesTab(page);
+  const tab = page.getByTestId('notes-mode-notes');
+  await tab.click().catch(() => undefined);
+  const editor = page.getByTestId('live-md-editor');
+  await editor.waitFor({ state: 'visible', timeout: 10_000 }).catch(() => undefined);
+  if (!(await editor.isVisible().catch(() => false))) {
+    await tab.click().catch(() => undefined);
+  }
   const source = page.getByTestId('lesson-markdown-source');
   if (!(await source.isVisible().catch(() => false))) {
     await page.getByTestId('btn-toggle-md-source').click();
   }
   await source.waitFor({ state: 'visible', timeout: 10_000 });
   return source;
+}
+
+/**
+ * #312 restart: a lesson with a finished note auto-opens 成品. Legacy suites that
+ * write and promote a companion note first must explicitly switch to 伴看 and
+ * re-assert the editor after the asynchronous desk match settles.
+ */
+export async function ensureCompanionNotesTab(page: Page): Promise<boolean> {
+  const tab = page.getByTestId('notes-mode-notes');
+  await tab.click().catch(() => undefined);
+  const editor = page.getByTestId('live-md-editor');
+  const source = page.getByTestId('lesson-markdown-source');
+  await editor.waitFor({ state: 'visible', timeout: 10_000 }).catch(() => undefined);
+  if (
+    (await editor.isVisible().catch(() => false)) ||
+    (await source.isVisible().catch(() => false))
+  ) {
+    return true;
+  }
+  await tab.click().catch(() => undefined);
+  await editor.waitFor({ state: 'visible', timeout: 3_000 }).catch(() => undefined);
+  return (
+    (await editor.isVisible().catch(() => false)) || (await source.isVisible().catch(() => false))
+  );
 }
 
 /** Returns to Live Preview (实时渲染) mode. */
@@ -234,6 +269,32 @@ export async function closeSourceEditor(page: Page): Promise<void> {
     await page.getByTestId('btn-toggle-md-source').click();
     await page.getByTestId('live-md-editor').waitFor({ state: 'visible', timeout: 10_000 });
   }
+}
+
+/**
+ * #312 restart bridge for legacy suites that promote a companion note into the
+ * Vault: ensure the 伴看 tab, then open the bottom-row 存入 Vault action.
+ */
+export async function openVaultSaveFromCompanion(page: Page): Promise<void> {
+  const ready = await ensureCompanionNotesTab(page);
+  if (!ready) throw new Error('companion notes tab did not become available');
+  const save = page.getByTestId('btn-save-md-vault');
+  await save.waitFor({ state: 'visible', timeout: 10_000 });
+  await save.click();
+}
+
+/**
+ * #312: the low-frequency 素材整理 sheet moved into the `…` menu. Open it from
+ * the companion tab and wait for the fixed modal.
+ */
+export async function openAfterClassFromMoreMenu(page: Page): Promise<void> {
+  const ready = await ensureCompanionNotesTab(page);
+  if (!ready) throw new Error('companion notes tab did not become available');
+  await page.getByTestId('notes-more-menu-trigger').click();
+  const item = page.getByTestId('notes-more-promote');
+  await item.waitFor({ state: 'visible', timeout: 10_000 });
+  await item.click();
+  await page.getByTestId('afterclass-modal').waitFor({ state: 'visible', timeout: 10_000 });
 }
 
 export async function callTest<T = unknown>(

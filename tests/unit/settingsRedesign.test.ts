@@ -11,7 +11,7 @@ import {
   buildShortcutRows,
   countShortcutStatuses
 } from '../../src/shared/shortcutRegistry';
-import { SettingsModule } from '../../src/renderer/src/modules/SettingsModule';
+import { SettingsModule, parseMcpToolSummary } from '../../src/renderer/src/modules/SettingsModule';
 import { ShortcutSettingsPanel } from '../../src/renderer/src/modules/settings/ShortcutSettingsPanel';
 import {
   SETTINGS_NAV_GROUPS,
@@ -82,7 +82,7 @@ describe('Settings navigation & real-time search model', () => {
     expect(ids('ASR')).toContain('asr');
     expect(ids('Vault')).toEqual(expect.arrayContaining(['system']));
     expect(ids('样本')).toContain('samples');
-    expect(ids('48')).toContain('connections');
+    expect(ids('52')).toContain('connections');
     expect(ids('MCP')).toContain('connections');
     expect(ids('Embedding')).toContain('kb');
     expect(ids('Obsidian')).toEqual(expect.arrayContaining(['system']));
@@ -95,6 +95,21 @@ describe('Settings navigation & real-time search model', () => {
   it('ranks exact section label matches above generic keyword matches', () => {
     const results = filterSettingsSections('快捷键');
     expect(results[0]?.section.id).toBe('shortcuts');
+  });
+
+  it('derives MCP core/current counts from the live self-check output, never a hardcoded number', () => {
+    expect(
+      parseMcpToolSummary(
+        'MCP 工具：52 个（全部带 annotations）✓（get_app_status, get_task, mark_frame_feedback, get_frame_feedback）\n结论：可连接 ✓'
+      )
+    ).toEqual({ total: 52, optional: 2, core: 50 });
+    expect(parseMcpToolSummary('MCP 工具：54 个（全部带 annotations）✓（a, b）')).toEqual({
+      total: 54,
+      optional: 0,
+      core: 54
+    });
+    expect(parseMcpToolSummary('连接自检未通过')).toBeNull();
+    expect(parseMcpToolSummary('')).toBeNull();
   });
 });
 
@@ -131,7 +146,7 @@ describe('SettingsModule Qoder Paper shell & full capability regression', () => 
     ['asr', ['data-testid="asr-mode-realtime"', 'data-testid="asr-mode-offline"', 'data-testid="asr-provider-local-whisper"', 'data-testid="save-asr-settings"']],
     ['ai', ['data-testid="setting-capture-audio"', 'data-testid="setting-auto-start-on-play"', 'data-testid="setting-auto-finalize-on-lesson-switch"', 'data-testid="setting-local-video-hosting-move"', 'data-testid="setting-local-video-hosting-copy"', 'data-testid="open-advanced-distill"', 'data-testid="save-ai-settings"']],
     ['kb', ['data-testid="btn-kb-reindex"', 'data-testid="kb-search-input"', 'data-testid="save-embedding-settings"']],
-    ['connections', ['46 核心工具', 'data-testid="agent-run-check"', 'data-testid="btn-reveal-chrome-ext"', 'Chrome 扩展联动']],
+    ['connections', ['核心工具与可选样本工具', 'data-testid="agent-run-check"', 'data-testid="btn-reveal-chrome-ext"', 'Chrome 扩展联动']],
     ['system', ['本地 OCR 能力状态', 'STUDYDESK_OCR_BIN', '更改目录', 'data-testid="open-plugin-health"']]
   ] as const)('renders section %s without native form controls and keeps all original capabilities', (section, markers) => {
     vi.stubGlobal('window', { studydesk: { platform: 'darwin' } });

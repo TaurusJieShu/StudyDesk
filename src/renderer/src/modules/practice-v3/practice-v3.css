@@ -4031,3 +4031,8 @@
 .pv3-flow-card {
   container-type: inline-size;
 }
+.pv3-queue-more {
+  display: flex;
+  justify-content: center;
+  padding: 8px 4px 12px;
+}

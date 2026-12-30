@@ -26,6 +26,11 @@ import { VaultTabBar } from './vault/VaultTabBar';
 import { FlashcardIcon, PopoutWindowIcon } from './vault/VaultIcons';
 import { summarizeMoveBlockers } from './vault/vaultTreeState';
 import { useVaultWorkspaceHost, type VaultWorkspaceHost } from './vault/useVaultWorkspaceHost';
+import {
+  type VaultCloseEligibilitySnapshot,
+  resolveExistingCopyParent,
+  saveCopyWithStatus
+} from './vault/vaultCopyRecovery';
 import '../styles/vault-workspace.css';
 import '../styles/vault-tree.css';
 
@@ -49,6 +54,8 @@ export interface VaultNotesModuleProps {
 
 const TREE_WIDTH_STORAGE_KEY = 'studydesk.vaultTreeWidth';
 const TREE_COLLAPSED_STORAGE_KEY = 'studydesk.vaultTreeCollapsed';
+export const FLASHCARD_DRAWER_FLUSH_FAILED_MESSAGE =
+  '仍有未保存的笔记草稿，请先解决保存问题后再打开闪卡，避免读到旧稿';
 const EMPTY_TREE: Extract<VaultTreeResult, { ok: true }> = {
   ok: true,
   vaultRootName: 'Vault',
@@ -95,6 +102,18 @@ function collectTreeFiles(nodes: VaultTreeNode[], out: VaultTreeNode[] = []): Va
   for (const node of nodes) {
     if (node.kind === 'file') out.push(node);
     else if (node.children) collectTreeFiles(node.children, out);
+  }
+  return out;
+}
+
+function collectTreeFolders(
+  nodes: VaultTreeNode[],
+  out: string[] = ['']
+): string[] {
+  for (const node of nodes) {
+    if (node.kind !== 'folder') continue;
+    out.push(node.relPath);
+    if (node.children) collectTreeFolders(node.children, out);
   }
   return out;
 }
@@ -220,6 +239,11 @@ export function VaultNotesModule({
   }, [vaultPath]);
   const [flashcardsOpen, setFlashcardsOpen] = useState(false);
   const [flashcardDueCount, setFlashcardDueCount] = useState(0);
+  const [lastSavedCopy, setLastSavedCopy] = useState<{
+    sourceTabId: string;
+    relPath: string;
+    snapshot: VaultCloseEligibilitySnapshot;
+  } | null>(null);
   const [tree, setTree] = useState<Extract<VaultTreeResult, { ok: true }>>(EMPTY_TREE);
   const [treeWidth, setTreeWidth] = useState<number>(readStoredTreeWidth);
   const [treeCollapsed, setTreeCollapsed] = useState<boolean>(readStoredTreeCollapsed);
@@ -258,6 +282,15 @@ export function VaultNotesModule({
       alive = false;
     };
   }, [flashcardsApi, flashcardsOpen, vaultPath]);
+
+  const openFlashcards = useCallback(async () => {
+    const flushed = await host.flushAll();
+    if (!flushed) {
+      onToastRef.current?.('error', FLASHCARD_DRAWER_FLUSH_FAILED_MESSAGE);
+      return;
+    }
+    setFlashcardsOpen(true);
+  }, [host]);
 
   useEffect(() => {
     treeMountedRef.current = true;
@@ -305,7 +338,10 @@ export function VaultNotesModule({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (!active || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
-      if ((window as unknown as { __studydeskShortcutCapture?: boolean }).__studydeskShortcutCapture) return;
+      if (
+        (window as unknown as { __studydeskShortcutCapture?: boolean }).__studydeskShortcutCapture
+      )
+        return;
       if (flashcardsOpen) return;
       if (matchesShortcutEvent(event, effectiveShortcuts['notes.saveNote'])) {
         event.preventDefault();
@@ -805,29 +841,64 @@ export function VaultNotesModule({
     async (tabId: string): Promise<void> => {
       const tab = host.state.tabs.find((t) => t.tabId === tabId);
       if (!tab) return;
-      const parent = parentRelPathOf(tab.relPath);
-      const stem = baseNameStem(tab.relPath).replace(/(?:-无绑定)?-副本(?:-\d+)?$/, '');
-      const parentArg = parent;
-      for (let i = 1; i <= 50; i++) {
-        const candidateName = `${stem}-副本${i > 1 ? `-${i}` : ''}.md`;
-        const api = vaultWorkspaceApi();
-        if (!api) return;
-        const created = await api.createNote({
-          parentRelPath: parentArg,
-          name: candidateName,
-          initialBody: tab.body
-        });
-        if (!created.ok) {
-          if (created.code === 'conflict') continue;
-          onToast?.('error', `另存副本失败：${created.error}`);
-          return;
-        }
-        await refreshTree();
-        await host.openDocument(created.relPath, { document: created.document });
-        onToast?.('success', `已另存无绑定副本：${created.relPath}`);
+      const api = vaultWorkspaceApi();
+      if (!api) return;
+      const failure = host.failures[tabId] ?? tab.conflict;
+      if (!failure) {
+        onToast?.('error', '当前笔记没有可另存的失败草稿');
         return;
       }
-      onToast?.('error', '可用副本文件名已耗尽，请重命名后再试');
+      host.clearCopiedDraft(tabId);
+      setLastSavedCopy(null);
+      const latestTree = await api.tree().catch(() => null);
+      const folders = latestTree?.ok ? collectTreeFolders(latestTree.rootNodes) : [];
+      const parent = resolveExistingCopyParent(parentRelPathOf(tab.relPath), folders);
+      if (parent === null) {
+        onToast?.('error', '原目录已被移除，未找到可用的现有文件夹，请先新建或选择目录');
+        return;
+      }
+      const stem = baseNameStem(tab.relPath).replace(/(?:-无绑定)?-副本(?:-\d+)?$/, '');
+      const captured = {
+        body: tab.body,
+        contentEpoch: tab.contentEpoch,
+        draftRevision: tab.draftRevision,
+        failedContentEpoch: tab.failedContentEpoch,
+        failureCode: failure.code,
+        failureError: failure.error,
+        failureGeneration: host.failureGeneration(tabId)
+      };
+      const copied = await saveCopyWithStatus({
+        body: captured.body,
+        parentRelPath: parent,
+        stem,
+        createNote: (args) => api.createNote(args)
+      });
+      if (!copied.ok) {
+        host.clearCopiedDraft(tabId);
+        setLastSavedCopy(null);
+        onToast?.('error', `另存副本失败：${copied.error}`);
+        return;
+      }
+      await refreshTree();
+      const document = await api.readDocument(copied.relPath);
+      if (document.ok) {
+        await host.openDocument(copied.relPath, { document: document.document });
+      } else {
+        await host.openDocument(copied.relPath);
+      }
+      host.markCopiedDraft(tabId, copied.relPath, captured);
+      setLastSavedCopy({
+        sourceTabId: tabId,
+        relPath: copied.relPath,
+        snapshot: {
+          tabId,
+          body: captured.body,
+          contentEpoch: captured.contentEpoch,
+          draftRevision: captured.draftRevision,
+          failedContentEpoch: captured.failedContentEpoch
+        }
+      });
+      onToast?.('success', `已另存无绑定副本：${copied.relPath}`);
     },
     [host, onToast, refreshTree]
   );
@@ -881,6 +952,14 @@ export function VaultNotesModule({
       <FlashcardsReviewDrawer
         open={flashcardsOpen}
         api={flashcardsApi}
+        dirtyFiles={() => host.state.tabs.filter((tab) => tab.dirty).map((tab) => tab.relPath)}
+        {...(host.getPendingFlashcardSync ? { pendingSync: host.getPendingFlashcardSync } : {})}
+        {...(host.consumeFlashcardChanges
+          ? { onConsumePendingChanges: host.consumeFlashcardChanges }
+          : {})}
+        {...(host.consumeFlashcardFullSync
+          ? { onConsumeFullSync: host.consumeFlashcardFullSync }
+          : {})}
         onClose={() => setFlashcardsOpen(false)}
         onOpenVaultNote={(relPath) => {
           void handleOpenVaultNote(relPath);
@@ -912,8 +991,10 @@ export function VaultNotesModule({
                 onCreateNote={handleCreateNote}
                 onCreateFolder={handleCreateFolder}
                 onRename={handleRename}
-                onMove={(source, targetParent) => performMove(source, targetParent)}
-                onTrash={handleTrash}
+                onMove={(source, targetParent) => {
+                  void performMove(source, targetParent);
+                }}
+                onTrash={(relPath) => void handleTrash(relPath)}
                 onReveal={(relPath) => void handleReveal(relPath)}
                 onOpenInObsidian={(relPath) => void handleOpenInObsidian(relPath)}
               />
@@ -974,7 +1055,10 @@ export function VaultNotesModule({
                             : '闪卡复习'
                       }
                       title={flashcardsOpen ? '收起闪卡' : '闪卡复习'}
-                      onClick={() => setFlashcardsOpen((prev) => !prev)}
+                      onClick={() => {
+                        if (flashcardsOpen) setFlashcardsOpen(false);
+                        else void openFlashcards();
+                      }}
                       data-testid="btn-toggle-flashcards"
                     />
                   ) : null}
@@ -1051,6 +1135,7 @@ export function VaultNotesModule({
             onRename={handleBreadcrumbRename}
             onReload={(tabId) => void host.reloadTab(tabId)}
             onSaveCopy={(tabId) => void handleSaveCopy(tabId)}
+            onRetry={host.retryTab}
             {...(vaultWorkspaceApi()?.clearStaleLock
               ? {
                   onClearStaleLock: (tabId: string) => {
@@ -1071,6 +1156,36 @@ export function VaultNotesModule({
             onClickWikilink={handleClickWikilink}
             saveStatus={host.saveStatus}
             assetVersion={host.assetVersion}
+            flashcardEntry={
+              flashcardsApi
+                ? {
+                    dueCount: flashcardDueCount,
+                    open: flashcardsOpen,
+                    onToggle: () => {
+                      if (flashcardsOpen) setFlashcardsOpen(false);
+                      else void openFlashcards();
+                    }
+                  }
+                : undefined
+            }
+            failureReasons={Object.fromEntries(
+              Object.entries(host.failures).map(([tabId, failure]) => [tabId, failure.error])
+            )}
+            {...(lastSavedCopy ? { copySnapshot: lastSavedCopy.snapshot } : {})}
+            {...(lastSavedCopy
+              ? {
+                  conflictTabId: lastSavedCopy.sourceTabId,
+                  conflictReasons: [`副本已保存至 ${lastSavedCopy.relPath}`],
+                  onCloseFailedTab: (tabId: string) => {
+                    void host.closeFailedTab(tabId).then((closed) => {
+                      setLastSavedCopy(null);
+                      if (!closed) {
+                        host.clearCopiedDraft(tabId);
+                      }
+                    });
+                  }
+                }
+              : {})}
             notice={
               host.state.notice ??
               (activeTab

@@ -56,6 +56,8 @@ export type ShortcutCommandId =
   | 'workbench.toggleBackgroundDistill'
   | 'workbench.toggleSplitOrientation'
   | 'workbench.captureFrame'
+  | 'notes.captureVideoFrame'
+  | 'notes.selectCaptureFrame'
   | 'workbench.grabAudioTranscript'
   | 'workbench.toggleOutputMute'
   | 'workbench.courseZoomIn'
@@ -285,6 +287,22 @@ export const SHORTCUT_COMMANDS: readonly ShortcutCommandDefinition[] = [
     description: '框选当前媒体画面并保存为笔记卡片（输入框内不触发）',
     defaultShortcut: 'S',
     keywords: ['截图', '框选', '落卡', '抓帧', 'capture']
+  },
+  {
+    id: 'notes.captureVideoFrame',
+    scope: 'workbench',
+    label: '直接插帧入笔记',
+    description: '无需框选或先点视频，直接截取当前视频画面并插入右侧伴看笔记',
+    defaultShortcut: 'Mod+Shift+S',
+    keywords: ['插帧', '截帧', '截图', '视频帧', '伴看', '笔记', 'frame', 'capture']
+  },
+  {
+    id: 'notes.selectCaptureFrame',
+    scope: 'workbench',
+    label: '自由框选插帧入笔记',
+    description: '无论焦点在视频页或伴看编辑器，直接冻结画面自由框选并插入右侧伴看笔记',
+    defaultShortcut: 'Mod+Alt+S',
+    keywords: ['框选', '自由框选', '截图', '插帧', '伴看', '笔记', 'crop', 'select']
   },
   {
     id: 'workbench.grabAudioTranscript',

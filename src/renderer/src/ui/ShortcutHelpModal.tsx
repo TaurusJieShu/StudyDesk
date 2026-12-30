@@ -80,6 +80,8 @@ function buildSections(
       rows: [
         { keys: ['S'], label: '框选当前画面落卡', hint: effective['workbench.captureFrame'] === 'S' ? '可在设置 → 快捷键中修改' : '默认按键已被修改，请在快捷键页查看' },
         { keys: labelOf('workbench.captureFrame', 'S'), label: '手动框选截图（当前绑定）' },
+        { keys: labelOf('notes.captureVideoFrame', shortcuts.isMac ? '⌘⇧S' : 'Ctrl+Shift+S'), label: '直接插帧入伴看笔记' },
+        { keys: labelOf('notes.selectCaptureFrame', shortcuts.isMac ? '⌘⌥S' : 'Ctrl+Alt+S'), label: '自由框选插帧入伴看笔记' },
         { keys: labelOf('workbench.grabAudioTranscript', 'A'), label: '抓取最近 30 秒语音转写' },
         { keys: labelOf('notes.insertTimestamp', '⌘⇧T'), label: '伴看笔记插入当前视频时刻' },
         { keys: labelOf('notes.saveNote', '⌘S'), label: '立即保存笔记' },

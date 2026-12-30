@@ -10,6 +10,12 @@ export const THUMB_JPEG_QUALITY = 75;
 export const THUMB_CACHE_MAX_SOURCE_BYTES = 32 * 1024 * 1024;
 export const THUMB_CACHE_MAX_MEMORY_BYTES = 48 * 1024 * 1024;
 export const THUMB_CACHE_MAX_MEMORY_ENTRIES = 512;
+export const THUMB_CACHE_MAX_DISK_BYTES = 128 * 1024 * 1024;
+export const THUMB_CACHE_MAX_DISK_ENTRIES = 2_000;
+export const THUMB_CACHE_PRUNE_INTERVAL_MS = 60_000;
+export const THUMB_CACHE_PRUNE_WRITE_COUNT = 32;
+
+const HASHED_THUMB_FILE_PATTERN = /^[0-9a-f]{64}\.jpg$/;
 
 export interface ThumbnailProcessor {
   size?(buffer: Buffer): { width: number; height: number };
@@ -43,6 +49,24 @@ export interface GetOrCreateThumbnailInput {
   processor?: ThumbnailProcessor;
   maxSourceBytes?: number;
   useMemoryCache?: boolean;
+  maxDiskBytes?: number;
+  maxDiskEntries?: number;
+  pruneIntervalMs?: number;
+  pruneWriteCount?: number;
+}
+
+export interface PruneThumbnailDiskCacheOptions {
+  maxBytes?: number;
+  maxEntries?: number;
+  excludeNames?: readonly string[];
+}
+
+export interface PruneThumbnailDiskCacheResult {
+  scannedFiles: number;
+  deletedFiles: number;
+  deletedBytes: number;
+  remainingFiles: number;
+  remainingBytes: number;
 }
 
 export type ThumbnailCacheSource = 'memory' | 'disk' | 'generated';
@@ -72,9 +96,16 @@ interface MemoryCacheEntry {
   bytes: number;
 }
 
+interface DiskPruneState {
+  lastPrunedAt: number;
+  writesSincePrune: number;
+  running: Promise<PruneThumbnailDiskCacheResult> | null;
+}
+
 const memoryCache = new Map<string, MemoryCacheEntry>();
 let memoryCacheBytes = 0;
 const inFlight = new Map<string, Promise<GetOrCreateThumbnailResult>>();
+const diskPruneStates = new Map<string, DiskPruneState>();
 
 export function resolveThumbCacheDir(userDataDir: string): string {
   return path.join(userDataDir, 'cache', 'thumbs');
@@ -207,6 +238,129 @@ async function generateThumbnail(
   return buffer;
 }
 
+function normalizeBudget(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : fallback;
+}
+
+function getDiskPruneState(cacheDir: string): DiskPruneState {
+  const resolved = path.resolve(cacheDir);
+  let state = diskPruneStates.get(resolved);
+  if (!state) {
+    state = { lastPrunedAt: 0, writesSincePrune: 0, running: null };
+    diskPruneStates.set(resolved, state);
+  }
+  return state;
+}
+
+/**
+ * Evicts the oldest hashed `.jpg` thumbnails inside `cacheDir` down to budget.
+ * Strictly ignores `.tmp` writes, symlinks, subdirectories, and non-hash files,
+ * and tolerates single-file deletion errors silently.
+ */
+export async function pruneThumbnailDiskCache(
+  cacheDir: string,
+  options: PruneThumbnailDiskCacheOptions = {}
+): Promise<PruneThumbnailDiskCacheResult> {
+  const resolvedDir = path.resolve(cacheDir);
+  const maxBytes = normalizeBudget(options.maxBytes, THUMB_CACHE_MAX_DISK_BYTES);
+  const maxEntries = normalizeBudget(options.maxEntries, THUMB_CACHE_MAX_DISK_ENTRIES);
+  const protectedNames = new Set(options.excludeNames ?? []);
+
+  let dirEntries: fs.Dirent[];
+  try {
+    dirEntries = await fs.promises.readdir(resolvedDir, { withFileTypes: true });
+  } catch {
+    return {
+      scannedFiles: 0,
+      deletedFiles: 0,
+      deletedBytes: 0,
+      remainingFiles: 0,
+      remainingBytes: 0
+    };
+  }
+
+  const candidates: Array<{ name: string; path: string; bytes: number; mtimeMs: number }> = [];
+  let totalBytes = 0;
+  for (const entry of dirEntries) {
+    if (!entry.isFile() || !HASHED_THUMB_FILE_PATTERN.test(entry.name)) continue;
+    const candidatePath = path.join(resolvedDir, entry.name);
+    if (path.dirname(candidatePath) !== resolvedDir) continue;
+    try {
+      const stat = await fs.promises.lstat(candidatePath);
+      if (!stat.isFile() || stat.isSymbolicLink()) continue;
+      candidates.push({
+        name: entry.name,
+        path: candidatePath,
+        bytes: stat.size,
+        mtimeMs: stat.mtimeMs
+      });
+      totalBytes += stat.size;
+    } catch {
+      // Ignore files disappearing or becoming unreadable during scan.
+    }
+  }
+
+  const scannedFiles = candidates.length;
+  let remainingFiles = scannedFiles;
+  let remainingBytes = totalBytes;
+  let deletedFiles = 0;
+  let deletedBytes = 0;
+
+  if (remainingFiles > maxEntries || remainingBytes > maxBytes) {
+    candidates.sort((a, b) => a.mtimeMs - b.mtimeMs || a.name.localeCompare(b.name));
+    for (const candidate of candidates) {
+      if (remainingFiles <= maxEntries && remainingBytes <= maxBytes) break;
+      if (protectedNames.has(candidate.name)) continue;
+      try {
+        await fs.promises.unlink(candidate.path);
+        remainingFiles -= 1;
+        remainingBytes -= candidate.bytes;
+        deletedFiles += 1;
+        deletedBytes += candidate.bytes;
+      } catch {
+        // Best-effort eviction: a single locked/missing file never aborts pruning.
+      }
+    }
+  }
+
+  return { scannedFiles, deletedFiles, deletedBytes, remainingFiles, remainingBytes };
+}
+
+async function maybePruneDiskCache(
+  cacheDir: string,
+  input: GetOrCreateThumbnailInput,
+  reason: 'init' | 'write',
+  excludeName?: string
+): Promise<void> {
+  const state = getDiskPruneState(cacheDir);
+  if (reason === 'write') state.writesSincePrune += 1;
+  if (state.running) return;
+  const now = Date.now();
+  const intervalMs = normalizeBudget(input.pruneIntervalMs, THUMB_CACHE_PRUNE_INTERVAL_MS);
+  const writeCount = Math.max(
+    1,
+    normalizeBudget(input.pruneWriteCount, THUMB_CACHE_PRUNE_WRITE_COUNT)
+  );
+  const shouldPrune =
+    state.lastPrunedAt === 0 ||
+    (reason === 'write' && state.writesSincePrune >= writeCount) ||
+    now - state.lastPrunedAt >= intervalMs;
+  if (!shouldPrune) return;
+  state.lastPrunedAt = now;
+  state.writesSincePrune = 0;
+  const task = pruneThumbnailDiskCache(cacheDir, {
+    maxBytes: input.maxDiskBytes,
+    maxEntries: input.maxDiskEntries,
+    ...(excludeName ? { excludeNames: [excludeName] } : {})
+  }).finally(() => {
+    if (state.running === task) state.running = null;
+  });
+  state.running = task;
+  await task.catch(() => undefined);
+}
+
 async function writeDiskCacheAtomic(filePath: string, buffer: Buffer): Promise<void> {
   const directory = path.dirname(filePath);
   await fs.promises.mkdir(directory, { recursive: true });
@@ -238,6 +392,7 @@ async function getOrCreateThumbnailUncached(
     const cached = await fs.promises.readFile(diskPath);
     if (isJpegBuffer(cached)) {
       if (input.useMemoryCache !== false) rememberMemoryCache(memoryKey, cached);
+      await maybePruneDiskCache(cacheDir, input, 'init', path.basename(diskPath));
       return {
         ok: true,
         buffer: cached,
@@ -260,7 +415,16 @@ async function getOrCreateThumbnailUncached(
     }
     const buffer = await generateThumbnail(source, width, input);
     if (input.useMemoryCache !== false) rememberMemoryCache(memoryKey, buffer);
-    await writeDiskCacheAtomic(diskPath, buffer).catch(() => undefined);
+    let wroteDisk = false;
+    try {
+      await writeDiskCacheAtomic(diskPath, buffer);
+      wroteDisk = true;
+    } catch {
+      wroteDisk = false;
+    }
+    if (wroteDisk) {
+      await maybePruneDiskCache(cacheDir, input, 'write', path.basename(diskPath));
+    }
     return {
       ok: true,
       buffer,

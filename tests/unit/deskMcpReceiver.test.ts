@@ -42,7 +42,7 @@ describe('desk MCP and authenticated receiver', () => {
         return new Response(JSON.stringify({ ok: true }), { status: 200 });
       }
     });
-    expect(tools.tools).toHaveLength(46);
+    expect(tools.tools).toHaveLength(52);
     for (const [name, route, args] of cases) {
       const tool = DESK_MCP_TOOLS.find((entry: { name: string }) => entry.name === name);
       expect(tool.inputSchema).toMatchObject({ type: 'object', additionalProperties: false });
@@ -88,7 +88,9 @@ describe('desk MCP and authenticated receiver', () => {
     const mac = fs.readFileSync('scripts/package-mac.mjs', 'utf8');
     const win = fs.readFileSync('scripts/package-win.mjs', 'utf8');
     expect(mac).toContain("'desk-mcp-tools.mjs'");
+    expect(mac).toContain("'video-mcp-tools.mjs'");
     expect(win.match(/desk-mcp-tools\.mjs/g)).toHaveLength(3);
+    expect(win.match(/video-mcp-tools\.mjs/g)).toHaveLength(3);
   });
   it('validates and converts parameters, filters output, and rejects invalid input', async () => {
     const mocks = cases.map(([, , , result]) => vi.fn().mockResolvedValue({ ok: true, ...result }));

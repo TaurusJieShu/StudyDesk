@@ -161,6 +161,9 @@ export function readBoundedFileSync(
 
 export interface PrivateBoundedSnapshot {
   filePath: string;
+  /** Original source path for the stat-stability check. */
+  sourcePath: string;
+  sourceStat: fs.BigIntStats;
   fingerprint: string;
   size: number;
   cleanup(): void;
@@ -187,8 +190,10 @@ export function createPrivateBoundedSnapshotSync(
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studydesk-pdf-snapshot-'));
   const snapshotPath = path.join(tempDir, 'snapshot.pdf');
   let tempFd: number | null = null;
+  let sourceStat: fs.BigIntStats | null = null;
   try {
     const copied = withBoundedRegularFileSync(sourcePath, normalizedLimits, (sourceFd, opened) => {
+      sourceStat = opened;
       const expected = Number(opened.size);
       const hash = crypto.createHash('sha256');
       const buffer = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, Math.max(1, expected)));
@@ -223,6 +228,8 @@ export function createPrivateBoundedSnapshotSync(
     }
     return {
       filePath: snapshotPath,
+      sourcePath,
+      sourceStat: sourceStat ?? fs.statSync(sourcePath, { bigint: true }),
       fingerprint: copied.fingerprint,
       size: copied.size,
       cleanup: () => {

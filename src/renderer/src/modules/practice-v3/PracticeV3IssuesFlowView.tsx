@@ -3,7 +3,7 @@ import {
   matchesShortcutEvent
 } from '../../../../shared/shortcutRegistry';
 import { useEffectiveShortcuts } from '../../features/shortcuts/effectiveShortcuts';
-import { PracticeV3Images } from './PracticeV3Images';
+import { PracticeV3Images, isPracticeV3LightboxOpen } from './PracticeV3Images';
 import { desktopShortcutLabels } from '../../../../shared/shortcutLabels';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import {
@@ -99,6 +99,7 @@ export interface IssuesFlowShortcutContext {
   repeat?: boolean;
   composing?: boolean;
   editableTarget?: boolean;
+  overlayOpen?: boolean;
 }
 
 export interface IssuesFlowShortcutOverrides {
@@ -113,7 +114,7 @@ export function resolveIssuesFlowShortcut(
   bindings?: IssuesFlowShortcutOverrides,
   platform?: string
 ): IssuesFlowShortcutIntent {
-  if (context.composing || context.repeat) return null;
+  if (context.composing || context.repeat || context.overlayOpen) return null;
   const isEditable = Boolean(context.editableTarget);
   const hit = (binding: string | null | undefined): boolean =>
     Boolean(
@@ -230,8 +231,28 @@ export interface PinIssueToBlackboardInput {
   compareNote?: string;
 }
 
+export function isIssuePinnedInBatch(
+  issue: Pick<IssueWithContextV3, 'id' | 'questionId'> | null,
+  batchId: string | null,
+  cards: readonly Pick<BlackboardCardV3, 'batchId' | 'issueId' | 'questionId'>[],
+  pinnedIds: Readonly<Record<string, boolean>> = {}
+): boolean {
+  if (!issue || !batchId) return false;
+  if (pinnedIds[`${batchId}:${issue.id}`] === true) return true;
+  if (pinnedIds[`${batchId}:q:${issue.questionId}`] === true) return true;
+  return cards.some(
+    (card) =>
+      card.batchId === batchId &&
+      (card.issueId === issue.id || card.questionId === issue.questionId)
+  );
+}
+
 export interface PracticeV3IssuesFlowViewProps {
   issues: readonly IssueWithContextV3[];
+  totalCount?: number;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void | Promise<IssueWithContextV3[] | void>;
   batches?: readonly BlackboardBatchV3[];
   cards?: readonly BlackboardCardV3[];
   initialSelectedIssueId?: string | null;
@@ -247,7 +268,19 @@ export interface PracticeV3IssuesFlowViewProps {
 
 export function PracticeV3IssuesFlowView(props: PracticeV3IssuesFlowViewProps): ReactElement {
   const effectiveShortcuts = useEffectiveShortcuts();
-  const { issues, batches = [], busy = false, onResolveIssue, onPinIssue, onToast } = props;
+  const {
+    issues,
+    totalCount,
+    hasMore = false,
+    loadingMore = false,
+    onLoadMore,
+    batches = [],
+    cards = [],
+    busy = false,
+    onResolveIssue,
+    onPinIssue,
+    onToast
+  } = props;
   const layout = useMemo(() => groupIssuesForQueue(issues), [issues]);
   const activeBatches = useMemo(
     () => batches.filter((batch) => batch.status === 'active'),
@@ -301,21 +334,50 @@ export function PracticeV3IssuesFlowView(props: PracticeV3IssuesFlowViewProps): 
   layoutRef.current = layout;
   const batchIdRef = useRef(batchId);
   batchIdRef.current = batchId;
+  const cardsRef = useRef(cards);
+  cardsRef.current = cards;
+  const pinnedIdsRef = useRef(pinnedIds);
+  pinnedIdsRef.current = pinnedIds;
+  const hasMoreRef = useRef(hasMore);
+  hasMoreRef.current = hasMore;
+  const loadingMoreRef = useRef(loadingMore);
+  loadingMoreRef.current = loadingMore;
+  const onLoadMoreRef = useRef(onLoadMore);
+  onLoadMoreRef.current = onLoadMore;
   const pinningRef = useRef(false);
   const busyRef = useRef(busy);
   busyRef.current = busy;
 
   const handleStep = useCallback((delta: number) => {
     const current = selectedRef.current;
-    const nextId = stepIssueSelection(layoutRef.current.ordered, current?.id ?? null, delta);
+    const ordered = layoutRef.current.ordered;
+    const currentIndex = ordered.findIndex((issue) => issue.id === current?.id);
+    if (
+      delta > 0 &&
+      currentIndex >= ordered.length - 1 &&
+      hasMoreRef.current &&
+      !loadingMoreRef.current &&
+      onLoadMoreRef.current
+    ) {
+      void Promise.resolve(onLoadMoreRef.current()).then((appended) => {
+        const firstNew = Array.isArray(appended) ? appended[0] : undefined;
+        if (firstNew) setSelectedId(firstNew.id);
+      });
+      return;
+    }
+    const nextId = stepIssueSelection(ordered, current?.id ?? null, delta);
     if (nextId !== null) setSelectedId(nextId);
   }, []);
 
   const handlePin = useCallback(() => {
     const current = selectedRef.current;
     if (!current || busyRef.current || pinningRef.current) return;
-    pinningRef.current = true;
     const targetBatchId = batchIdRef.current;
+    if (isIssuePinnedInBatch(current, targetBatchId, cardsRef.current, pinnedIdsRef.current)) {
+      onToast?.('info', '该题已贴入当前黑板批次');
+      return;
+    }
+    pinningRef.current = true;
     const compareNote = pinCompareNoteForIssue(current);
     void Promise.resolve(
       onPinIssue({
@@ -323,14 +385,20 @@ export function PracticeV3IssuesFlowView(props: PracticeV3IssuesFlowViewProps): 
         questionId: current.questionId,
         batchId: targetBatchId,
         newBatchTitle: targetBatchId === null ? '疑问心流 · 待消化' : undefined,
-        compareNote
+        ...(compareNote ? { compareNote } : {})
       })
     )
       .then((actualBatchId) => {
         if (!actualBatchId) return;
         batchIdRef.current = actualBatchId;
         setBatchId(actualBatchId);
-        setPinnedIds((previous) => ({ ...previous, [`${actualBatchId}:${current.id}`]: true }));
+        const nextPinned = {
+          ...pinnedIdsRef.current,
+          [`${actualBatchId}:${current.id}`]: true,
+          [`${actualBatchId}:q:${current.questionId}`]: true
+        };
+        pinnedIdsRef.current = nextPinned;
+        setPinnedIds(nextPinned);
         onToast?.('success', '已贴入心流黑板');
       })
       .catch(() => onToast?.('error', '贴入黑板失败，请重试'))
@@ -372,7 +440,8 @@ export function PracticeV3IssuesFlowView(props: PracticeV3IssuesFlowViewProps): 
           shiftKey: event.shiftKey,
           repeat: event.repeat,
           composing: event.isComposing,
-          editableTarget: isEditableElement(event.target)
+          editableTarget: isEditableElement(event.target),
+          overlayOpen: isPracticeV3LightboxOpen()
         },
         {
           resolve: effectiveShortcuts['practice.resolveIssue'],
@@ -403,11 +472,8 @@ export function PracticeV3IssuesFlowView(props: PracticeV3IssuesFlowViewProps): 
   const replies = context?.replies ?? [];
   const answerText = question?.answer ?? attempt?.snapshot.answer ?? '';
   const analysisText = question?.analysis ?? attempt?.snapshot.analysis ?? '';
-  const pinned =
-    selected && batchId
-      ? pinnedIds[`${batchId}:${selected.id}`] === true ||
-        (props.cards ?? []).some((card) => card.batchId === batchId && card.issueId === selected.id)
-      : false;
+  const pinned = isIssuePinnedInBatch(selected, batchId, cards, pinnedIds);
+  const displayTotal = totalCount !== undefined ? Math.max(totalCount, issues.length) : issues.length;
 
   return (
     <div
@@ -422,7 +488,18 @@ export function PracticeV3IssuesFlowView(props: PracticeV3IssuesFlowViewProps): 
           {!queueCollapsed ? (
             <div>
               <p className="pv3-kicker">极速直读</p>
-              <h2 className="pv3-flow-queue__title">疑问心流</h2>
+              <h2 className="pv3-flow-queue__title">
+                疑问心流{' '}
+                {displayTotal > issues.length ? (
+                  <span className="pv3-count pv3-num" aria-label={`已加载 ${issues.length} / ${displayTotal} 条`}>
+                    {issues.length}/{displayTotal}
+                  </span>
+                ) : displayTotal > 0 ? (
+                  <span className="pv3-count pv3-num" aria-label={`共 ${displayTotal} 条`}>
+                    {displayTotal}
+                  </span>
+                ) : null}
+              </h2>
             </div>
           ) : null}
           <button
@@ -507,6 +584,18 @@ export function PracticeV3IssuesFlowView(props: PracticeV3IssuesFlowViewProps): 
               )}
             </section>
           ))}
+          {hasMore && !queueCollapsed && onLoadMore ? (
+            <div className="pv3-queue-more">
+              <button
+                type="button"
+                className="pv3-btn pv3-btn--small"
+                disabled={loadingMore || busy}
+                onClick={() => void onLoadMore()}
+              >
+                {loadingMore ? '加载中…' : `加载更多（剩余 ${Math.max(0, displayTotal - issues.length)} 条）`}
+              </button>
+            </div>
+          ) : null}
         </div>
       </aside>
 
@@ -564,7 +653,8 @@ export function PracticeV3IssuesFlowView(props: PracticeV3IssuesFlowViewProps): 
                 <button
                   type="button"
                   className={`pv3-btn pv3-btn--pin${pinned ? ' is-done' : ''}`}
-                  disabled={busy}
+                  disabled={busy || pinned}
+                  aria-disabled={busy || pinned}
                   onClick={handlePin}
                 >
                   {pinned ? <PracticeV3CheckIcon /> : <PracticeV3PinIcon />}
@@ -588,7 +678,11 @@ export function PracticeV3IssuesFlowView(props: PracticeV3IssuesFlowViewProps): 
               <div className="pv3-flow-card__main">
                 <div className="pv3-flow-question">
                   <h1 className="pv3-question-stem">{question.stem}</h1>
-                  <PracticeV3Images images={question.images} label="题目配图" />
+                  <PracticeV3Images
+                    images={question.images}
+                    label="题目配图"
+                    resetKey={selected.id}
+                  />
                 </div>
 
                 {(question.type === 'single' || question.type === 'multi') && (
@@ -648,7 +742,11 @@ export function PracticeV3IssuesFlowView(props: PracticeV3IssuesFlowViewProps): 
                   </div>
                 ) : null}
 
-                <PracticeV3Images images={attempt?.answerImages ?? []} label="手写图" />
+                <PracticeV3Images
+                  images={attempt?.answerImages ?? []}
+                  label="手写图"
+                  resetKey={selected.id}
+                />
 
                 <section className="pv3-flow-signals" aria-label="我的作答信号">
                   <div className="pv3-flow-signal">

@@ -559,7 +559,8 @@ export const PRACTICE_MCP_TOOLS = Object.freeze([
         expected_version: {
           type: 'integer',
           minimum: 1,
-          description: '可选：update_batch/archive_batch 的 CAS 期望版本'
+          description:
+            '可选：黑板批次 CAS 期望版本（支持 update_batch/archive_batch/pin/unpin/resolve_cards/clear_resolved/reorder）'
         },
         cards: {
           type: 'array',
@@ -1522,6 +1523,7 @@ async function dispatchPracticeTool(name, args, requestJson) {
         action,
         batchId,
         items: cards,
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
         ...opSuffix
       });
     }
@@ -1549,6 +1551,7 @@ async function dispatchPracticeTool(name, args, requestJson) {
         ...(cardIds !== undefined ? { cardIds } : {}),
         ...(questionIds !== undefined ? { questionIds } : {}),
         ...(issueIds !== undefined ? { issueIds } : {}),
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
         ...opSuffix
       });
     }
@@ -1556,6 +1559,7 @@ async function dispatchPracticeTool(name, args, requestJson) {
       return requestJson('POST', `${API_PREFIX}/blackboard/manage`, {
         action,
         batchId,
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
         ...opSuffix
       });
     }
@@ -1573,6 +1577,7 @@ async function dispatchPracticeTool(name, args, requestJson) {
         action,
         batchId,
         cardIds,
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
         ...opSuffix
       });
     }

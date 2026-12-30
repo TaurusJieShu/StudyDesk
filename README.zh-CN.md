@@ -12,7 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-blue?style=flat-square" alt="许可证：GPL-3.0-only" /></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20arm64-black?style=flat-square" alt="macOS 14+ arm64" />
   <img src="https://img.shields.io/badge/Windows-x64-0078D4?style=flat-square" alt="Windows x64" />
-  <img src="https://img.shields.io/badge/MCP-46%20core%20tools-6f42c1?style=flat-square" alt="46 个核心 MCP 工具" />
+  <img src="https://img.shields.io/badge/MCP-52%20core%20tools-6f42c1?style=flat-square" alt="52 个核心 MCP 工具" />
 </p>
 
 <p align="center"><a href="./README.md">English</a> · <strong>简体中文</strong></p>
@@ -25,30 +25,30 @@ StudyDesk（学习台）是一套面向视频课程学习者的桌面学习工�
 数据目录；除非你主动配置远程端点或调用可选外部工具，否则没有任何数据会离开
 本机。
 
-当前版本：**0.7.9**。完整历史见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：**0.7.10**。完整历史见 [CHANGELOG.md](CHANGELOG.md)。
 
-## v0.7.9 核心亮点
+## v0.7.10 核心亮点
 
-- **更稳的后台蒸馏** — 蒸馏中断后从断点继续，也可一键继续或结束备料；
-  有界优先池按时间桶保底覆盖全片，避免撞上限即停；横竖屏字幕带、弹幕、
-  掩码 dHash 与非字幕区结构增量共同降低重复帧，3× 倍速切换加入防抖；
-  8 档快选倍速在切课时保持同步。
-- **更顺手的研习案头** — 新增 6 个本机案头读写 MCP 工具；B 站与网页课程
-  异步回填真实标题（含分 P）；支持批量有序导入、成组折叠与多选批移，主
-  按钮改为打开学习；本地文件夹可递归导入并保留层级，失败原因直接透出并
-  带 `yt-dlp` 预检；「蒸馏池」可自由归入项目或归档。
-- **帧价值软标记与样本回流** — 画廊灯箱与多选条支持有用/废帧软标记，保留
-  原图并可一步撤销；`get_manifest` 给出精确同图组。样本收集默认关闭；关闭
-  时 MCP 自动隐藏两个打标工具，工具面保持 46 个核心工具，开启后动态增至
-  48 个，并支持只读回读。
-- **错题系统 V3 与界面提速** — 修复错题 V3 的 15 项高频痛点；设置页改为
-  可搜索的左侧分组结构；新增 34 命令四状态快捷键专页与
-  `⌘⇧D`/`Ctrl+Shift+D` 后台蒸馏快捷键；主侧栏与设置子侧栏可丝滑拖拽调宽；
-  360px 缩略图缓存与 60fps 优化；Vault 目录可自选并根治误锁。
-- **Windows 体验完善** — 中文 NSIS 安装向导支持自选目录、桌面与开始菜单
-  快捷方式、卸载项与完成页启动；7 尺寸折纸狐狸 ICO 同时嵌入安装器与 EXE
-  图标；Windows 标题栏 WCO 动态留白、字体、滚动条与跨平台文案适配，并兼容
-  Node 24。
+- **MCP 单视频全自动蒸馏闭环（关闭 #23）** — 新增 `get_app_status`、
+  `start_video_distill`、`get_task`、`retry_task`、`cancel_task`、`read_note`
+  6 个核心 MCP 工具（合计 **52 核心 / 54 含样本采集**），完整覆盖链接提交、
+  进度查询、断点/失败重试、取消任务与安全读稿。
+- **学习台右侧栏瘦身与「成品」标签页** — 精简为「伴看｜成品｜摘录」，支持
+  边看课边读提前蒸馏好的成品笔记（精确匹配课程与 B 站分 P、点击时间戳直跳
+  视频、附图灯箱与多篇切换）。
+- **伴看笔记截图必插与全焦点快捷键** — 根治截图落卡未插入伴看笔记问题，新
+  增视频页与编辑器双焦点均可触发的 `⌘⇧S`/`Ctrl+Shift+S`（直接插帧入笔记）
+  与 `⌘⌥S`/`Ctrl+Alt+S`（自由框选插帧入笔记，共 36 项快捷键 0 冲突）及伴看
+  子栏定宽直插按钮。
+- **离线 ASR 1× 倍速还原与续蒸稳定性** — 2×/3× 加速录制（含扩展恒速单段）离
+  线转写前经 `ffmpeg` `atempo` 还原 1× 常速，修复退出音频尾段保存、跨断点
+  去重与人工标帧保护。
+- **全模块安全、隐私与体验加固** — 升级/切库 Vault 知识库严格隔离与
+  Embedding 即停即止、URL 查询与 OAuth `#access_token` 片段/日志/标题/
+  Windows 路径脱敏、冷启动防双主窗、Chrome MV3 扩展离线音频事务持久化与重
+  启自动补传归并、PDF/PPT 键盘翻页防丢草稿与缩放锚点修正、错题 V3 黑板版本
+  并发保护/防重按 `P` 抹笔记/离场刷盘/续做恢复题号、闪卡切组隔离与增量同步、
+  笔记编辑器点击列精准映射、蒸馏池末尾 `【系列名】` 分组与缩略图缓存预算清理。
 
 ## 为什么选择 StudyDesk
 
@@ -60,7 +60,7 @@ StudyDesk（学习台）是一套面向视频课程学习者的桌面学习工�
   可直接在 Obsidian 中打开，数据始终归你所有。
 - **极速错题系统** — 极速选择题、灵活标签、全屏疑问心流，以及按批次并排对照
   共刷的心流黑板。
-- **46 核心工具本地 MCP** — 直连 Claude、Codex 等外部 Agent；打包版无需宿主
+- **52 核心工具本地 MCP** — 直连 Claude、Codex 等外部 Agent；打包版无需宿主
   Node.js，客户端配置中也不会出现配对令牌。
 
 ## 核心能力
@@ -106,11 +106,13 @@ FFmpeg、whisper.cpp、Poppler、LibreOffice 与 yt-dlp 等外部工具从不随
 并排对照共刷的心流黑板。每一次作答都保留回到原始素材的证据链，方便回看、批注
 与订正。
 
-### 46 核心工具本地 MCP 服务端
+### 52 核心工具本地 MCP 服务端
 
-StudyDesk 通过零令牌的本地 stdio 服务端提供 46 个核心工具：
+StudyDesk 通过零令牌的本地 stdio 服务端提供 52 个核心工具：
 
 - 14 个 VPM 兼容素材包工具；
+- 6 个单视频蒸馏与 App 状态工具（启动、单任务轮询、重试、取消、读取成品
+  笔记、能力诊断）；
 - 7 个笔记回写与任务工具；
 - `search_knowledge_base`；
 - 4 个学习工具，覆盖任务覆盖度、闪卡摘要、到期卡片与 Anki 导出；
@@ -118,7 +120,7 @@ StudyDesk 通过零令牌的本地 stdio 服务端提供 46 个核心工具：
 - 6 个本机案头工具，读写学习项目与视频待办。
 
 开启「设置 → 本机有用帧样本库 → 收集有用帧样本」后，会动态增加
-`mark_frame_feedback` 与 `get_frame_feedback` 两个工具，共 48 个；关闭时
+`mark_frame_feedback` 与 `get_frame_feedback` 两个工具，共 54 个；关闭时
 这两个工具不会出现在 `tools/list`。
 
 启动器从本机 `config.json` 读取接收端地址与配对令牌，因此客户端配置片段中不会
@@ -167,7 +169,7 @@ npm run package:win
 ## MCP 快速开始
 
 ```bash
-npm run mcp        # 启动 46 核心工具 MCP stdio 服务端
+npm run mcp        # 启动 52 核心工具 MCP stdio 服务端
 npm run mcp:check  # 在线自检，不打印秘密
 ```
 

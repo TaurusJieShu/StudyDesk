@@ -27,7 +27,7 @@ export function validateVaultRelPath(relPath: string, options: VaultPathOptions 
         s !== '..' &&
         !/^\.(?:tmp-|studydesk-tmp-)/i.test(s) &&
         (options.allowHidden || !s.startsWith('.')) &&
-        (options.allowAssets || s !== 'assets')
+        (options.allowAssets || s.toLowerCase() !== 'assets')
     );
 }
 export function isManagedNotesRelPath(relPath: string): boolean {

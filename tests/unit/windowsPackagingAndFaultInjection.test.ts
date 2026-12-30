@@ -67,6 +67,7 @@ function makeElectronStaging(prefix: string): string {
     'resources/app/scripts/mcp.mjs',
     'resources/app/scripts/mcp-guide.mjs',
     'resources/app/scripts/notes-mcp-server.mjs',
+    'resources/app/scripts/video-mcp-tools.mjs',
     'resources/app/scripts/practice-mcp-tools.mjs',
     'resources/app/scripts/desk-mcp-tools.mjs',
     'resources/app/scripts/vpm-pack-tools.mjs',
@@ -242,6 +243,7 @@ describe('Windows packaging plan and ICO', () => {
       'scripts/mcp.mjs',
       'scripts/mcp-guide.mjs',
       'scripts/notes-mcp-server.mjs',
+      'scripts/video-mcp-tools.mjs',
       'scripts/vpm-pack-tools.mjs',
       'scripts/demo-pack.mjs'
     ]) {
@@ -358,6 +360,7 @@ describe('Windows packaging plan and ICO', () => {
       'resources/app/dist/preload/app.js',
       'resources/app/dist/renderer/index.html',
       'resources/app/scripts/practice-mcp-tools.mjs',
+      'resources/app/scripts/video-mcp-tools.mjs',
       'resources/app/scripts/desk-mcp-tools.mjs',
       'resources/app/docs/连接Agent.md',
       'resources/app/docs/笔记写回约定.md',

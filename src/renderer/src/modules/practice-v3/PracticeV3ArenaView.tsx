@@ -1,4 +1,4 @@
-import { PracticeV3Images } from './PracticeV3Images';
+import { PracticeV3Images, isPracticeV3LightboxOpen } from './PracticeV3Images';
 import {
   useCallback,
   useEffect,
@@ -812,11 +812,81 @@ function AnswerSheetDrawer({
 /* Arena view                                                                 */
 /* -------------------------------------------------------------------------- */
 
+export function clampQuestionIndex(index: number, itemCount: number): number {
+  if (itemCount <= 0 || !Number.isFinite(index)) return 0;
+  return Math.min(Math.max(0, Math.floor(index)), itemCount - 1);
+}
+
+export interface AnswerImageUploadOutcome {
+  ok: boolean;
+  error?: string;
+}
+
+export interface AnswerImageUploadTracker {
+  track: (paperId: string, promise: Promise<AnswerImageUploadOutcome>) => void;
+  waitForPaper: (paperId: string) => Promise<{ ok: boolean; failedCount: number }>;
+  hasPending: (paperId?: string) => boolean;
+}
+
+/**
+ * Tracks in-flight handwritten answer image uploads per paper so submit waits
+ * for every active upload before taking the draft snapshot and refuses to
+ * submit silently when any upload failed.
+ */
+export function createAnswerImageUploadTracker(): AnswerImageUploadTracker {
+  const byPaper = new Map<string, Set<Promise<AnswerImageUploadOutcome>>>();
+  return {
+    track(paperId, promise) {
+      let set = byPaper.get(paperId);
+      if (!set) {
+        set = new Set();
+        byPaper.set(paperId, set);
+      }
+      const wrapped: Promise<AnswerImageUploadOutcome> = promise
+        .catch((error) => ({
+          ok: false,
+          error: error instanceof Error ? error.message : 'upload failed'
+        }))
+        .finally(() => {
+          const current = byPaper.get(paperId);
+          if (!current) return;
+          current.delete(wrapped);
+          if (current.size === 0) byPaper.delete(paperId);
+        });
+      set.add(wrapped);
+    },
+    async waitForPaper(paperId) {
+      let failedCount = 0;
+      const seen = new Set<Promise<AnswerImageUploadOutcome>>();
+      while (true) {
+        const set = byPaper.get(paperId);
+        if (!set || set.size === 0) break;
+        const batch = Array.from(set).filter((entry) => !seen.has(entry));
+        if (batch.length === 0) break;
+        for (const entry of batch) seen.add(entry);
+        const results = await Promise.all(batch);
+        for (const entry of results) {
+          if (!entry.ok) failedCount += 1;
+        }
+      }
+      return { ok: failedCount === 0, failedCount };
+    },
+    hasPending(paperId) {
+      if (paperId !== undefined) return (byPaper.get(paperId)?.size ?? 0) > 0;
+      return byPaper.size > 0;
+    }
+  };
+}
+
 export interface ArenaItemPatch {
+  /** Optional paper ownership guard for async patches (e.g. image uploads). */
+  paperId?: string;
   userAnswer?: string;
   excludedOptions?: number[];
   tagIds?: string[];
   answerImages?: string[];
+  /** Functionally append uploaded refs onto the latest list for the question (capped). */
+  appendAnswerImages?: string[];
   activeSeconds?: number;
   timingCoverage?: PracticeV3TimingCoverage;
   noteBody?: string;
@@ -843,6 +913,7 @@ export interface PracticeV3ArenaViewProps {
   initialAnswerSheetOpen?: boolean;
   initialTagManagerOpen?: boolean;
   flaggedByQuestion?: Readonly<Record<string, boolean>>;
+  uploadTracker?: AnswerImageUploadTracker;
   onStartPaper: (request: PracticeV3CreatePaperInput) => void | Promise<void>;
   onPatchItem: (questionId: string, patch: ArenaItemPatch) => void;
   onSubmitPaper: (paper: PaperDetailV3) => void | Promise<void>;
@@ -1117,49 +1188,93 @@ export function PracticeV3ArenaView(props: PracticeV3ArenaViewProps): ReactEleme
     onToast
   } = props;
 
-  const [currentIndex, setCurrentIndex] = useState(() => {
-    const initial = props.initialQuestionIndex ?? 0;
-    const count = paper?.items.length ?? 0;
-    return count > 0 ? Math.min(Math.max(0, initial), count - 1) : 0;
-  });
+  const [currentIndex, setCurrentIndex] = useState(() =>
+    clampQuestionIndex(props.initialQuestionIndex ?? 0, paper?.items.length ?? 0)
+  );
   const [answerSheetOpen, setAnswerSheetOpen] = useState(props.initialAnswerSheetOpen === true);
   const [tagManagerOpen, setTagManagerOpen] = useState(props.initialTagManagerOpen === true);
   const [secondsByQuestion, setSecondsByQuestion] = useState<Record<string, number>>({});
   const [answerPreviews, setAnswerPreviews] = useState<Record<string, string>>({});
   const [dragActive, setDragActive] = useState(false);
   const [noteKind, setNoteKind] = useState<'note' | 'summary'>('note');
+  const [waitingUploads, setWaitingUploads] = useState(false);
   const dragCounterRef = useRef(0);
+  const mountedRef = useRef(true);
+  const localUploadTrackerRef = useRef<AnswerImageUploadTracker | null>(null);
+  if (!localUploadTrackerRef.current) {
+    localUploadTrackerRef.current = createAnswerImageUploadTracker();
+  }
+  const uploadTracker = props.uploadTracker ?? localUploadTrackerRef.current;
+  const inFlightUploadCountsRef = useRef<Map<string, number>>(new Map());
+  const paperRef = useRef<PaperDetailV3 | null>(paper);
+  paperRef.current = paper;
   const previousPaperIdRef = useRef<string | null>(paper?.paper.id ?? null);
+  const restoredPaperIdRef = useRef<string | null>(
+    paper && paper.items.length > 0 ? paper.paper.id : null
+  );
+  const pendingRestoreIndexRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const paperId = paper?.paper.id ?? null;
+  const paperItemCount = paper?.items.length ?? 0;
   useEffect(() => {
     if (!paper) {
       setSecondsByQuestion({});
       setCurrentIndex(0);
       previousPaperIdRef.current = null;
+      restoredPaperIdRef.current = null;
+      pendingRestoreIndexRef.current = null;
       return;
     }
-    const initial: Record<string, number> = {};
-    for (const item of paper.items) initial[item.questionId] = item.activeSeconds;
-    setSecondsByQuestion(initial);
-    setCurrentIndex((previous) => {
-      const count = paper.items.length;
-      if (count === 0) return 0;
-      if (previousPaperIdRef.current !== null && previousPaperIdRef.current !== paper.paper.id) {
-        return 0;
-      }
-      return Math.min(Math.max(0, previous), count - 1);
-    });
-    previousPaperIdRef.current = paper.paper.id;
-  }, [paperId]);
+    if (previousPaperIdRef.current !== paper.paper.id) {
+      const initial: Record<string, number> = {};
+      for (const item of paper.items) initial[item.questionId] = item.activeSeconds;
+      setSecondsByQuestion(initial);
+    }
+    if (paper.items.length === 0) {
+      restoredPaperIdRef.current = null;
+      pendingRestoreIndexRef.current = null;
+      return;
+    }
+    if (
+      previousPaperIdRef.current !== paper.paper.id ||
+      restoredPaperIdRef.current !== paper.paper.id
+    ) {
+      const target = clampQuestionIndex(props.initialQuestionIndex ?? 0, paper.items.length);
+      previousPaperIdRef.current = paper.paper.id;
+      restoredPaperIdRef.current = paper.paper.id;
+      pendingRestoreIndexRef.current = target;
+      setCurrentIndex(target);
+      return;
+    }
+    setCurrentIndex((previous) => clampQuestionIndex(previous, paper.items.length));
+  }, [paperId, paperItemCount]);
 
   const currentItem = useMemo(() => paper?.items[currentIndex] ?? null, [paper, currentIndex]);
   const currentQuestion = currentItem?.snapshot ?? null;
   useEffect(() => {
-    if (paper) props.onQuestionIndexChange?.(currentIndex);
     const scroll = document.querySelector<HTMLElement>('.pv3-arena-scroll');
     if (scroll) scroll.scrollTop = 0;
-  }, [currentItem?.questionId, currentIndex]);
+    if (
+      !paper ||
+      paper.paper.judged ||
+      paper.items.length === 0 ||
+      restoredPaperIdRef.current !== paper.paper.id
+    ) {
+      return;
+    }
+    if (pendingRestoreIndexRef.current !== null) {
+      if (currentIndex !== pendingRestoreIndexRef.current) return;
+      pendingRestoreIndexRef.current = null;
+    }
+    props.onQuestionIndexChange?.(currentIndex);
+  }, [paperId, paperItemCount, currentItem?.questionId, currentIndex]);
 
   const currentItemRef = useRef<PaperItemV3 | null>(currentItem);
   currentItemRef.current = currentItem;
@@ -1295,6 +1410,7 @@ export function PracticeV3ArenaView(props: PracticeV3ArenaViewProps): ReactEleme
   useEffect(() => {
     if (typeof window === 'undefined' || !paper || paper.paper.judged) return;
     const onKeyDown = (event: KeyboardEvent): void => {
+      if (isPracticeV3LightboxOpen()) return;
       const intent = resolveArenaShortcut({
         key: event.key,
         isComposing: event.isComposing,
@@ -1377,11 +1493,15 @@ export function PracticeV3ArenaView(props: PracticeV3ArenaViewProps): ReactEleme
     patchCurrent({ flaggedForIssues: flaggedByQuestion[currentItem.questionId] !== true });
   };
 
-  const handleIncomingImages = async (files: File[]): Promise<void> => {
-    if (!currentItem || busy) return;
+  const handleIncomingImages = (files: File[]): void => {
+    if (!paper || paper.paper.judged || !currentItem || busy) return;
     const imageFiles = files.filter((file) => /^image\/(png|jpeg|webp)$/i.test(file.type || ''));
     if (imageFiles.length === 0) return;
-    const remaining = ANSWER_IMAGE_MAX_COUNT - currentItem.answerImages.length;
+    const targetPaperId = paper.paper.id;
+    const targetQuestionId = currentItem.questionId;
+    const slotKey = `${targetPaperId}:${targetQuestionId}`;
+    const alreadyReserved = inFlightUploadCountsRef.current.get(slotKey) ?? 0;
+    const remaining = ANSWER_IMAGE_MAX_COUNT - (currentItem.answerImages.length + alreadyReserved);
     if (remaining <= 0) {
       onToast?.('info', `每题最多 ${ANSWER_IMAGE_MAX_COUNT} 张手写图`);
       return;
@@ -1390,29 +1510,67 @@ export function PracticeV3ArenaView(props: PracticeV3ArenaViewProps): ReactEleme
     if (imageFiles.length > remaining) {
       onToast?.('info', `每题最多 ${ANSWER_IMAGE_MAX_COUNT} 张手写图，已忽略多余图片`);
     }
-    const uploaded: string[] = [];
-    const previews: Record<string, string> = {};
-    for (const file of acceptedFiles) {
+    inFlightUploadCountsRef.current.set(slotKey, alreadyReserved + acceptedFiles.length);
+
+    const task = (async (): Promise<AnswerImageUploadOutcome> => {
+      let failed = false;
       try {
-        const dataUrl = await readFileAsDataUrl(file);
-        const stored = onUploadAnswerImage
-          ? await onUploadAnswerImage(dataUrl)
-          : { ref: dataUrl, previewUrl: dataUrl };
-        if (stored) {
-          uploaded.push(stored.ref);
-          previews[stored.ref] = stored.previewUrl ?? dataUrl;
-        }
-      } catch {
-        onToast?.('error', '手写图读取失败，请重试');
+        const outcomes = await Promise.all(
+          acceptedFiles.map(async (file): Promise<AnswerImageUploadOutcome> => {
+            try {
+              const dataUrl = await readFileAsDataUrl(file);
+              if (
+                !mountedRef.current ||
+                paperRef.current?.paper.id !== targetPaperId ||
+                paperRef.current?.paper.judged
+              ) {
+                return { ok: true };
+              }
+              const stored = onUploadAnswerImage
+                ? await onUploadAnswerImage(dataUrl)
+                : { ref: dataUrl, previewUrl: dataUrl };
+              if (
+                !mountedRef.current ||
+                paperRef.current?.paper.id !== targetPaperId ||
+                paperRef.current?.paper.judged
+              ) {
+                return { ok: true };
+              }
+              if (!stored) {
+                return { ok: false, error: 'upload_failed' };
+              }
+              setAnswerPreviews((previous) => ({
+                ...previous,
+                [stored.ref]: stored.previewUrl ?? dataUrl
+              }));
+              onPatchItem(targetQuestionId, {
+                paperId: targetPaperId,
+                appendAnswerImages: [stored.ref]
+              });
+              return { ok: true };
+            } catch {
+              if (
+                mountedRef.current &&
+                paperRef.current?.paper.id === targetPaperId &&
+                !paperRef.current?.paper.judged
+              ) {
+                onToast?.('error', '手写图读取或上传失败，请重试');
+              }
+              return { ok: false, error: 'upload_exception' };
+            }
+          })
+        );
+        failed = outcomes.some((entry) => !entry.ok);
+        return failed ? { ok: false, error: 'upload_failed' } : { ok: true };
+      } finally {
+        const currentReserved = inFlightUploadCountsRef.current.get(slotKey) ?? 0;
+        const nextReserved = currentReserved - acceptedFiles.length;
+        if (nextReserved > 0) inFlightUploadCountsRef.current.set(slotKey, nextReserved);
+        else inFlightUploadCountsRef.current.delete(slotKey);
       }
-    }
-    if (Object.keys(previews).length > 0) {
-      setAnswerPreviews((previous) => ({ ...previous, ...previews }));
-    }
-    if (uploaded.length > 0) {
-      const next = acceptAnswerImages(currentItem.answerImages, uploaded).images;
-      onPatchItem(currentItem.questionId, { answerImages: next });
-    }
+    })();
+
+    uploadTracker.track(targetPaperId, task);
   };
 
   const handlePaste = (event: ReactClipboardEvent<HTMLElement>): void => {
@@ -1425,7 +1583,7 @@ export function PracticeV3ArenaView(props: PracticeV3ArenaViewProps): ReactEleme
     }
     if (files.length > 0) {
       event.preventDefault();
-      void handleIncomingImages(files);
+      handleIncomingImages(files);
     }
   };
 
@@ -1434,18 +1592,46 @@ export function PracticeV3ArenaView(props: PracticeV3ArenaViewProps): ReactEleme
     dragCounterRef.current = 0;
     setDragActive(false);
     const files = Array.from(event.dataTransfer.files);
-    if (files.length > 0) void handleIncomingImages(files);
+    if (files.length > 0) handleIncomingImages(files);
+  };
+
+  const flushAllSeconds = (): PaperDetailV3 => {
+    const latest = paperRef.current ?? paper!;
+    const currentSeconds = secondsRef.current;
+    const flushedItems = latest.items.map((item) => {
+      const seconds = currentSeconds[item.questionId];
+      if (seconds === undefined || seconds === item.activeSeconds) return item;
+      onPatchItem(item.questionId, { paperId: latest.paper.id, activeSeconds: seconds });
+      return { ...item, activeSeconds: seconds };
+    });
+    return { ...latest, items: flushedItems };
   };
 
   const handleSubmit = (): void => {
-    if (!paper || busy) return;
-    flushSeconds(currentItem);
-    const flushedItems = paper.items.map((item) => {
-      const seconds = secondsByQuestion[item.questionId];
-      if (seconds === undefined || seconds === item.activeSeconds) return item;
-      return { ...item, activeSeconds: seconds };
-    });
-    void onSubmitPaper({ ...paper, items: flushedItems });
+    if (!paper || busy || waitingUploads) return;
+    const targetPaperId = paper.paper.id;
+    if (uploadTracker.hasPending(targetPaperId)) {
+      setWaitingUploads(true);
+      void uploadTracker.waitForPaper(targetPaperId).then((outcome) => {
+        if (!mountedRef.current) return;
+        setWaitingUploads(false);
+        if (
+          paperRef.current?.paper.id !== targetPaperId ||
+          paperRef.current?.paper.judged
+        ) {
+          return;
+        }
+        if (!outcome.ok) {
+          onToast?.('error', '有手写图上传失败，已取消交卷，请检查后重试');
+          return;
+        }
+        const latestPaper = flushAllSeconds();
+        void onSubmitPaper(latestPaper);
+      });
+      return;
+    }
+    const latestPaper = flushAllSeconds();
+    void onSubmitPaper(latestPaper);
   };
 
   if (!paper || paper.paper.judged) {
@@ -1544,10 +1730,10 @@ export function PracticeV3ArenaView(props: PracticeV3ArenaViewProps): ReactEleme
           <button
             type="button"
             className="pv3-btn pv3-btn--primary"
-            disabled={busy}
+            disabled={busy || waitingUploads}
             onClick={handleSubmit}
           >
-            交卷
+            {waitingUploads ? '等待图片上传…' : '交卷'}
           </button>
         </div>
       </header>
@@ -1571,7 +1757,11 @@ export function PracticeV3ArenaView(props: PracticeV3ArenaViewProps): ReactEleme
 
             <h1 className="pv3-question-stem">{question.stem}</h1>
 
-            <PracticeV3Images images={question.images} label="题目配图" />
+            <PracticeV3Images
+              images={question.images}
+              label="题目配图"
+              resetKey={currentItem.questionId}
+            />
 
             {isChoice ? (
               <>
@@ -1684,6 +1874,7 @@ export function PracticeV3ArenaView(props: PracticeV3ArenaViewProps): ReactEleme
                   images={currentItem.answerImages}
                   label="手写图"
                   previews={answerPreviews}
+                  resetKey={currentItem.questionId}
                   onRemove={(index) =>
                     patchCurrent({
                       answerImages: currentItem.answerImages.filter((_, i) => i !== index)
@@ -1789,11 +1980,11 @@ export function PracticeV3ArenaView(props: PracticeV3ArenaViewProps): ReactEleme
               <button
                 type="button"
                 className="pv3-btn pv3-btn--primary"
-                disabled={busy}
+                disabled={busy || waitingUploads}
                 onClick={handleSubmit}
               >
                 <PracticeV3CheckIcon />
-                交卷看结果
+                {waitingUploads ? '等待图片上传…' : '交卷看结果'}
               </button>
             ) : (
               <button

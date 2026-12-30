@@ -12,7 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-blue?style=flat-square" alt="License: GPL-3.0-only" /></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20arm64-black?style=flat-square" alt="macOS 14+ arm64" />
   <img src="https://img.shields.io/badge/Windows-x64-0078D4?style=flat-square" alt="Windows x64" />
-  <img src="https://img.shields.io/badge/MCP-46%20core%20tools-6f42c1?style=flat-square" alt="46 core MCP tools" />
+  <img src="https://img.shields.io/badge/MCP-52%20core%20tools-6f42c1?style=flat-square" alt="52 core MCP tools" />
 </p>
 
 <p align="center"><strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a></p>
@@ -28,30 +28,34 @@ your own vault, captured material stays in the app data directory, and nothing
 is sent anywhere unless you explicitly configure a remote endpoint or invoke an
 optional external tool.
 
-Current release: **0.7.9**. See [CHANGELOG.md](CHANGELOG.md) for the full
+Current release: **0.7.10**. See [CHANGELOG.md](CHANGELOG.md) for the full
 history.
 
-## What's new in v0.7.9
+## What's new in v0.7.10
 
-- **More resilient background distillation** — interrupted jobs resume from
-  their last checkpoint, a bounded priority pool balances coverage across the
-  video, and eight quick speed presets stay in sync when you switch courses.
-- **A stronger study desk** — six new local workbench MCP tools, real page and
-  part titles for web courses, ordered batch import, grouped and collapsible
-  lists, open-first primary actions, recursive folder import with structure,
-  visible failure reasons with `yt-dlp` preflight, and free-form project
-  filing and archiving.
-- **Frame value feedback loop** — optional, off-by-default soft marks for useful
-  and discarded frames keep the original image and support undo; when enabled,
-  two additional MCP tools make the 46-tool core surface a 48-tool surface.
-- **Mistake practice V3 and a faster interface** — 15 common practice-flow
-  fixes, a searchable grouped settings page, a four-state shortcut reference,
-  drag-resizable sidebars, a 360px thumbnail cache, smoother 60fps scrolling,
-  and a fully user-selected vault directory.
-- **A substantially better Windows build** — a Chinese NSIS installer with
-  custom location, shortcuts, uninstall entry, and launch-on-finish; the fox
-  ICO embedded in the installer and EXE; dynamic Windows title-bar clearance;
-  native font and scrollbar handling; and Node 24 compatibility.
+- **Single-video distillation MCP loop (closes #23)** — six new core MCP
+  tools (`get_app_status`, `start_video_distill`, `get_task`, `retry_task`,
+  `cancel_task`, `read_note`) bring the surface to **52 core tools** (54 with
+  optional local frame-feedback sample collection).
+- **Slimmer learning sidebar and Finished Notes tab** — reorganized to
+  **Companion | Finished | Excerpts**, letting you read pre-distilled notes
+  alongside the video with exact lesson/part matching, timestamp jumps, image
+  lightbox preview, and multi-note switching.
+- **Guaranteed screenshot insertion and dual-focus shortcuts** — fixes dropped
+  companion-note captures, adds fixed-width direct-insert buttons, and introduces
+  `⌘⇧S`/`Ctrl+Shift+S` (direct insert) and `⌘⌥S`/`Ctrl+Alt+S` (crop insert)
+  across both video and editor focus (36 commands, zero conflicts).
+- **1× offline ASR speed restoration and resume stability** — restores 2×/3×
+  recordings via `ffmpeg` `atempo` before offline transcription, fixes exit
+  audio-tail saving, cross-checkpoint deduplication, and manual frame-mark
+  protection.
+- **Security, privacy, and stability across modules** — strict vault/KB
+  isolation with immediate embedding stop, URL query/OAuth `#access_token`/log/
+  title/Windows-path redaction, single-window cold-start guard, durable Chrome
+  MV3 offline audio persistence, PDF/PPT paging draft safety and zoom anchor
+  fixes, practice V3 blackboard concurrency/flush/resume hardening, flashcard
+  deck isolation, editor click-column accuracy, trailing `【series】` pool
+  grouping, and thumbnail cache budget cleanup.
 
 ## Why StudyDesk
 
@@ -66,7 +70,7 @@ history.
 - **Fast mistake practice** — quick multiple-choice drills, flexible tags, a
   fullscreen questioning flow, and a blackboard for reviewing batches of
   mistakes side by side.
-- **46-tool local MCP server** — connect Claude, Codex, or another external
+- **52-tool local MCP server** — connect Claude, Codex, or another external
   agent directly; the server needs no host Node.js when using a packaged build
   and never puts a token in your client configuration.
 
@@ -123,11 +127,13 @@ tags for mistakes, a fullscreen questioning state that keeps you in flow, and a
 blackboard where batches of mistakes can be compared and worked through side by
 side. Every attempt keeps an evidence chain back to the captured material.
 
-### 46-tool local MCP server
+### 52-tool local MCP server
 
-StudyDesk exposes 46 core tools over a zero-token local stdio server:
+StudyDesk exposes 52 core tools over a zero-token local stdio server:
 
 - 14 VPM-compatible material-pack tools;
+- 6 single-video distillation and app-status tools (start, poll, retry, cancel,
+  read a finished note, capability diagnostics);
 - 7 note writeback and task tools;
 - `search_knowledge_base`;
 - 4 learning tools for task coverage, flashcard summaries, due cards, and Anki
@@ -138,7 +144,7 @@ StudyDesk exposes 46 core tools over a zero-token local stdio server:
 
 When **Settings → Local useful-frame sample library → Collect useful-frame
 samples** is enabled, two additional tools (`mark_frame_feedback` and
-`get_frame_feedback`) appear, bringing the surface to 48 tools. When the
+`get_frame_feedback`) appear, bringing the surface to 54 tools. When the
 setting is off, those tools are hidden from `tools/list`.
 
 The launcher reads the receiver URL and pairing token from local
@@ -190,7 +196,7 @@ npm run package:win
 ## MCP quick start
 
 ```bash
-npm run mcp        # start the 46-core-tool MCP stdio server
+npm run mcp        # start the 52-core-tool MCP stdio server
 npm run mcp:check  # live self-check without printing secrets
 ```
 

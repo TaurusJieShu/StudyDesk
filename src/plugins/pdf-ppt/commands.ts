@@ -291,6 +291,14 @@ export function resolvePython(): PythonCommand | null {
   return null;
 }
 
+/** User-facing launcher label: Windows `py -3`, otherwise python3/python. */
+export function pythonCommandLabel(): string {
+  const python = resolvePython();
+  if (!python) return process.platform === 'win32' ? 'py -3' : 'python3';
+  const base = path.basename(python.command).replace(/\.exe$/i, '');
+  return [base, ...python.prefixArgs].join(' ');
+}
+
 export function resolveSoffice(): string | null {
   return (
     resolveExecutable('soffice', [

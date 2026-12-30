@@ -1,6 +1,6 @@
 ---
 name: video-notes
-description: 'StudyDesk 随附版。读取课程素材与原图，核对转录和画面，为每讲写一篇可直接学习的蒸馏 Markdown。'
+description: 'StudyDesk 随附版。可从单条公开视频链接或案头网页视频启动受限蒸馏；读取课程素材与原图，核对转录和画面，为每讲写一篇可直接学习的蒸馏 Markdown。'
 ---
 
 # 视频课程笔记
@@ -8,6 +8,18 @@ description: 'StudyDesk 随附版。读取课程素材与原图，核对转录�
 从这节课提取值得学的知识，写成一篇连贯的 Markdown。优先忠实、充分地保留关键概念、解释、成立条件和例子。根据这节课的内容安排表达。只要求抽帧、备料或转录时，按原请求处理。
 
 先读 [工具与材料](references/tools.md)，参照连接实际提供的工具 schema。准备写作时读 [笔记写法](references/note-formats.md)。
+
+## 从链接到成品
+
+用户给出公开单视频链接时，可按以下顺序全自动走到成品；用户只要求素材、转写或诊断时，按原请求停下。
+
+1. 先调用 `get_app_status` 看 App/插件能力、依赖与版本；`compatible=false` 或缺少所需 capability 时先升级与重启桌面端，不猜路由。
+2. 用 `start_video_distill({url})` 或案头网页视频 `start_video_distill({desk_item_id})` 启动/复用。按 `outcome` 分流：`started` 新任务、`existing` 复用原任务、`already_distilled` 用 `read_note` 复核已有成品、`needs_mark` 只补标记。相同输入重发安全，不重复下载。
+3. 2 秒后用 `get_task({task_id})` 轮询，长任务退到 5–10 秒；交付 task_id 与当前阶段。running 时即使旧状态 ready 也先等待。到 `ready_for_agent` 且 `pending_audio_chunks/failed_audio_chunks` 未清零时，只调一次 `retry_task({task_id,mode:"asr"})`，保持原转写引擎；再持续失败就报告具体缺口，不无限重试。
+4. 核对同一 task 与 pack，按下文「读懂素材」全量读转录、实际看图并留证。
+5. 用 `write_note` 写回一篇成品，再用 `read_note({rel_path})` 分页复核落盘正文和 frontmatter；确认后 `mark_task_distilled`。只有确需停止才 `cancel_task`，它保留已落盘素材。
+
+StudyDesk 不提供 VPM `prepare_video` / `prepare_videos`、批量任务或 `delete_task`。启动工具只接受公开 http/https 单视频或案头可见网页视频，不读 cookie、不自动截图、不把本地桌面端当公网下载网关。
 
 ## 读懂素材
 
@@ -21,6 +33,6 @@ description: 'StudyDesk 随附版。读取课程素材与原图，核对转录�
 
 写一篇随课内容自然展开的笔记。把需要读者知道的缺口、冲突或不确定性写在相关内容旁，说明已知与未知。转录、证据台账、采样清单和问题 ID 留在后台。有助于理解的图、公式、表、例子和回看位置可以放进正文，均按实际素材与阅读需要取舍。
 
-写回 StudyDesk 任务时，先确认 `list_distill_tasks` 的任务与素材一致。用 `write_note` 一次提交 `taskId`、`packId`、`subject`、`course`、`lesson` 和 `body`。服务写回 Vault 后返回实际路径，成功后用同一 `taskId` 与 `packId` 调用 `mark_task_distilled`。重试用同一任务与正文；遇到不同内容冲突时，查看已有笔记。空素材无法形成有内容的笔记时，交代缺失并保留任务。已有历史笔记按原样保留。
+写回 StudyDesk 任务时，先确认 `list_distill_tasks` 或 `get_task` 的任务与素材一致。用 `write_note` 一次提交 `taskId`、`packId`、`subject`、`course`、`lesson` 和 `body`。服务写回 Vault 后返回实际路径，立即用 `read_note` 复核该 `relPath` 的正文与 frontmatter，成功后用同一 `taskId` 与 `packId` 调用 `mark_task_distilled`。重试用同一任务与正文；遇到不同内容冲突时，查看已有笔记。空素材无法形成有内容的笔记时，交代缺失并保留任务。已有历史笔记按原样保留。
 
 在 StudyDesk 以外使用时，依当前连接实际能力取材；文件写到用户指定目录或当前工作目录，不修改已有笔记。交付实际笔记路径和影响学习的未决范围。

@@ -13,6 +13,7 @@ import { formatLessonLabel } from '../../src/shared/url';
 import {
   callTest,
   launchApp,
+  openVaultSaveFromCompanion,
   openSourceEditor,
   pressSelectionHotkey,
   readStoredCards,
@@ -617,7 +618,7 @@ describe('v0.7 静默硬核加固端到端回归', () => {
       await expect(mdEditorB).toHaveValue(/# 第13讲 层序遍历/);
 
       // ---- 4) P0-1: 乙课「存入 Vault」默认使用乙课名，而不是甲课名 ----
-      await page.getByTestId('btn-save-md-vault').click();
+      await openVaultSaveFromCompanion(page);
       await expect(page.locator('.vault-save-inline')).toBeVisible({ timeout: 10_000 });
       const expectedLabelB = formatLessonLabel(onLessonB.state.course.title, server.lessonBUrl);
       expect(expectedLabelB).toContain('第13讲');
@@ -644,7 +645,7 @@ describe('v0.7 静默硬核加固端到端回归', () => {
 
       await mdEditorB.fill('# 第13讲 层序遍历（改写版）\n\n- 这是第二版内容，绝不能覆盖原文件');
       await expect(mdEditorB).toHaveValue(/第二版内容/);
-      await page.getByTestId('btn-save-md-vault').click();
+      await openVaultSaveFromCompanion(page);
       await expect(page.locator('.vault-save-inline')).toBeVisible({ timeout: 10_000 });
       await page.getByTestId('vault-save-subject').fill('数据结构');
       await page.getByTestId('vault-save-course').fill('冲突守护课程');
@@ -711,7 +712,7 @@ describe('v0.7 静默硬核加固端到端回归', () => {
       );
 
       await showNotesTab(page);
-      await page.getByTestId('btn-save-md-vault').click();
+      await openVaultSaveFromCompanion(page);
       await expect(page.locator('.vault-save-inline')).toBeVisible({ timeout: 10_000 });
       await page.getByTestId('vault-save-subject').fill('数据结构');
       await page.getByTestId('vault-save-course').fill('二叉树归档课程');
@@ -888,7 +889,7 @@ describe('v0.7 静默硬核加固端到端回归', () => {
       // 保存随堂笔记到 Vault，供正文全文检索（标题/课程均不含 BODY_SEARCH_TOKEN）。
       await page.getByTestId('nav-workbench').click();
       await expect(page.getByTestId('btn-save-md-vault')).toBeVisible({ timeout: 10_000 });
-      await page.getByTestId('btn-save-md-vault').click();
+      await openVaultSaveFromCompanion(page);
       await expect(page.locator('.vault-save-inline')).toBeVisible({ timeout: 10_000 });
       await page.getByTestId('vault-save-subject').fill('数据结构');
       await page.getByTestId('vault-save-course').fill('正文检索课程');
@@ -1332,7 +1333,7 @@ describe('v0.7 静默硬核加固端到端回归', () => {
       if (result.error) throw result.error;
       const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
       expect(result.status, output.slice(-1200)).toBe(0);
-      expect(output).toContain('MCP 工具：46 个');
+      expect(output).toContain('MCP 工具：52 个');
       expect(output).toContain('list_packs');
       expect(output).toContain('export_review_bundle');
       expect(output).toContain('结论：可连接');

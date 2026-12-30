@@ -72,6 +72,7 @@ export type {
 /** Structural subset of Electron's WebContents used by this plugin. */
 export interface WebContentsLike {
   on(event: string, listener: (...args: unknown[]) => void): unknown;
+  removeListener?(event: string, listener: (...args: unknown[]) => void): unknown;
   isDestroyed(): boolean;
   getURL(): string;
   getTitle(): string;
@@ -142,6 +143,7 @@ export interface CourseInputState {
 export interface WebCapturePlugin extends StudyDeskPlugin {
   /** (Re)attaches navigation listeners; safe to call after a window is recreated. */
   attach(): void;
+  detach(): void;
   getBrowserNavState(): BrowserNavState;
   getChromeBridge(): ChromeBridgeStatus;
   runWebOp(command: WebOpCommand): Promise<WebOpResult>;
@@ -2091,6 +2093,7 @@ class WebCapturePluginImpl implements WebCapturePlugin {
 
   private ctx: PluginKernelContext | null = null;
   private attachedWc: WebContentsLike | null = null;
+  private attachedListeners: Array<[string, (...args: unknown[]) => void]> = [];
   private nav: BrowserNavState = { ...EMPTY_BROWSER_NAV };
   private targetPlaybackRate: number | null = null;
   private rateNavigationGuardUntil = 0;
@@ -2118,46 +2121,61 @@ class WebCapturePluginImpl implements WebCapturePlugin {
   }
 
   dispose(): void {
+    this.detach();
     this.ctx = null;
+  }
+
+  detach(): void {
+    const wc = this.attachedWc;
+    this.attachedWc = null;
+    for (const [event, listener] of this.attachedListeners.splice(0)) {
+      try { wc?.removeListener?.(event, listener); } catch { /* Already destroyed. */ }
+    }
+    this.markCssInjectedFor = null;
   }
 
   attach(): void {
     const wc = this.currentWebContents();
     if (!wc || wc === this.attachedWc) return;
+    this.detach();
     this.attachedWc = wc;
+    const on = (event: string, listener: (...args: unknown[]) => void): void => {
+      wc.on(event, listener);
+      this.attachedListeners.push([event, listener]);
+    };
     try {
-      wc.on('did-start-loading', () => {
+      on('did-start-loading', () => {
         this.rateNavigationGuardUntil = Date.now() + 2000;
         this.nav = { ...this.nav, loading: true };
         this.emitInputState({ editable: false, composing: false, known: false });
         this.notify();
       });
-      wc.on('did-stop-loading', () => {
+      on('did-stop-loading', () => {
         this.refreshNavState({ loading: false });
       });
-      wc.on('did-finish-load', () => {
+      on('did-finish-load', () => {
         this.refreshNavState({ loading: false });
         void this.afterPageLoad();
       });
-      wc.on('did-fail-load', (...args: unknown[]) => {
+      on('did-fail-load', (...args: unknown[]) => {
         if (args[4] === false) return;
         this.refreshNavState({ loading: false });
       });
-      wc.on('did-navigate', () => {
+      on('did-navigate', () => {
         this.theaterActive = false;
         this.emitInputState({ editable: false, composing: false, known: false });
         this.refreshNavState();
       });
-      wc.on('did-navigate-in-page', () => {
+      on('did-navigate-in-page', () => {
         this.rateNavigationGuardUntil = Date.now() + 2000;
         this.refreshNavState();
         void this.syncTheaterState();
         void this.installPlaybackRateWatcher(true);
       });
-      wc.on('page-title-updated', () => {
+      on('page-title-updated', () => {
         this.refreshNavState();
       });
-      wc.on('console-message', (...args: unknown[]) => {
+      on('console-message', (...args: unknown[]) => {
         this.handleConsoleMessage(args);
       });
     } catch {

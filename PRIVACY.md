@@ -5,7 +5,7 @@ material, notes, transcripts, screenshots, audio, and settings stay on your
 computer. This document explains exactly what is stored, where it lives, and
 when (if ever) data leaves your machine.
 
-Last updated: 2026-12-30 (StudyDesk 0.7.9).
+Last updated: 2026-12-31 (StudyDesk 0.7.10).
 
 ## Summary
 

@@ -31,12 +31,16 @@ import type {
 } from '../shared/tasks';
 import {
   formatSettingsYamlIssues,
+  inspectSettingsYamlEndpoints,
   parseSettingsYaml,
   parseSettingsYamlStrict,
   serializeSettingsYaml,
+  type SettingsEndpointDamage,
+  type SettingsEndpointPath,
   type SettingsYamlIssue
 } from './settingsYaml';
 import { isLoopbackOrPrivateBaseUrl } from './transcriber';
+import { isSafeOpenAiBaseUrl } from '../shared/url';
 
 const CONFIG_FILE_NAMES = ['config.yaml', 'conf.yaml', 'config.yml', 'conf.yml'] as const;
 
@@ -49,6 +53,27 @@ export interface PublicSettingsOptions {
   configPath?: string;
   courseSessionDir?: string;
   userDataDir?: string;
+}
+
+type SettingsSavedListener = (settings: StudyDeskSettings) => void;
+const settingsSavedListeners = new Set<SettingsSavedListener>();
+
+/** Lets the KB store abort paid batches immediately when endpoint settings change. */
+export function subscribeSettingsSaved(listener: SettingsSavedListener): () => void {
+  settingsSavedListeners.add(listener);
+  return () => {
+    settingsSavedListeners.delete(listener);
+  };
+}
+
+function notifySettingsSaved(settings: StudyDeskSettings): void {
+  for (const listener of [...settingsSavedListeners]) {
+    try {
+      listener(settings);
+    } catch {
+      // A diagnostics observer must never make a persisted save fail.
+    }
+  }
 }
 
 function existingFile(candidate: string): boolean {
@@ -138,12 +163,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-function settingsStringValue(value: unknown, fallback: string): string {
-  if (typeof value === 'string') return value;
-  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
-  return fallback;
-}
-
 function booleanValue(value: unknown, fallback: boolean): boolean {
   return typeof value === 'boolean' ? value : fallback;
 }
@@ -154,14 +173,119 @@ function numberValue(value: unknown, fallback: number): number {
 
 function mergeEndpoint(defaults: OpenAiEndpointConfig, raw: unknown): OpenAiEndpointConfig {
   const record = isRecord(raw) ? raw : {};
-  const language = settingsStringValue(record.language, defaults.language ?? '').trim();
+  const language =
+    record.language === undefined
+      ? defaults.language
+      : typeof record.language === 'string'
+        ? record.language.trim() || undefined
+        : undefined;
   return {
     enabled: booleanValue(record.enabled, defaults.enabled),
-    baseUrl: settingsStringValue(record.baseUrl, defaults.baseUrl),
-    apiKey: settingsStringValue(record.apiKey, defaults.apiKey),
-    model: settingsStringValue(record.model, defaults.model),
+    baseUrl:
+      typeof record.baseUrl === 'string'
+        ? record.baseUrl
+        : record.baseUrl === undefined
+          ? defaults.baseUrl
+          : defaults.baseUrl,
+    apiKey:
+      typeof record.apiKey === 'string'
+        ? record.apiKey
+        : record.apiKey === undefined
+          ? defaults.apiKey
+          : defaults.apiKey,
+    model:
+      typeof record.model === 'string'
+        ? record.model
+        : record.model === undefined
+          ? defaults.model
+          : defaults.model,
     ...(language ? { language } : {})
   };
+}
+
+const ENDPOINT_DEFAULT_KEYS: ReadonlySet<string> = new Set([
+  'enabled',
+  'baseUrl',
+  'apiKey',
+  'model',
+  'language'
+]);
+const EMBEDDING_DEFAULT_KEYS: ReadonlySet<string> = new Set([
+  ...ENDPOINT_DEFAULT_KEYS,
+  'dimensions'
+]);
+
+/**
+ * A damaged endpoint block is atomic. Returning defaults here would silently
+ * bind the saved key to the default public origin, so the caller merges a
+ * disabled, keyless placeholder and surfaces the diagnostic instead.
+ */
+function damagedEndpointPlaceholder(defaults: OpenAiEndpointConfig): OpenAiEndpointConfig {
+  return {
+    enabled: false,
+    baseUrl: '',
+    apiKey: '',
+    model: defaults.model,
+    ...(defaults.language ? { language: defaults.language } : {})
+  };
+}
+
+function endpointSubtreeIsWellTyped(raw: unknown, includesDimensions = false): boolean {
+  if (raw === undefined) return true;
+  if (!isRecord(raw)) return false;
+  const knownKeys = includesDimensions ? EMBEDDING_DEFAULT_KEYS : ENDPOINT_DEFAULT_KEYS;
+  if (!Object.keys(raw).every((key) => knownKeys.has(key))) {
+    if ('baseUrl' in raw || 'apiKey' in raw || 'enabled' in raw) return false;
+  }
+  const { enabled, baseUrl, apiKey, model, language, dimensions } = raw as {
+    enabled?: unknown;
+    baseUrl?: unknown;
+    apiKey?: unknown;
+    model?: unknown;
+    language?: unknown;
+    dimensions?: unknown;
+  };
+  if (enabled !== undefined && typeof enabled !== 'boolean') return false;
+  if (enabled === true && (typeof baseUrl !== 'string' || !baseUrl.trim())) return false;
+  if (baseUrl !== undefined && typeof baseUrl !== 'string') return false;
+  if (apiKey !== undefined && typeof apiKey !== 'string') return false;
+  if (model !== undefined && (typeof model !== 'string' || !model.trim())) return false;
+  if (language !== undefined && typeof language !== 'string') return false;
+  if (
+    includesDimensions &&
+    dimensions !== undefined &&
+    (typeof dimensions !== 'number' || !Number.isFinite(dimensions) || dimensions <= 0)
+  )
+    return false;
+  if (baseUrl !== undefined && !endpointBaseUrlIsUsable(baseUrl)) return false;
+  return true;
+}
+
+function endpointBaseUrlIsUsable(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  return isSafeOpenAiBaseUrl(withScheme);
+}
+
+function applyDamagedEndpoint(settings: StudyDeskSettings, path: SettingsEndpointPath): void {
+  const defaults = cloneDefaults();
+  const placeholder =
+    path === 'asr.openai'
+      ? damagedEndpointPlaceholder(defaults.asr.openai)
+      : path === 'llm'
+        ? damagedEndpointPlaceholder(defaults.llm)
+        : {
+            ...damagedEndpointPlaceholder(defaults.embedding),
+            dimensions: settings.embedding.dimensions
+          };
+  if (path === 'asr.openai') settings.asr.openai = placeholder;
+  else if (path === 'llm') settings.llm = placeholder as OpenAiEndpointConfig;
+  else settings.embedding = placeholder as StudyDeskSettings['embedding'];
+}
+
+function formatEndpointDamage(path: SettingsEndpointPath, damage: SettingsEndpointDamage): string {
+  return `第 ${damage.line} 行 · 字段 ${path}.${damage.field} · endpoint-damaged`;
 }
 
 function cloneDefaults(): StudyDeskSettings {
@@ -211,6 +335,20 @@ export function sanitizeSettings(raw: unknown): StudyDeskSettings {
   const rawHostingMode = distill.localVideoHostingMode;
   const rawLogo = appearance.brandLogo;
   const rawOrientation = appearance.defaultSplitOrientation;
+  const asrEndpoint = endpointSubtreeIsWellTyped(asr.openai)
+    ? mergeEndpoint(defaults.asr.openai, asr.openai)
+    : damagedEndpointPlaceholder(defaults.asr.openai);
+  const llmEndpoint = endpointSubtreeIsWellTyped(record.llm)
+    ? mergeEndpoint(defaults.llm, record.llm)
+    : damagedEndpointPlaceholder(defaults.llm);
+  const embeddingRaw = record.embedding;
+  const embeddingEndpoint = endpointSubtreeIsWellTyped(embeddingRaw, true)
+    ? {
+        ...mergeEndpoint(defaults.embedding, embeddingRaw),
+        // Writing `baseUrl:` with no value is a truncated edit, not a clean default.
+        ...(isRecord(embeddingRaw) && embeddingRaw.baseUrl === null ? { enabled: false } : {})
+      }
+    : damagedEndpointPlaceholder(defaults.embedding);
   return {
     vaultDir:
       typeof record.vaultDir === 'string' && record.vaultDir.trim() ? record.vaultDir.trim() : null,
@@ -224,7 +362,7 @@ export function sanitizeSettings(raw: unknown): StudyDeskSettings {
         ? (rawProvider as AsrProvider)
         : defaults.asr.provider,
       customTerms,
-      openai: mergeEndpoint(defaults.asr.openai, asr.openai)
+      openai: asrEndpoint
     },
     distill: {
       ...(isDistillContentPresetId(distill.contentProfile)
@@ -253,9 +391,9 @@ export function sanitizeSettings(raw: unknown): StudyDeskSettings {
         ? (rawHostingMode as LocalVideoHostingMode)
         : defaults.distill.localVideoHostingMode
     },
-    llm: mergeEndpoint(defaults.llm, record.llm),
+    llm: llmEndpoint,
     embedding: {
-      ...mergeEndpoint(defaults.embedding, embedding),
+      ...embeddingEndpoint,
       dimensions: Math.max(
         1,
         Math.round(numberValue(embedding.dimensions, defaults.embedding.dimensions))
@@ -297,6 +435,8 @@ interface SettingsFileInspection {
   readError: string | null;
   parseWarning: string | null;
   backupPath: string | null;
+  endpointDamage?: Map<SettingsEndpointPath, SettingsEndpointDamage>;
+  endpointFieldLines?: Map<SettingsEndpointPath, Map<string, number>>;
 }
 
 function settingsErrorText(error: unknown): string {
@@ -364,6 +504,7 @@ function inspectSettingsTarget(target: string): SettingsFileInspection {
     };
   }
   let issues: SettingsYamlIssue[] = [];
+  const parsed = target.toLowerCase().endsWith('.json') ? null : parseSettingsYamlStrict(raw);
   if (target.toLowerCase().endsWith('.json')) {
     try {
       const parsed: unknown = JSON.parse(raw.replace(/^\uFEFF/, ''));
@@ -377,16 +518,52 @@ function inspectSettingsTarget(target: string): SettingsFileInspection {
       }
     }
   } else {
-    issues = parseSettingsYamlStrict(raw).issues;
+    issues = parsed?.issues ?? [];
   }
-  if (issues.length === 0) return { ...base, exists: true, raw };
+  const endpointScan = parsed
+    ? inspectSettingsYamlEndpoints(raw, parsed.issues)
+    : { damaged: new Map<SettingsEndpointPath, SettingsEndpointDamage>(), fieldLines: new Map() };
+  let rawDocument: Record<string, unknown> = {};
+  try {
+    rawDocument = parsed
+      ? parsed.value
+      : (JSON.parse(raw.replace(/^\uFEFF/, '')) as Record<string, unknown>);
+  } catch {
+    rawDocument = {};
+  }
+  const semanticDamage = findSemanticEndpointDamage(rawDocument, endpointScan.fieldLines);
+  const damagedEndpoints = mergeEndpointDamage(endpointScan.damaged, semanticDamage);
+  const endpointDiagnostics = [...damagedEndpoints.entries()].map(([path, damage]) =>
+    formatEndpointDamage(path, damage)
+  );
+  if (issues.length === 0 && damagedEndpoints.size === 0) {
+    return {
+      ...base,
+      exists: true,
+      raw,
+      endpointDamage: damagedEndpoints,
+      endpointFieldLines: endpointScan.fieldLines
+    };
+  }
   const backupPath = ensureInvalidBackup(target, raw);
+  const diagnostics = [
+    ...(issues.length > 0
+      ? [
+          `配置文件 ${path.basename(target)} 存在 ${issues.length} 处语法错误：${formatSettingsYamlIssues(
+            issues
+          )}`
+        ]
+      : []),
+    ...endpointDiagnostics.map((diagnostic) => `端点配置已停用：${diagnostic}（请修复原文后重试）`)
+  ];
   return {
     ...base,
     exists: true,
     raw,
-    parseWarning: `配置文件 ${path.basename(target)} 存在 ${issues.length} 处语法错误：${formatSettingsYamlIssues(issues)}`,
-    backupPath
+    parseWarning: diagnostics.join('；'),
+    backupPath,
+    endpointDamage: damagedEndpoints,
+    endpointFieldLines: endpointScan.fieldLines
   };
 }
 
@@ -451,7 +628,9 @@ function loadSettingsFromTarget(target: string, userDataDir: string): StudyDeskS
   if (inspection.exists) {
     if (inspection.raw === null) return cloneDefaults();
     try {
-      return sanitizeSettings(parseSettingsDocument(target, inspection.raw));
+      const settings = sanitizeSettings(parseSettingsDocument(target, inspection.raw));
+      applyEndpointFileGuards(settings, inspection);
+      return settings;
     } catch {
       return cloneDefaults();
     }
@@ -472,6 +651,129 @@ function loadSettingsFromTarget(target: string, userDataDir: string): StudyDeskS
     }
   }
   return cloneDefaults();
+}
+
+/**
+ * A syntactically broken YAML endpoint or a truncated scalar silently leaves
+ * the remaining key bound to defaults. Disable that endpoint and discard its
+ * key instead of allowing a request to the default public API origin.
+ */
+function applyEndpointFileGuards(
+  settings: StudyDeskSettings,
+  inspection: SettingsFileInspection
+): void {
+  if (!inspection.raw) return;
+  const { raw } = inspection;
+  const rawDocument = inspection.target.toLowerCase().endsWith('.json')
+    ? null
+    : parseSettingsYaml(raw);
+  const damaged = mergeEndpointDamage(
+    inspection.endpointDamage,
+    findSemanticEndpointDamage(rawDocument ?? {}, inspection.endpointFieldLines)
+  );
+  for (const [path, damage] of damaged) {
+    applyDamagedEndpoint(settings, path);
+    if (!inspection.parseWarning) {
+      inspection.parseWarning = `端点配置已停用：${formatEndpointDamage(path, damage)}`;
+    }
+  }
+  const rawDocumentForTruncation = rawDocument ?? parseSettingsYaml(raw);
+  const embeddingRaw = isRecord(rawDocumentForTruncation.embedding)
+    ? rawDocumentForTruncation.embedding
+    : null;
+  if (
+    embeddingRaw &&
+    Object.prototype.hasOwnProperty.call(embeddingRaw, 'baseUrl') &&
+    embeddingRaw.baseUrl === null
+  ) {
+    const current = settings.embedding;
+    settings.embedding = {
+      ...damagedEndpointPlaceholder(DEFAULT_STUDYDESK_SETTINGS.embedding),
+      dimensions: current.dimensions
+    };
+    if (!inspection.parseWarning) {
+      const line = inspection.endpointFieldLines?.get('embedding')?.get('baseUrl') ?? 1;
+      inspection.parseWarning = `端点配置已停用：第 ${line} 行 · 字段 embedding.baseUrl · endpoint-damaged`;
+    }
+  }
+}
+
+function findSemanticEndpointDamage(
+  rawDocument: Record<string, unknown>,
+  fieldLines: Map<SettingsEndpointPath, Map<string, number>> | undefined
+): Map<SettingsEndpointPath, SettingsEndpointDamage> {
+  const damaged = new Map<SettingsEndpointPath, SettingsEndpointDamage>();
+  const asr = isRecord(rawDocument.asr) ? rawDocument.asr : {};
+  const targets: Array<{
+    path: SettingsEndpointPath;
+    raw: unknown;
+    includesDimensions: boolean;
+  }> = [
+    {
+      path: 'asr.openai',
+      raw: asr.openai,
+      includesDimensions: false
+    },
+    { path: 'llm', raw: rawDocument.llm, includesDimensions: false },
+    {
+      path: 'embedding',
+      raw: rawDocument.embedding,
+      includesDimensions: true
+    }
+  ];
+  for (const target of targets) {
+    if (endpointSubtreeIsWellTyped(target.raw, target.includesDimensions)) continue;
+    const field = invalidEndpointField(target.raw, target.includesDimensions);
+    const fields = fieldLines?.get(target.path);
+    damaged.set(target.path, {
+      line:
+        fields?.get(field) ??
+        fields?.get('(block)') ??
+        (fields ? fields.values().next().value : undefined) ??
+        1,
+      field
+    });
+  }
+  return damaged;
+}
+
+function invalidEndpointField(raw: unknown, includesDimensions: boolean): string {
+  if (!isRecord(raw)) return '(block)';
+  const knownKeys = includesDimensions ? EMBEDDING_DEFAULT_KEYS : ENDPOINT_DEFAULT_KEYS;
+  const unknown = Object.keys(raw).find((key) => !knownKeys.has(key));
+  if (unknown) return unknown;
+  if (raw.enabled !== undefined && typeof raw.enabled !== 'boolean') return 'enabled';
+  if (raw.enabled === true && (typeof raw.baseUrl !== 'string' || !raw.baseUrl.trim())) {
+    return 'baseUrl';
+  }
+  if (
+    raw.baseUrl !== undefined &&
+    (typeof raw.baseUrl !== 'string' || !endpointBaseUrlIsUsable(raw.baseUrl))
+  ) {
+    return 'baseUrl';
+  }
+  if (raw.apiKey !== undefined && typeof raw.apiKey !== 'string') return 'apiKey';
+  if (raw.model !== undefined && (typeof raw.model !== 'string' || !raw.model.trim()))
+    return 'model';
+  if (raw.language !== undefined && typeof raw.language !== 'string') return 'language';
+  if (
+    includesDimensions &&
+    raw.dimensions !== undefined &&
+    (typeof raw.dimensions !== 'number' || !Number.isFinite(raw.dimensions) || raw.dimensions <= 0)
+  )
+    return 'dimensions';
+  return '(block)';
+}
+
+function mergeEndpointDamage(
+  first: Map<SettingsEndpointPath, SettingsEndpointDamage> | undefined,
+  second: Map<SettingsEndpointPath, SettingsEndpointDamage>
+): Map<SettingsEndpointPath, SettingsEndpointDamage> {
+  const merged = new Map(first ?? []);
+  for (const [path, damage] of second) {
+    if (!merged.has(path)) merged.set(path, damage);
+  }
+  return merged;
 }
 
 function applyEndpointUpdate(
@@ -617,7 +919,11 @@ function findExpectedBaseConflicts(
       const fieldPath = prefix ? `${prefix}.${key}` : key;
       const expectedRecord = isRecord(expectedNode[key]) ? expectedNode[key] : {};
       const currentRecord = isRecord(currentNode[key]) ? currentNode[key] : {};
-      if (!plainValueEqual(patchValue, expectedRecord) && !plainValueEqual(currentRecord, patchValue) && !plainValueEqual(currentRecord, expectedRecord)) {
+      if (
+        !plainValueEqual(patchValue, expectedRecord) &&
+        !plainValueEqual(currentRecord, patchValue) &&
+        !plainValueEqual(currentRecord, expectedRecord)
+      ) {
         conflicts.push({ path: fieldPath });
       }
       continue;
@@ -738,10 +1044,21 @@ export function saveSettingsWithResult(
     // N01: never silently bind a previously saved key to a different origin.
     return { ok: false, settings: base, persisted: false, error: refusal, refused: true };
   }
+  const unsafeEndpointRefusal = findUnsafeEndpointUrlRefusal(filtered);
+  if (unsafeEndpointRefusal) {
+    return {
+      ok: false,
+      settings: base,
+      persisted: false,
+      error: unsafeEndpointRefusal,
+      refused: true
+    };
+  }
   const next = applySettingsPatch(base, filtered);
   try {
     writeSettingsFile(target, next);
     persistErrors.delete(target);
+    notifySettingsSaved(next);
     return { ok: true, settings: next, persisted: true };
   } catch (error) {
     const message = settingsErrorText(error);
@@ -764,9 +1081,11 @@ function publicEndpoint(config: OpenAiEndpointConfig): {
   language?: string;
 } {
   const language = config.language?.trim();
+  const baseUrl =
+    config.baseUrl.trim() && endpointBaseUrlIsUsable(config.baseUrl) ? config.baseUrl : '';
   return {
     enabled: config.enabled,
-    baseUrl: config.baseUrl,
+    baseUrl,
     hasApiKey: Boolean(config.apiKey.trim()),
     apiKeyPreview: maskApiKey(config.apiKey),
     model: config.model,
@@ -923,6 +1242,21 @@ function findEndpointOriginRefusal(
   );
 }
 
+function findUnsafeEndpointUrlRefusal(patch: UpdateSettingsInput): string | null {
+  const targets: Array<[string, string | undefined]> = [
+    ['asr.openai', patch.asr?.openai?.baseUrl],
+    ['llm', patch.llm?.baseUrl],
+    ['embedding', patch.embedding?.baseUrl]
+  ];
+  for (const [field, raw] of targets) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    if (!endpointBaseUrlIsUsable(raw)) {
+      return `${field}.baseUrl 含凭据、片段或无效地址；为防密钥外泄已拒绝保存，请改用不含用户信息或查询凭据的 http(s) 地址。`;
+    }
+  }
+  return null;
+}
+
 export interface PersistSettingsResult {
   ok: boolean;
   settings: StudyDeskSettings;
@@ -1050,6 +1384,13 @@ export async function testOpenAiEndpoint(
   };
   if (!base) {
     return { ok: false, ...baseFields, error: 'Base URL 必须是 http/https 地址' };
+  }
+  if (!isSafeOpenAiBaseUrl(base)) {
+    return {
+      ok: false,
+      ...baseFields,
+      error: 'Base URL 不能包含账号、片段或查询凭据参数'
+    };
   }
   const apiKey = config.apiKey.trim();
   // Astra R1 P1-5: share the exact ASR-only local/private keyless policy with

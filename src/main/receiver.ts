@@ -1,4 +1,5 @@
 import { handleDeskReceiverRoute, type ReceiverDeskApi } from './deskReceiverRoutes';
+import { redactWindowsPaths } from '../shared/sanitizeError';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -9,6 +10,7 @@ import { parseNoteWriteRequest, type NotesApi } from '../entities/notes/notesApi
 import { guardTaskMutationWhileLeased } from '../plugins/video-distill/taskOperationLease';
 import { verifyVaultCompletionForTask } from '../plugins/video-distill/vaultPublishJournal';
 import { resolveTaskTargetId } from '../plugins/video-distill/routes';
+import { handleVideoMcpRoute, isOwnedVideoMcpRoute, type VideoMcpContext } from './videoMcpRoutes';
 import type { NotesVault } from '../entities/notes/notesVault';
 import type { TaskStoreLike } from '../core/contracts';
 import type { DistillTaskStatus, UpdateDistillTaskInput } from '../shared/tasks';
@@ -24,7 +26,8 @@ const SAFE_5XX_ERROR_CODES = new Set([
   'service_unavailable',
   'timeout',
   'update_failed',
-  'artifact_corrupt'
+  'artifact_corrupt',
+  'FEATURE_UNAVAILABLE'
 ]);
 
 export interface ExtensionRect {
@@ -50,6 +53,8 @@ export interface ExtensionCapturePayload {
   audio?: string | null;
   captions?: unknown;
   label?: string;
+  note?: string;
+  action?: string;
   source?: string;
   transport?: string;
   savedAt?: string;
@@ -159,7 +164,21 @@ export interface ReceiverOptions {
   /** Task store used for the built-in `/api/tasks` fallback (GET / PATCH / DELETE). */
   tasks?: TaskStoreLike;
   notesVault?: NotesVault;
+  /** Issue #23 restricted video-notes MCP routes; handled before plugin routes. */
+  videoMcp?: VideoMcpContext;
   logger?: (type: string, data?: object) => void;
+}
+
+export const VIDEO_MCP_ROUTE_BODY_LIMIT = 64 * 1024;
+
+/** Cheap pre-check; the adapter re-validates method/path itself. */
+export function isVideoMcpRoutePath(pathname: string): boolean {
+  return (
+    pathname === '/api/app/status' ||
+    pathname === '/api/tasks/start-video' ||
+    pathname === '/api/notes/read' ||
+    /^\/api\/tasks\/[^/]+\/(?:status|retry|cancel)$/.test(pathname)
+  );
 }
 
 export interface ReceiverHandle {
@@ -371,22 +390,20 @@ export function redactSensitiveText(text: string, token?: string): string {
     '$1[redacted]$2'
   );
   output = output.replace(
-    /([?&](?:token|access_token|api_key|apikey|api-key|key|secret|password|passwd)=)[^&#\s]+/gi,
+    /([?&](?:token|access[_-]?token|access[_-]?key|api[_-]?key|apikey|auth(?:[_-]?key|[_-]?token|orization)?|key|secret|client_secret|sig|sign|signature|password|passwd|x-amz-(?:signature|credential|security-token)|x-goog-(?:signature|credential))=)[^&#\s]+/gi,
     '$1[redacted]'
   );
-  output = output.replace(
-    /(?:^|[^A-Za-z0-9_])([A-Za-z]:\\(?:[^\\\s"'<>|]+\\)*[^\\\s"'<>|]*)/g,
-    (match, _path: string, offset: number) => {
-      const prefix = offset === 0 ? '' : match.slice(0, 1);
-      return `${prefix}[redacted-path]`;
-    }
-  );
+  output = redactWindowsPaths(output, '[redacted-path]');
   output = output.replace(
     /(?:file:\/\/)?\/(?:Users|home|root|private|tmp|var|etc|opt|Applications|Volumes|Library|mnt|srv)\/[^\s"'`<>|]+/g,
     '[redacted-path]'
   );
   output = output.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]');
   output = output.replace(/\/\/[^/\s:@]+:[^/\s@]+@/g, '//[redacted]@');
+  output = output.replace(
+    /(?<![A-Za-z0-9_])[^\s/:@"'<>]+:[^\s/@"'<>]+@(?=[A-Za-z0-9.-]+\.[A-Za-z]{2,}|localhost|\[)/gi,
+    '[redacted]@'
+  );
   return output;
 }
 
@@ -498,16 +515,29 @@ export function createReceiver(options: ReceiverOptions): Promise<ReceiverHandle
   };
   const sanitizeErrorBody = (status: number, body: object): Record<string, unknown> => {
     if (status < 400) return body as Record<string, unknown>;
-    const next: Record<string, unknown> = { ...(body as Record<string, unknown>) };
+    const rawBody = body as Record<string, unknown>;
+    const next: Record<string, unknown> = { ...rawBody };
     if (status === 503 && next.code === 'DESK_UNAVAILABLE') {
       return { ok: false, code: 'DESK_UNAVAILABLE', error: 'Desk service is unavailable' };
     }
     if (status >= 500) {
+      // 5xx bodies are fixed: only the allow-listed code survives plus a small
+      // task id. Hints/missing/candidate fields can carry upstream text and
+      // must not bypass the redaction applied to 4xx `error`.
       const code =
         typeof next.code === 'string' && SAFE_5XX_ERROR_CODES.has(next.code)
           ? next.code
           : 'internal_error';
-      return { ok: false, error: 'internal receiver error', code };
+      const taskId =
+        typeof rawBody.task_id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(rawBody.task_id)
+          ? rawBody.task_id
+          : null;
+      return {
+        ok: false,
+        error: 'internal receiver error',
+        code,
+        ...(taskId ? { task_id: taskId } : {})
+      };
     }
     if (next.error !== undefined) next.error = safeErrorText(next.error);
     return next;
@@ -678,7 +708,9 @@ export function createReceiver(options: ReceiverOptions): Promise<ReceiverHandle
         if (!originAllowed(req.headers.origin)) {
           json(res, 403, {
             ok: false,
-            ...(pathname.startsWith('/api/desk/') ? { code: 'ORIGIN_NOT_ALLOWED' } : {}),
+            ...(pathname.startsWith('/api/desk/') || isVideoMcpRoutePath(pathname)
+              ? { code: 'ORIGIN_NOT_ALLOWED' }
+              : {}),
             error: 'origin not allowed'
           });
           return;
@@ -686,9 +718,50 @@ export function createReceiver(options: ReceiverOptions): Promise<ReceiverHandle
         if (!authorized(req, url)) {
           json(res, 401, {
             ok: false,
-            ...(pathname.startsWith('/api/desk/') ? { code: 'UNAUTHORIZED' } : {}),
+            ...(pathname.startsWith('/api/desk/') || isVideoMcpRoutePath(pathname)
+              ? { code: 'UNAUTHORIZED' }
+              : {}),
             error: 'missing or invalid token'
           });
+          return;
+        }
+        if (options.videoMcp && isOwnedVideoMcpRoute(pathname)) {
+          const needsBody = req.method === 'POST';
+          let raw: Buffer | null = null;
+          try {
+            raw = needsBody ? await readBody(req, VIDEO_MCP_ROUTE_BODY_LIMIT) : null;
+          } catch (error) {
+            if (error instanceof ReceiverPayloadError && error.status === 413) {
+              json(res, 413, {
+                ok: false,
+                code:
+                  error.code === 'memory_budget_exceeded'
+                    ? 'MEMORY_BUDGET_EXCEEDED'
+                    : 'PAYLOAD_TOO_LARGE',
+                error:
+                  error.code === 'memory_budget_exceeded'
+                    ? '接收端暂时内存预算不足，请稍后重试'
+                    : `请求体超过 ${VIDEO_MCP_ROUTE_BODY_LIMIT} 字节上限`
+              });
+              return;
+            }
+            throw error;
+          }
+          const result = await handleVideoMcpRoute(
+            options.videoMcp,
+            req.method ?? 'GET',
+            pathname,
+            raw
+          );
+          if (!result) {
+            json(res, 404, {
+              ok: false,
+              code: 'FEATURE_ROUTE_UNAVAILABLE',
+              error: 'route not available'
+            });
+            return;
+          }
+          json(res, result.status, result.body);
           return;
         }
         if (req.method === 'POST' && pathname.startsWith('/api/desk/')) {

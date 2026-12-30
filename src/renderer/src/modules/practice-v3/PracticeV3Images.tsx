@@ -1,19 +1,72 @@
-import { useState, type ReactElement } from 'react';
+import { useEffect, useState, type ReactElement } from 'react';
 import { answerImageSrc } from './types';
+
+let openLightboxCount = 0;
+
+/**
+ * Returns true whenever any Practice V3 image lightbox is mounted/open so
+ * underlying global shortcuts (A–F, J/K, P, Mod+Enter) stay paused.
+ */
+export function isPracticeV3LightboxOpen(): boolean {
+  if (openLightboxCount > 0) return true;
+  if (typeof document !== 'undefined' && document.querySelector('.pv3-image-lightbox') !== null) {
+    return true;
+  }
+  return false;
+}
+
+export function resetPracticeV3LightboxStateForTests(): void {
+  openLightboxCount = 0;
+}
 
 export function PracticeV3Images({
   images,
   label,
   onRemove,
-  previews
+  previews,
+  resetKey
 }: {
   images: readonly string[];
   label: string;
   onRemove?: (index: number) => void;
   previews?: Readonly<Record<string, string>>;
+  /** Changing this key (e.g. questionId / issueId / cardId) closes any open lightbox. */
+  resetKey?: string | null;
 }): ReactElement | null {
   const [open, setOpen] = useState<string | null>(null);
   const [missing, setMissing] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    setOpen(null);
+  }, [resetKey]);
+
+  useEffect(() => {
+    if (open !== null && !images.includes(open)) {
+      setOpen(null);
+    }
+  }, [images, open]);
+
+  useEffect(() => {
+    if (open === null) return undefined;
+    openLightboxCount += 1;
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(null);
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('keydown', onKeyDown, true);
+    }
+    return () => {
+      openLightboxCount = Math.max(0, openLightboxCount - 1);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('keydown', onKeyDown, true);
+      }
+    };
+  }, [open]);
+
   if (!images.length) return null;
   return (
     <>
@@ -61,7 +114,11 @@ export function PracticeV3Images({
           aria-label="图片预览"
           onClick={() => setOpen(null)}
           onKeyDown={(event) => {
-            if (event.key === 'Escape') setOpen(null);
+            if (event.key === 'Escape') {
+              event.preventDefault();
+              event.stopPropagation();
+              setOpen(null);
+            }
           }}
         >
           <button type="button" autoFocus aria-label="关闭预览" onClick={() => setOpen(null)}>

@@ -1,3 +1,5 @@
+import { sanitizeOutwardUrl, sanitizeUrlCredentialsInText } from '../shared/url';
+
 /** Adapter inputs use camelCase; results are envelopes with ok and the named payload. */
 type RecordValue = Record<string, unknown>;
 type DeskResult = RecordValue | Promise<RecordValue>;
@@ -171,18 +173,13 @@ function project(value: unknown, keys: string[]): RecordValue {
       result[key] = v;
     else if (value[camel(key)] === null || value[key] === null) result[key] = null;
   }
+  if (typeof result.title === 'string') {
+    result.title = sanitizeUrlCredentialsInText(result.title);
+  }
   if (typeof result.source_url === 'string') {
-    try {
-      const url = new URL(result.source_url);
-      if (!['http:', 'https:'].includes(url.protocol)) throw new Error();
-      url.username = '';
-      url.password = '';
-      for (const key of [...url.searchParams.keys()])
-        if (/token|secret|password|credential|auth/i.test(key)) url.searchParams.delete(key);
-      result.source_url = url.toString();
-    } catch {
-      result.source_url = null;
-    }
+    result.source_url = sanitizeOutwardUrl(result.source_url);
+  } else {
+    result.source_url = null;
   }
   return result;
 }

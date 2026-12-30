@@ -63,6 +63,7 @@ export function normalizeSealedSession(raw) {
     : SEALED_STATUS.PENDING;
   return {
     sessionId,
+    captureSessionId: cleanString(raw.captureSessionId),
     url: cleanString(raw.url),
     lessonUrl: cleanString(raw.lessonUrl),
     title: cleanString(raw.title),

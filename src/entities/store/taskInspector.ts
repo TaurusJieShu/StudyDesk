@@ -33,12 +33,12 @@ import type { CardWithMeta, StudyStore } from './studyStore';
  */
 export type TaskInspectorStudyStore = Pick<
   StudyStore,
-  'listDay' | 'deleteCard' | 'getLessonNote' | 'resolveAsset'
+  'listDay' | 'deleteCard' | 'getLessonNote' | 'resolveAsset' | 'readUserFrameValues'
 > &
   Partial<
     Pick<
       StudyStore,
-      'findCardReferences' | 'readCardWithMeta' | 'listAllWithMeta' | 'readUserFrameValues'
+      'findCardReferences' | 'readCardWithMeta' | 'listAllWithMeta'
     >
   >;
 

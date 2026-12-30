@@ -11,20 +11,27 @@ import {
   round3,
   transcriptSegmentStartSeconds
 } from '../entities/vpm/pack';
-import { canonicalizeLessonUrl } from '../shared/url';
+import {
+  canonicalizeLessonUrl,
+  isSafeOpenAiBaseUrl,
+  sanitizeOutwardUrl,
+  sanitizeUrlCredentialsInText
+} from '../shared/url';
 import type { KbReindexResult, KbSearchHit, KbSearchResult, KbStatus } from '../shared/kb';
 import type { OpenAiEndpointConfig } from '../shared/settings';
 import { redactSensitiveText } from '../main/receiver';
+import { subscribeSettingsSaved } from '../main/settingsStore';
 import {
+  buildKbFtsQuery,
   extractMatchSnippet,
   findFirstMatchSpan,
   initKbFtsIndexDetailed,
   isTransientFtsLockError,
+  KB_CHUNKS_FTS_TABLE,
   KbFtsWriter,
   matchQueryTerms,
   normalizeBm25Score,
-  rebuildKbFtsIndexDetailed,
-  searchKbFtsIndex
+  rebuildKbFtsIndexDetailed
 } from './kbFts';
 
 type Row = Record<string, unknown>;
@@ -95,6 +102,10 @@ interface CandidateCollection {
   chunks: CandidateChunk[];
   /** Kinds whose full scan completed without read errors (eligible for stale cleanup). */
   scannedKinds: Set<CandidateChunk['kind']>;
+  /** Exact note source paths whose read failed; keep their previous indexed rows. */
+  preservedSourcePaths: Set<string>;
+  /** Directory prefixes that could not be listed; keep old rows beneath them. */
+  preservedSourcePrefixes: string[];
   warnings: string[];
 }
 
@@ -106,8 +117,91 @@ interface EmbedQueueItem {
   expectedGeneration: number;
 }
 
+interface PaidEmbeddingRequest {
+  key: string;
+  promise: Promise<{ vectors: number[][]; dimensionsRejected: boolean }>;
+  controller: AbortController;
+}
+
+interface ReindexRunState {
+  key: string;
+  promise: Promise<KbReindexResult>;
+  controller: AbortController;
+  rootKey: string;
+  vaultOnly: boolean;
+}
+
+interface VectorReuseCandidate {
+  vector: number[];
+  endpoint: string;
+  model: string;
+  dimensions: number;
+}
+
 function sha256(value: string): string {
   return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+function vaultRootKeyOf(vaultRoot: string): string {
+  const resolved = path.resolve(vaultRoot);
+  let canonical = resolved;
+  try {
+    canonical = fs.realpathSync.native
+      ? fs.realpathSync.native(resolved)
+      : fs.realpathSync(resolved);
+  } catch {
+    canonical = resolved;
+  }
+  return sha256(canonical);
+}
+
+function parseStoredVector(raw: unknown): number[] | null {
+  if (typeof raw !== 'string' || !raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length === 0) return null;
+    const vector: number[] = [];
+    for (const value of parsed) {
+      if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+      vector.push(value);
+    }
+    return vector;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeKbSourcePath(raw: string): string {
+  const value = String(raw ?? '');
+  if (!value) return '';
+  if (/^https?:\/\//i.test(value)) return sanitizeOutwardUrl(value) ?? '[redacted-url]';
+  const schemeMatch = /^([a-z][a-z0-9+.-]*:\/\/)([\s\S]*)$/i.exec(value);
+  if (!schemeMatch) return sanitizeUrlCredentialsInText(value);
+  const prefix = schemeMatch[1] ?? '';
+  const rest = schemeMatch[2] ?? '';
+  if (/^file:\/\//i.test(prefix)) return '[local-path]';
+  if (!/^(?:lesson-note|transcript):\/\//i.test(prefix)) return value;
+  let decoded = rest;
+  try {
+    decoded = decodeURIComponent(rest);
+  } catch {
+    decoded = rest;
+  }
+  decoded = decoded.replace(/file:\/\/[^\s"'<>]+/gi, '[local-path]');
+  const urlMatch = /https?:\/\/[^\s"'<>]+/i.exec(decoded);
+  if (urlMatch?.[0]) {
+    const safeUrl = sanitizeOutwardUrl(urlMatch[0]);
+    if (safeUrl) {
+      return `${prefix}${encodeURIComponent(decoded.replace(urlMatch[0], safeUrl))}`;
+    }
+  }
+  return `${prefix}${encodeURIComponent(sanitizeUrlCredentialsInText(decoded))}`;
+}
+
+function opaqueKbLessonKey(raw: string | null): string | null {
+  if (!raw) return null;
+  if (/^kb-lesson:[0-9a-f]{24}$/i.test(raw)) return raw;
+  return `kb-lesson:${sha256(raw).slice(0, 24)}`;
 }
 
 function errorMessage(error: unknown): string {
@@ -147,19 +241,41 @@ export function chunkText(text: string, size = CHUNK_SIZE, overlap = CHUNK_OVERL
   const normalized = text.replace(/\r\n/g, '\n').trim();
   if (!normalized) return [];
   if (normalized.length <= size) return [normalized];
+  const isHighSurrogate = (code: number): boolean => code >= 0xd800 && code <= 0xdbff;
+  const isLowSurrogate = (code: number): boolean => code >= 0xdc00 && code <= 0xdfff;
+  const clampBoundary = (boundary: number): number => {
+    if (boundary <= 0 || boundary >= normalized.length) return boundary;
+    if (isHighSurrogate(normalized.charCodeAt(boundary - 1))) return boundary - 1;
+    if (isLowSurrogate(normalized.charCodeAt(boundary))) return boundary - 1;
+    return boundary;
+  };
   const safeOverlap = Math.max(0, Math.min(overlap, size - 1));
   const chunks: string[] = [];
   let start = 0;
   while (start < normalized.length) {
     let end = Math.min(normalized.length, start + size);
     if (end < normalized.length) {
-      const boundary = normalized.lastIndexOf('\n', end);
-      if (boundary > start + Math.floor(size * 0.6)) end = boundary;
+      const minBoundary = start + Math.floor(size * 0.6);
+      const paragraph = normalized.lastIndexOf('\n\n', end);
+      const line = normalized.lastIndexOf('\n', end);
+      const sentence = Math.max(
+        normalized.lastIndexOf('。', end),
+        normalized.lastIndexOf('！', end),
+        normalized.lastIndexOf('？', end),
+        normalized.lastIndexOf('. ', end)
+      );
+      if (paragraph > minBoundary) end = paragraph;
+      else if (line > minBoundary) end = line;
+      else if (sentence >= minBoundary) end = sentence + 1;
+      end = clampBoundary(end);
     }
+    end = clampBoundary(end);
     const piece = normalized.slice(start, end).trim();
     if (piece) chunks.push(piece);
     if (end >= normalized.length) break;
-    start = Math.max(0, end - safeOverlap);
+    start = clampBoundary(Math.max(0, end - safeOverlap));
+    while (start < normalized.length && isLowSurrogate(normalized.charCodeAt(start)) && start > 0)
+      start += 1;
   }
   return chunks;
 }
@@ -228,16 +344,21 @@ function pushCandidateChunks(
   courseUrl: string | null,
   metadata: ChunkMetadata = {}
 ): void {
-  const pieces = chunkText(content);
+  const safeTitle = sanitizeUrlCredentialsInText(title);
+  const safeContent = sanitizeUrlCredentialsInText(content);
+  const safeSourcePath = sanitizeKbSourcePath(sourcePath);
+  const safeLessonKey = opaqueKbLessonKey(lessonKey);
+  const safeCourseUrl = courseUrl ? sanitizeOutwardUrl(courseUrl) : null;
+  const pieces = chunkText(safeContent);
   pieces.forEach((piece, index) => {
     collection.chunks.push({
       id: chunkId(kind, sourceKey, index),
       kind,
-      title,
+      title: safeTitle,
       content: piece,
-      sourcePath,
-      lessonKey,
-      courseUrl,
+      sourcePath: safeSourcePath,
+      lessonKey: safeLessonKey,
+      courseUrl: safeCourseUrl,
       docId: metadata.docId ?? null,
       page: metadata.page ?? null,
       anchorSeconds: metadata.anchorSeconds ?? null,
@@ -299,13 +420,17 @@ function collectPdfExcerpts(db: DatabaseSync, collection: CandidateCollection): 
 }
 
 function embeddingConfigured(config: EmbeddingConfigLike): boolean {
-  return Boolean(config.enabled && config.baseUrl.trim() && config.apiKey.trim());
+  return Boolean(
+    config.enabled && config.baseUrl.trim() && config.apiKey.trim() && normalizeBase(config.baseUrl)
+  );
 }
 
 function normalizeBase(raw: string): string | null {
+  if (!isSafeOpenAiBaseUrl(raw)) return null;
   try {
     const parsed = new URL(raw.trim());
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password || parsed.hash) return null;
     return parsed.toString().replace(/\/+$/, '');
   } catch {
     return null;
@@ -370,17 +495,36 @@ function parseEmbeddingResponse(body: unknown, expectedCount: number): number[][
 
 async function requestEmbeddings(
   config: EmbeddingConfigLike,
-  inputs: string[]
-): Promise<number[][]> {
+  inputs: string[],
+  callerSignal?: AbortSignal,
+  allowDimensions = true,
+  canContinue?: () => boolean
+): Promise<{ vectors: number[][]; dimensionsRejected: boolean }> {
   const base = normalizeBase(config.baseUrl);
   if (!base) throw new Error('Embedding Base URL 必须是 http/https');
   const apiKey = config.apiKey.trim();
   const redact = (text: string): string => (apiKey ? text.split(apiKey).join('[redacted]') : text);
+  const safeInputs = inputs.map((item) => sanitizeUrlCredentialsInText(item));
   const dimensions = normalizeDimensions(config.dimensions);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), EMBEDDING_TIMEOUT_MS);
+  let dimensionsRejected = false;
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, EMBEDDING_TIMEOUT_MS);
+  const onAbort = (): void => controller.abort();
+  callerSignal?.addEventListener('abort', onAbort, { once: true });
+  if (callerSignal?.aborted) controller.abort();
+  const ensureAllowed = (): void => {
+    if (callerSignal?.aborted || (canContinue && !canContinue())) {
+      controller.abort();
+      throw new Error('Embedding 重建已取消');
+    }
+  };
   const post = async (includeDimensions: boolean): Promise<Response> => {
-    const payload: Record<string, unknown> = { model: config.model, input: inputs };
+    ensureAllowed();
+    const payload: Record<string, unknown> = { model: config.model, input: safeInputs };
     if (includeDimensions && dimensions !== null) payload.dimensions = dimensions;
     return fetch(`${base}/embeddings`, {
       method: 'POST',
@@ -389,16 +533,24 @@ async function requestEmbeddings(
         Authorization: `Bearer ${apiKey}`
       },
       body: JSON.stringify(payload),
-      signal: controller.signal
+      signal: controller.signal,
+      redirect: 'error'
     });
   };
   try {
-    let response = await post(dimensions !== null);
+    let response = await post(dimensions !== null && allowDimensions);
+    ensureAllowed();
     let raw = await response.text();
-    if (dimensions !== null && response.status === 400) {
-      // Compatible servers that reject the optional `dimensions` field get one retry without it.
+    ensureAllowed();
+    if (dimensions !== null && allowDimensions && response.status === 400) {
+      // Compatible servers that reject the optional `dimensions` field get one retry without it,
+      // but only if the caller has not cancelled or disabled embedding in the meantime.
+      ensureAllowed();
       response = await post(false);
+      ensureAllowed();
       raw = await response.text();
+      ensureAllowed();
+      dimensionsRejected = response.ok;
     }
     if (!response.ok) {
       const safeRaw = redact(raw).slice(0, 200);
@@ -410,15 +562,19 @@ async function requestEmbeddings(
     } catch {
       throw new Error('Embedding API 返回的不是 JSON');
     }
-    return parseEmbeddingResponse(body, inputs.length);
+    return { vectors: parseEmbeddingResponse(body, safeInputs.length), dimensionsRejected };
   } catch (error) {
     if (error instanceof Error && error.name === 'AbortError') {
-      throw new Error('Embedding API 请求超时（20s）');
+      if (callerSignal?.aborted || (canContinue && !canContinue()))
+        throw new Error('Embedding 重建已取消');
+      if (timedOut) throw new Error('Embedding API 请求超时（20s）');
+      throw new Error('Embedding API 请求已取消');
     }
     if (error instanceof Error) throw new Error(redact(error.message));
     throw error;
   } finally {
     clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', onAbort);
   }
 }
 
@@ -486,6 +642,13 @@ export class KbStore {
    */
   private ftsTransient = false;
   private transcriptTimebaseStale = false;
+  private activeVaultRootKey: string | null = null;
+  private embeddingConfigKey: string | null = null;
+  private embeddingAbort: AbortController | null = null;
+  private readonly inFlightPaid = new Map<string, PaidEmbeddingRequest>();
+  private readonly searchEmbeddingAborts = new Set<AbortController>();
+  private readonly reindexRuns: ReindexRunState[] = [];
+  private readonly dimensionsUnsupported = new Set<string>();
 
   constructor(options: string | KbStoreOptions) {
     const rawPath = typeof options === 'string' ? options : options.dbPath;
@@ -543,7 +706,8 @@ export class KbStore {
       ['doc_id', 'TEXT'],
       ['page', 'INTEGER'],
       ['anchor_seconds', 'REAL'],
-      ['timebase_version', 'INTEGER NOT NULL DEFAULT 0']
+      ['timebase_version', 'INTEGER NOT NULL DEFAULT 0'],
+      ['vault_root_key', 'TEXT']
     ];
     for (const [name, type] of extraColumns) {
       if (!columns.has(name)) db.exec(`ALTER TABLE kb_chunks ADD COLUMN ${name} ${type}`);
@@ -561,6 +725,91 @@ export class KbStore {
       this.ftsTransient = fts.transientError;
     }
     this.db = db;
+  }
+
+  private configuredEmbeddingKey(config: EmbeddingConfigLike): string | null {
+    if (!embeddingConfigured(config)) return null;
+    const endpoint = normalizeBase(config.baseUrl);
+    if (!endpoint || !isSafeOpenAiBaseUrl(config.baseUrl)) return null;
+    return sha256(
+      JSON.stringify({
+        endpoint,
+        model: config.model.trim(),
+        dimensions: normalizeDimensions(config.dimensions),
+        key: sha256(config.apiKey.trim())
+      })
+    );
+  }
+
+  private observeEmbeddingConfig(config: EmbeddingConfigLike): string | null {
+    const nextKey = this.configuredEmbeddingKey(config);
+    if (nextKey !== this.embeddingConfigKey) {
+      this.cancelEmbedding();
+      this.embeddingConfigKey = nextKey;
+    }
+    return nextKey;
+  }
+
+  /**
+   * Checks whether any Vault note row carries a persisted root key. Fails
+   * closed (`true`) on database read errors so callers never treat a failed
+   * probe as permission to expose Vault notes.
+   */
+  private rootKeysExist(): boolean {
+    try {
+      return Boolean(
+        this.database()
+          .prepare(
+            "SELECT 1 FROM kb_chunks WHERE kind = 'vault_note' AND vault_root_key IS NOT NULL LIMIT 1"
+          )
+          .get()
+      );
+    } catch {
+      return true;
+    }
+  }
+
+  /**
+   * Signals that legacy `vault_note` rows with `vault_root_key IS NULL` exist
+   * and need a local reindex for the active Vault. Legacy NULL rows are never
+   * exposed or implicitly claimed for a Vault root.
+   */
+  hasLegacyUnscopedVaultNotes(): boolean {
+    try {
+      return Boolean(
+        this.database()
+          .prepare(
+            "SELECT 1 FROM kb_chunks WHERE kind = 'vault_note' AND vault_root_key IS NULL LIMIT 1"
+          )
+          .get()
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /** Aborts any old configuration's in-flight paid batches and search embeddings. */
+  cancelEmbedding(): void {
+    this.embeddingAbort?.abort();
+    this.embeddingAbort = null;
+    for (const request of this.inFlightPaid.values()) request.controller.abort();
+    this.inFlightPaid.clear();
+    for (const controller of this.searchEmbeddingAborts) controller.abort();
+    this.searchEmbeddingAborts.clear();
+    for (const run of this.reindexRuns) run.controller.abort();
+  }
+
+  setActiveVaultRoot(vaultRoot: string): void {
+    const trimmed = typeof vaultRoot === 'string' ? vaultRoot.trim() : '';
+    const nextKey = trimmed ? vaultRootKeyOf(trimmed) : null;
+    if (this.activeVaultRootKey !== nextKey) {
+      this.cancelEmbedding();
+      this.activeVaultRootKey = nextKey;
+    }
+  }
+
+  getActiveVaultRootKey(): string | null {
+    return this.activeVaultRootKey;
   }
 
   private countStaleTranscriptRows(db: DatabaseSync): number {
@@ -623,9 +872,38 @@ export class KbStore {
     return this.db;
   }
 
+  /**
+   * SQL predicate that limits Vault notes to the active root while keeping
+   * course notes and PDF excerpts (which are root-independent) searchable.
+   * When the active Vault root is unknown (or probing root keys fails), this
+   * strictly fails closed and hides all `vault_note` rows including legacy NULL rows.
+   */
+  private vaultScope(alias = ''): { sql: string; args: string[] } {
+    const prefix = alias ? `${alias}.` : '';
+    const rootKey = this.activeVaultRootKey;
+    if (rootKey) {
+      return {
+        sql: ` AND (${prefix}kind <> 'vault_note' OR ${prefix}vault_root_key = ?)`,
+        args: [rootKey]
+      };
+    }
+    // Probe persisted root keys fail-closed: regardless of whether any root key
+    // exists or probing throws, hide all vault_note rows when active root is unknown.
+    try {
+      void this.rootKeysExist();
+    } catch {
+      // Fail closed.
+    }
+    return { sql: ` AND ${prefix}kind <> 'vault_note'`, args: [] };
+  }
+
   getStatus(embeddingConfig: EmbeddingConfigLike): KbStoreStatus {
     const db = this.database();
     this.ensureFtsHealthy();
+    this.observeEmbeddingConfig(embeddingConfig);
+    const scope = this.vaultScope();
+    const rootClause = scope.sql;
+    const rootArgs = scope.args;
     const rows = db
       .prepare(
         'SELECT kind, COUNT(*) AS chunks, COUNT(DISTINCT source_path) AS sources FROM kb_chunks GROUP BY kind'
@@ -638,20 +916,32 @@ export class KbStore {
         sources: Number(row.sources) || 0
       });
     }
-    const total = db.prepare('SELECT COUNT(*) AS n FROM kb_chunks').get() as Row | undefined;
-    const embedded = db
-      .prepare('SELECT COUNT(*) AS n FROM kb_chunks WHERE embedding_json IS NOT NULL')
-      .get() as Row | undefined;
-    const last = db.prepare('SELECT MAX(updated_at) AS at FROM kb_chunks').get() as Row | undefined;
     const endpointKey = normalizeBase(embeddingConfig.baseUrl);
     const configuredDimensions = normalizeDimensions(embeddingConfig.dimensions);
+    const total = db.prepare('SELECT COUNT(*) AS n FROM kb_chunks').get() as Row | undefined;
+    const dimensionClause =
+      configuredDimensions === null
+        ? ' AND embedding_dimensions IS NOT NULL'
+        : ' AND embedding_dimensions = ?';
+    const embedded = db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM kb_chunks
+         WHERE embedding_json IS NOT NULL AND embedding_model = ? AND embedding_endpoint = ?${dimensionClause}${rootClause}`
+      )
+      .get(
+        embeddingConfig.model,
+        endpointKey ?? '',
+        ...(configuredDimensions === null ? [] : [configuredDimensions]),
+        ...rootArgs
+      ) as Row | undefined;
+    const last = db.prepare('SELECT MAX(updated_at) AS at FROM kb_chunks').get() as Row | undefined;
     const dimensionRows = db
       .prepare(
         `SELECT DISTINCT embedding_dimensions AS dim FROM kb_chunks
          WHERE embedding_json IS NOT NULL AND embedding_model = ? AND embedding_endpoint = ?
-           AND embedding_dimensions IS NOT NULL`
+           AND embedding_dimensions IS NOT NULL${rootClause}`
       )
-      .all(embeddingConfig.model, endpointKey ?? '') as Row[];
+      .all(embeddingConfig.model, endpointKey ?? '', ...rootArgs) as Row[];
     const currentDimensions = [
       ...new Set(
         dimensionRows.map((row) => Number(row.dim)).filter((dim) => Number.isFinite(dim) && dim > 0)
@@ -691,6 +981,8 @@ export class KbStore {
     const collection: CandidateCollection = {
       chunks: [],
       scannedKinds: new Set(),
+      preservedSourcePaths: new Set(),
+      preservedSourcePrefixes: [],
       warnings: []
     };
     const pushChunks = (
@@ -718,10 +1010,11 @@ export class KbStore {
 
     const resolvedVault = path.resolve(vaultRoot);
     const notesDir = path.join(resolvedVault, 'notes');
+    const vaultRootKey = vaultRootKeyOf(vaultRoot);
     if (!fs.existsSync(resolvedVault)) {
       collection.warnings.push(`Vault 目录不存在，已保留旧索引：${resolvedVault}`);
     } else {
-      let vaultScanFailed = false;
+      let notesRootReady = false;
       const walk = (dir: string): void => {
         let entries: fs.Dirent[];
         try {
@@ -743,8 +1036,14 @@ export class KbStore {
           )
             throw new Error('Invalid managed notes scan root or directory');
           entries = fs.readdirSync(dir, { withFileTypes: true });
+          if (dir === notesDir) notesRootReady = true;
         } catch (error) {
-          vaultScanFailed = true;
+          const relative = path.relative(resolvedVault, dir).split(path.sep).join('/');
+          if (dir === notesDir) {
+            notesRootReady = false;
+          } else if (relative) {
+            collection.preservedSourcePrefixes.push(`${relative}/`);
+          }
           collection.warnings.push(
             `Vault 目录读取失败，已保留旧索引：${dir}（${errorMessage(error)}）`
           );
@@ -753,8 +1052,9 @@ export class KbStore {
         for (const entry of entries) {
           const abs = path.join(dir, entry.name);
           if (entry.isSymbolicLink()) {
-            vaultScanFailed = true;
-            collection.warnings.push(`Vault 存在符号链接，已保留旧索引：${abs}`);
+            const relPath = path.relative(resolvedVault, abs).split(path.sep).join('/');
+            collection.preservedSourcePaths.add(relPath);
+            collection.warnings.push(`Vault 存在符号链接，已跳过该路径：${abs}`);
             continue;
           }
           if (entry.isDirectory()) {
@@ -762,15 +1062,15 @@ export class KbStore {
             walk(abs);
             continue;
           }
-          if (!entry.isFile() || !entry.name.endsWith('.md')) continue;
+          if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.md')) continue;
           const relPath = path.relative(resolvedVault, abs).split(path.sep).join('/');
           let raw: string;
           try {
             raw = fs.readFileSync(abs, 'utf8');
           } catch (error) {
-            vaultScanFailed = true;
+            collection.preservedSourcePaths.add(relPath);
             collection.warnings.push(
-              `Vault 笔记读取失败，已跳过并保留旧索引：${relPath}（${errorMessage(error)}）`
+              `Vault 笔记读取失败，已保留旧索引与该路径记录：${relPath}（${errorMessage(error)}）`
             );
             continue;
           }
@@ -781,14 +1081,14 @@ export class KbStore {
             vaultNoteTitle(raw, relPath),
             content,
             relPath,
-            relPath,
+            `${vaultRootKey}\u0000${relPath}`,
             null,
             null
           );
         }
       };
       walk(notesDir);
-      if (!vaultScanFailed) collection.scannedKinds.add('vault_note');
+      if (notesRootReady) collection.scannedKinds.add('vault_note');
     }
 
     if (vaultOnly) {
@@ -880,9 +1180,15 @@ export class KbStore {
     embeddingConfig: EmbeddingConfigLike;
     /** Refresh Vault Markdown in the local keyword index after a note changes. */
     vaultOnly?: boolean;
+    signal?: AbortSignal;
   }): Promise<KbReindexResult> {
+    const requestedRootKey = vaultRootKeyOf(input.vaultRoot);
+    if (this.activeVaultRootKey !== null && this.activeVaultRootKey !== requestedRootKey) {
+      this.cancelEmbedding();
+      this.activeVaultRootKey = requestedRootKey;
+    }
+    const configKey = this.observeEmbeddingConfig(input.embeddingConfig);
     const db = this.database();
-    const generation = ++this.generation;
     const vaultOnly = input.vaultOnly === true;
     const repairStaleTranscripts = vaultOnly && this.transcriptTimebaseStale;
     const collection = this.collectCandidates(
@@ -892,14 +1198,97 @@ export class KbStore {
       vaultOnly,
       repairStaleTranscripts
     );
+    const contentKey = sha256(
+      JSON.stringify(
+        collection.chunks.map((chunk) => [
+          chunk.id,
+          chunk.kind,
+          chunk.title,
+          chunk.sourcePath,
+          chunk.lessonKey,
+          chunk.courseUrl,
+          chunk.contentHash
+        ])
+      )
+    );
+    const runKey = sha256(JSON.stringify([requestedRootKey, vaultOnly, configKey, contentKey]));
+    const existingRun = this.reindexRuns.find(
+      (run) => run.key === runKey && !run.controller.signal.aborted
+    );
+    if (existingRun) return existingRun.promise;
+    let superseded = false;
+    for (const run of this.reindexRuns) {
+      if (
+        !run.controller.signal.aborted &&
+        run.rootKey === requestedRootKey &&
+        run.vaultOnly === vaultOnly
+      ) {
+        run.controller.abort();
+        superseded = true;
+      }
+    }
+    if (superseded) this.cancelEmbedding();
+    if (input.signal?.aborted) {
+      return {
+        ok: false,
+        status: this.getStatus(input.embeddingConfig),
+        embeddedNew: 0,
+        error: '知识库重建已取消'
+      };
+    }
+    const controller = new AbortController();
+    const onInputAbort = (): void => controller.abort();
+    input.signal?.addEventListener('abort', onInputAbort, { once: true });
+    const execution = this.runReindex(
+      input,
+      collection,
+      requestedRootKey,
+      configKey,
+      controller
+    ).finally(() => {
+      input.signal?.removeEventListener('abort', onInputAbort);
+      const index = this.reindexRuns.findIndex((run) => run.controller === controller);
+      if (index >= 0) this.reindexRuns.splice(index, 1);
+    });
+    const tracked: ReindexRunState = {
+      key: runKey,
+      promise: execution,
+      controller,
+      rootKey: requestedRootKey,
+      vaultOnly
+    };
+    this.reindexRuns.push(tracked);
+    return execution;
+  }
+
+  private async runReindex(
+    input: {
+      store: StudyStore;
+      vaultRoot: string;
+      embeddingConfig: EmbeddingConfigLike;
+      vaultOnly?: boolean;
+      signal?: AbortSignal;
+    },
+    collection: CandidateCollection,
+    requestedRootKey: string,
+    configKey: string | null,
+    controller: AbortController
+  ): Promise<KbReindexResult> {
+    const embeddingConfigKeyAtStart = configKey;
+    this.embeddingAbort = controller;
+    const signal = controller.signal;
+    const db = this.database();
+    const generation = ++this.generation;
+    const vaultOnly = input.vaultOnly === true;
     const candidates = collection.chunks;
     const candidateById = new Map(candidates.map((chunk) => [chunk.id, chunk]));
+    const repairStaleTranscripts = vaultOnly && this.transcriptTimebaseStale;
     const includeAllKinds = !vaultOnly || repairStaleTranscripts;
     const existingRows = db
       .prepare(
         `SELECT id, kind, title, source_path, lesson_key, course_url, content_hash,
                 embedding_json, embedding_model, embedding_dimensions, embedding_endpoint,
-                doc_id, page, anchor_seconds, timebase_version
+                doc_id, page, anchor_seconds, timebase_version, vault_root_key
          FROM kb_chunks${includeAllKinds ? '' : " WHERE kind = 'vault_note'"}`
       )
       .all() as Row[];
@@ -911,22 +1300,63 @@ export class KbStore {
     const configuredDimensions = normalizeDimensions(input.embeddingConfig.dimensions);
     const now = new Date().toISOString();
     const embedQueue: EmbedQueueItem[] = [];
+    const reusableByHash = new Map<string, VectorReuseCandidate[]>();
+    for (const row of existingRows) {
+      const vector = parseStoredVector(row.embedding_json);
+      if (!vector) continue;
+      const endpoint = nullableString(row.embedding_endpoint);
+      const model = nullableString(row.embedding_model);
+      const dimensions = nullableNumber(row.embedding_dimensions);
+      if (!endpoint || !model || dimensions === null) continue;
+      const key = String(row.content_hash ?? '');
+      if (!key) continue;
+      const list = reusableByHash.get(key) ?? [];
+      list.push({ vector, endpoint, model, dimensions });
+      reusableByHash.set(key, list);
+    }
+    const reusableVectorFor = (contentHash: string): VectorReuseCandidate | undefined =>
+      reusableByHash
+        .get(contentHash)
+        ?.find(
+          (candidate) =>
+            candidate.endpoint === embeddingEndpoint &&
+            candidate.model === embeddingModel &&
+            (configuredDimensions === null || candidate.dimensions === configuredDimensions)
+        );
     const keepIds = new Set(candidates.map((chunk) => chunk.id));
     const staleIds = existingRows
       .filter((row) => {
         const id = String(row.id);
         if (keepIds.has(id)) return false;
         // Only sources scanned without read errors may drop missing chunks (D05).
-        return collection.scannedKinds.has(String(row.kind) as KbChunkKind);
+        const sourcePath = nullableString(row.source_path) ?? '';
+        const storedRoot = nullableString(row.vault_root_key);
+        if (
+          String(row.kind) === 'vault_note' &&
+          storedRoot !== null &&
+          storedRoot !== requestedRootKey
+        ) {
+          return collection.scannedKinds.has('vault_note');
+        }
+        const preserved =
+          String(row.kind) === 'vault_note' &&
+          (collection.preservedSourcePaths.has(sourcePath) ||
+            collection.preservedSourcePrefixes.some((prefix) => sourcePath.startsWith(prefix)));
+        if (preserved) return false;
+        const rootScopedMatch =
+          String(row.kind) !== 'vault_note' ||
+          storedRoot === null ||
+          storedRoot === requestedRootKey;
+        return rootScopedMatch && collection.scannedKinds.has(String(row.kind) as KbChunkKind);
       })
       .map((row) => String(row.id));
     const upsert = db.prepare(
       `INSERT INTO kb_chunks
          (id, kind, title, content, source_path, lesson_key, course_url, content_hash,
           doc_id, page, anchor_seconds, timebase_version,
-          embedding_json, embedding_model, embedding_dimensions, embedding_endpoint,
+          embedding_json, embedding_model, embedding_dimensions, embedding_endpoint, vault_root_key,
           index_generation, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          kind = excluded.kind,
          title = excluded.title,
@@ -939,6 +1369,7 @@ export class KbStore {
          page = excluded.page,
          anchor_seconds = excluded.anchor_seconds,
          timebase_version = excluded.timebase_version,
+         vault_root_key = excluded.vault_root_key,
          embedding_json = NULL,
          embedding_model = NULL,
          embedding_dimensions = NULL,
@@ -949,12 +1380,18 @@ export class KbStore {
     const updateMetadata = db.prepare(
       `UPDATE kb_chunks
          SET kind = ?, title = ?, source_path = ?, lesson_key = ?, course_url = ?,
-             doc_id = ?, page = ?, anchor_seconds = ?, timebase_version = ?,
+             doc_id = ?, page = ?, anchor_seconds = ?, timebase_version = ?, vault_root_key = ?,
              index_generation = MAX(index_generation, ?), updated_at = ?
        WHERE id = ? AND content_hash = ?`
     );
     const updateGeneration = db.prepare(
       'UPDATE kb_chunks SET index_generation = MAX(index_generation, ?) WHERE id = ? AND content_hash = ?'
+    );
+    const updateReusedVector = db.prepare(
+      `UPDATE kb_chunks
+         SET embedding_json = ?, embedding_model = ?, embedding_dimensions = ?,
+             embedding_endpoint = ?, updated_at = ?
+       WHERE id = ? AND content_hash = ?`
     );
     const chunkTimebaseVersion = (kind: KbChunkKind): number =>
       kind === 'transcript' ? KB_TRANSCRIPT_TIMEBASE_VERSION : 0;
@@ -981,7 +1418,9 @@ export class KbStore {
               nullableString(current.doc_id) !== chunk.docId ||
               nullableNumber(current.page) !== chunk.page ||
               nullableNumber(current.anchor_seconds) !== chunk.anchorSeconds ||
-              currentTimebaseVersion !== nextTimebaseVersion;
+              currentTimebaseVersion !== nextTimebaseVersion ||
+              nullableString(current.vault_root_key) !==
+                (chunk.kind === 'vault_note' ? requestedRootKey : null);
             if (metadataChanged) {
               updateMetadata.run(
                 chunk.kind,
@@ -993,6 +1432,7 @@ export class KbStore {
                 chunk.page,
                 chunk.anchorSeconds,
                 nextTimebaseVersion,
+                chunk.kind === 'vault_note' ? requestedRootKey : null,
                 generation,
                 now,
                 chunk.id,
@@ -1007,7 +1447,18 @@ export class KbStore {
               String(current.embedding_endpoint ?? '') === embeddingEndpoint &&
               (configuredDimensions === null ||
                 Number(current.embedding_dimensions) === configuredDimensions);
-            if (shouldEmbed && !hasUsableEmbedding) {
+            const reusable = reusableVectorFor(chunk.contentHash);
+            if (!hasUsableEmbedding && reusable) {
+              updateReusedVector.run(
+                JSON.stringify(reusable!.vector),
+                embeddingModel,
+                reusable!.dimensions,
+                embeddingEndpoint,
+                now,
+                chunk.id,
+                chunk.contentHash
+              );
+            } else if (shouldEmbed && !hasUsableEmbedding) {
               embedQueue.push({
                 chunk,
                 expectedContentHash: chunk.contentHash,
@@ -1031,11 +1482,23 @@ export class KbStore {
             chunk.page,
             chunk.anchorSeconds,
             chunkTimebaseVersion(chunk.kind),
+            chunk.kind === 'vault_note' ? requestedRootKey : null,
             generation,
             now
           );
           changedIds.push(chunk.id);
-          if (shouldEmbed) {
+          const reusable = reusableVectorFor(chunk.contentHash);
+          if (reusable) {
+            updateReusedVector.run(
+              JSON.stringify(reusable!.vector),
+              embeddingModel,
+              reusable!.dimensions,
+              embeddingEndpoint,
+              now,
+              chunk.id,
+              chunk.contentHash
+            );
+          } else if (shouldEmbed) {
             embedQueue.push({
               chunk,
               expectedContentHash: chunk.contentHash,
@@ -1147,7 +1610,62 @@ export class KbStore {
     }
 
     let embeddedNew = 0;
+    let embedStatus: 'none' | 'complete' | 'partial' | 'retryable' | 'failed' = 'none';
+    if (!signal.aborted && shouldEmbed) {
+      const staleVectorIds = db
+        .prepare(
+          `SELECT id FROM kb_chunks
+           WHERE embedding_json IS NOT NULL AND embedding_endpoint <> ?
+             ${requestedRootKey ? "AND (kind <> 'vault_note' OR vault_root_key = ?)" : "AND kind <> 'vault_note'"}`
+        )
+        .all(embeddingEndpoint, ...(requestedRootKey ? [requestedRootKey] : [])) as Row[];
+      if (staleVectorIds.length > 0) {
+        const clear = db.prepare(
+          'UPDATE kb_chunks SET embedding_json = NULL, embedding_dimensions = NULL WHERE id = ?'
+        );
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          for (const row of staleVectorIds) clear.run(String(row.id));
+          db.exec('COMMIT');
+        } catch {
+          try {
+            db.exec('ROLLBACK');
+          } catch {
+            // ignore rollback failure
+          }
+        }
+      }
+    }
+    const dimensionMismatchMetaKey = configKey ? `embedding_dimension_mismatch:${configKey}` : null;
+    const recordedDimensionMismatch =
+      shouldEmbed && configuredDimensions !== null && dimensionMismatchMetaKey
+        ? nullableString(
+            (
+              db
+                .prepare('SELECT value FROM kb_meta WHERE key = ?')
+                .get(dimensionMismatchMetaKey) as Row | undefined
+            )?.value
+          )
+        : null;
+    if (recordedDimensionMismatch) {
+      warnings.push(
+        `Embedding 维度不符：配置 ${configuredDimensions}，服务端实际 ${recordedDimensionMismatch}；请改用实际维度后重建，未继续发送付费请求`
+      );
+      embedStatus = 'failed';
+      embedQueue.length = 0;
+    }
     if (shouldEmbed && embedQueue.length > 0) {
+      embedStatus = 'complete';
+      let unsubscribeSettings: (() => void) | null = null;
+      if (embeddingConfigKeyAtStart) {
+        unsubscribeSettings = subscribeSettingsSaved((saved) => {
+          const nextKey = this.configuredEmbeddingKey(saved.embedding);
+          if (nextKey !== this.embeddingConfigKey) {
+            this.cancelEmbedding();
+            this.embeddingConfigKey = nextKey;
+          }
+        });
+      }
       try {
         const update = db.prepare(
           `UPDATE kb_chunks
@@ -1156,12 +1674,98 @@ export class KbStore {
            WHERE id = ? AND content_hash = ? AND index_generation = ?
              AND COALESCE(embedding_model, '') = ? AND COALESCE(embedding_endpoint, '') = ?`
         );
+        const currentRow = db.prepare(
+          `SELECT content_hash, index_generation, embedding_json, embedding_model,
+                  embedding_dimensions, embedding_endpoint
+           FROM kb_chunks WHERE id = ?`
+        );
         for (let offset = 0; offset < embedQueue.length; offset += EMBEDDING_BATCH_SIZE) {
-          const batch = embedQueue.slice(offset, offset + EMBEDDING_BATCH_SIZE);
-          const vectors = await requestEmbeddings(
-            input.embeddingConfig,
-            batch.map((item) => item.chunk.content)
+          if (signal.aborted) {
+            warnings.push('Embedding 重建已取消：已发出的请求无法撤回，后续批次已停止');
+            embedStatus = 'retryable';
+            break;
+          }
+          if (this.embeddingConfigKey !== embeddingConfigKeyAtStart) {
+            warnings.push('Embedding 配置已变化，旧批次已停止');
+            embedStatus = 'retryable';
+            break;
+          }
+          const batch = embedQueue.slice(offset, offset + EMBEDDING_BATCH_SIZE).filter((item) => {
+            const row = currentRow.get(item.chunk.id) as Row | undefined;
+            if (!row) return false;
+            if (String(row.content_hash ?? '') !== item.expectedContentHash) return false;
+            if (Number(row.index_generation) !== item.expectedGeneration) return false;
+            if (this.embeddingConfigKey !== embeddingConfigKeyAtStart) return false;
+            const completed =
+              Boolean(row.embedding_json) &&
+              String(row.embedding_model ?? '') === embeddingModel &&
+              String(row.embedding_endpoint ?? '') === embeddingEndpoint &&
+              (configuredDimensions === null ||
+                Number(row.embedding_dimensions) === configuredDimensions);
+            return !completed;
+          });
+          if (this.embeddingConfigKey !== embeddingConfigKeyAtStart) {
+            warnings.push('Embedding 配置已变化，旧批次已停止');
+            embedStatus = 'retryable';
+            break;
+          }
+          if (batch.length === 0) continue;
+          const currentConfig = this.embeddingConfigKey;
+          if (
+            !currentConfig ||
+            !embeddingConfigured(input.embeddingConfig) ||
+            !isSafeOpenAiBaseUrl(input.embeddingConfig.baseUrl)
+          ) {
+            warnings.push('Embedding 已停用或端点配置不安全，未再发送后续批次');
+            embedStatus = 'retryable';
+            break;
+          }
+          const safeBatchInputs = batch.map((item) =>
+            sanitizeUrlCredentialsInText(item.chunk.content)
           );
+          const requestKey = `${currentConfig}:${sha256(JSON.stringify(safeBatchInputs))}`;
+          let paid = this.inFlightPaid.get(requestKey);
+          if (!paid) {
+            const controller = new AbortController();
+            const promise = requestEmbeddings(
+              input.embeddingConfig,
+              safeBatchInputs,
+              controller.signal,
+              !this.dimensionsUnsupported.has(currentConfig),
+              () =>
+                !controller.signal.aborted &&
+                this.embeddingConfigKey === currentConfig &&
+                embeddingConfigured(input.embeddingConfig)
+            );
+            paid = { key: requestKey, promise, controller };
+            this.inFlightPaid.set(requestKey, paid);
+            void promise
+              .catch(() => undefined)
+              .finally(() => {
+                if (this.inFlightPaid.get(requestKey) === paid)
+                  this.inFlightPaid.delete(requestKey);
+              });
+          }
+          const embeddingResponse = await paid.promise;
+          const { vectors } = embeddingResponse;
+          if (embeddingResponse.dimensionsRejected) {
+            this.dimensionsUnsupported.add(currentConfig);
+          }
+          const firstVector = vectors[0];
+          if (!firstVector || firstVector.length === 0) {
+            throw new Error('Embedding API 返回空向量');
+          }
+          const expectedDimensions = normalizeDimensions(input.embeddingConfig.dimensions);
+          if (expectedDimensions !== null && firstVector.length !== expectedDimensions) {
+            const reason = `维度不符：配置 ${expectedDimensions}，服务端实际 ${firstVector.length}；已停止后续批次，请改用实际维度后重建`;
+            warnings.push(`Embedding ${reason}`);
+            if (dimensionMismatchMetaKey) {
+              db.prepare(
+                `INSERT INTO kb_meta (key, value) VALUES (?, ?)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+              ).run(dimensionMismatchMetaKey, String(firstVector.length));
+            }
+          }
           const stamp = new Date().toISOString();
           for (let index = 0; index < batch.length; index += 1) {
             const item = batch[index]!;
@@ -1178,34 +1782,54 @@ export class KbStore {
               item.expectedModel,
               item.expectedEndpoint
             );
-            if (Number(result.changes) > 0) embeddedNew += 1;
+            if (Number(result.changes) > 0) {
+              embeddedNew += 1;
+            }
+          }
+          if (expectedDimensions !== null && firstVector.length !== expectedDimensions) {
+            embedStatus = 'failed';
+            break;
           }
         }
       } catch (error) {
-        warnings.push(`Embedding 索引失败（关键词索引已保留）：${errorMessage(error)}`);
+        const message = sanitizeUrlCredentialsInText(errorMessage(error));
+        const retryable = /HTTP 429|HTTP 5\d\d|超时|timeout|冷却|稍后|已取消|取消/i.test(message);
+        embedStatus = retryable ? 'retryable' : 'failed';
+        warnings.push(
+          retryable
+            ? `Embedding 索引失败（关键词索引已保留，请稍后重试）：${message}`
+            : `Embedding 索引失败（关键词索引已保留）：${message}`
+        );
+      } finally {
+        unsubscribeSettings?.();
       }
     }
+    if (this.embeddingAbort === controller) this.embeddingAbort = null;
+    if (this.activeVaultRootKey === null) this.activeVaultRootKey = requestedRootKey;
+    const embeddingFailed =
+      shouldEmbed && (embedStatus === 'failed' || embedStatus === 'retryable');
     return {
-      ok: true,
+      ok: !embeddingFailed,
       status: this.getStatus(input.embeddingConfig),
       embeddedNew,
-      ...(warnings.length > 0 ? { warning: warnings.join('；') } : {})
+      ...(warnings.length > 0 ? { warning: warnings.join('；') } : {}),
+      ...(embeddingFailed ? { error: warnings[warnings.length - 1] ?? 'Embedding 重建失败' } : {})
     };
   }
 
   private rowToHit(row: Row, query: string, score: number, mode: KbSearchHit['mode']): KbSearchHit {
-    const content = String(row.content ?? '');
+    const content = sanitizeUrlCredentialsInText(String(row.content ?? ''));
     const kind = String(row.kind ?? '') as KbSearchHit['kind'];
     const storedAnchor = nullableNumber(row.anchor_seconds);
     return {
       id: String(row.id),
       kind,
-      title: String(row.title ?? ''),
+      title: sanitizeUrlCredentialsInText(String(row.title ?? '')),
       snippet: extractMatchSnippet(content, query, MAX_SNIPPET),
       score,
-      sourcePath: String(row.source_path ?? ''),
-      lessonKey: nullableString(row.lesson_key),
-      courseUrl: nullableString(row.course_url),
+      sourcePath: sanitizeKbSourcePath(String(row.source_path ?? '')),
+      lessonKey: opaqueKbLessonKey(nullableString(row.lesson_key)),
+      courseUrl: sanitizeOutwardUrl(nullableString(row.course_url)),
       docId: nullableString(row.doc_id),
       page: nullableNumber(row.page),
       anchorSeconds:
@@ -1217,8 +1841,38 @@ export class KbStore {
 
   private keywordSearch(db: DatabaseSync, query: string, limit: number): KbSearchHit[] {
     this.ensureFtsHealthy();
+    const scope = this.vaultScope('c');
+    const rootScopeSql = scope.sql;
+    const rootScopeArgs = scope.args;
     if (this.ftsAvailable) {
-      const outcome = searchKbFtsIndex(db, query, limit);
+      const plan = buildKbFtsQuery(query);
+      let outcome:
+        | { status: 'ok'; rows: Array<Row & { fts_rank: number }> }
+        | { status: 'unsupported' }
+        | { status: 'error'; error: string };
+      if (!plan) {
+        outcome = { status: 'unsupported' };
+      } else {
+        try {
+          const ftsRows = db
+            .prepare(
+              `SELECT c.id, c.kind, c.title, c.source_path, c.lesson_key, c.course_url,
+                      c.content, c.doc_id, c.page, c.anchor_seconds,
+                      bm25(${KB_CHUNKS_FTS_TABLE}) AS fts_rank
+               FROM ${KB_CHUNKS_FTS_TABLE}
+               JOIN kb_chunks c ON c.rowid = ${KB_CHUNKS_FTS_TABLE}.rowid
+               WHERE ${KB_CHUNKS_FTS_TABLE} MATCH ?${rootScopeSql}
+               ORDER BY fts_rank ASC, c.id ASC
+               LIMIT ?`
+            )
+            .all(plan.match, ...rootScopeArgs, Math.max(1, Math.floor(limit))) as Array<
+            Row & { fts_rank: number }
+          >;
+          outcome = { status: 'ok', rows: ftsRows };
+        } catch (error) {
+          outcome = { status: 'error', error: errorMessage(error) };
+        }
+      }
       if (outcome.status === 'ok') {
         let maxScore = 0;
         const scored = outcome.rows.map((row) => {
@@ -1244,18 +1898,23 @@ export class KbStore {
       .prepare(
         `SELECT id, kind, title, source_path, lesson_key, course_url, content,
                 doc_id, page, anchor_seconds
-         FROM kb_chunks`
+         FROM kb_chunks c
+         WHERE 1 = 1${rootScopeSql}`
       )
-      .all() as Row[];
-    const hits: KbSearchHit[] = [];
+      .all(...rootScopeArgs) as Row[];
+    const scoredRows: Array<{ row: Row; score: number }> = [];
     for (const row of rows) {
       const content = String(row.content ?? '');
       const score = keywordScore(content, query);
       if (score <= 0) continue;
-      hits.push(this.rowToHit(row, query, score, 'keyword'));
+      scoredRows.push({ row, score });
     }
-    hits.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
-    return hits.slice(0, limit);
+    scoredRows.sort(
+      (a, b) => b.score - a.score || String(a.row.id).localeCompare(String(b.row.id))
+    );
+    return scoredRows
+      .slice(0, limit)
+      .map(({ row, score }) => this.rowToHit(row, query, score, 'keyword'));
   }
 
   async search(
@@ -1264,62 +1923,135 @@ export class KbStore {
     embeddingConfig: EmbeddingConfigLike
   ): Promise<KbSearchResult> {
     const db = this.database();
+    this.observeEmbeddingConfig(embeddingConfig);
     const trimmed = (query ?? '').trim();
     const safeLimit = Math.max(1, Math.min(50, Math.round(Number(limit) || 8)));
     if (!trimmed) return { ok: false, mode: 'keyword', hits: [], error: '查询内容不能为空' };
 
     let vectorHits: KbSearchHit[] | null = null;
+    let vectorError: string | null = null;
+    let vectorRequestFailed = false;
+    const rootKeyAtStart = this.activeVaultRootKey;
+    const configKeyAtStart = this.embeddingConfigKey;
+    const vectorScope = this.vaultScope();
+    const vectorRootClause = vectorScope.sql;
+    const vectorRootArgs = vectorScope.args;
     if (embeddingConfigured(embeddingConfig)) {
+      const searchAbort = new AbortController();
+      this.searchEmbeddingAborts.add(searchAbort);
+      const unsubscribeSettings = subscribeSettingsSaved((saved) => {
+        const nextKey = this.configuredEmbeddingKey(saved.embedding);
+        if (nextKey !== this.embeddingConfigKey) {
+          this.cancelEmbedding();
+          this.embeddingConfigKey = nextKey;
+        }
+      });
       try {
         const endpoint = normalizeBase(embeddingConfig.baseUrl) ?? '';
-        const [queryVector] = await requestEmbeddings(embeddingConfig, [trimmed]);
-        if (queryVector && queryVector.length > 0) {
-          const candidateRows = db
-            .prepare(
-              `SELECT id, kind, title, source_path, lesson_key, course_url, content,
-                      doc_id, page, anchor_seconds, embedding_json
-               FROM kb_chunks
-               WHERE embedding_json IS NOT NULL
-                 AND embedding_model = ?
-                 AND embedding_endpoint = ?
-                 AND embedding_dimensions = ?`
-            )
-            .all(embeddingConfig.model, endpoint, queryVector.length) as Row[];
-          if (candidateRows.length > 0) {
-            const hits: KbSearchHit[] = [];
-            for (const row of candidateRows) {
-              let vector: number[] | null = null;
-              try {
-                const parsed: unknown = JSON.parse(String(row.embedding_json ?? '[]'));
-                if (Array.isArray(parsed)) {
-                  const valid: number[] = [];
-                  let ok = true;
-                  for (const value of parsed) {
-                    if (typeof value !== 'number' || !Number.isFinite(value)) {
-                      ok = false;
-                      break;
-                    }
-                    valid.push(value);
-                  }
-                  if (ok) vector = valid;
-                }
-              } catch {
-                vector = null;
-              }
-              if (!vector || vector.length !== queryVector.length) continue;
-              const score = cosineSimilarity(queryVector, vector);
-              if (score === null) continue;
-              hits.push(
-                this.rowToHit(row, trimmed, Math.round(score * 10000) / 10000, 'embedding')
-              );
+        const dimensions = normalizeDimensions(embeddingConfig.dimensions);
+        const usableDimensionClause =
+          dimensions === null
+            ? ' AND embedding_dimensions IS NOT NULL'
+            : ' AND embedding_dimensions = ?';
+        const usable = db
+          .prepare(
+            `SELECT COUNT(*) AS n FROM kb_chunks
+             WHERE embedding_json IS NOT NULL AND embedding_model = ? AND embedding_endpoint = ?
+               ${usableDimensionClause}${vectorRootClause}`
+          )
+          .get(
+            embeddingConfig.model,
+            endpoint,
+            ...(dimensions === null ? [] : [dimensions]),
+            ...vectorRootArgs
+          ) as Row | undefined;
+        const usableCount = Number(usable?.n) || 0;
+        if (usableCount === 0) {
+          vectorError =
+            '当前模型、端点与维度下没有可用向量；已直接使用本地关键词检索，请先重建向量';
+        } else {
+          const configKey = this.embeddingConfigKey;
+          const canContinue = (): boolean =>
+            !searchAbort.signal.aborted &&
+            this.embeddingConfigKey === configKeyAtStart &&
+            this.activeVaultRootKey === rootKeyAtStart &&
+            embeddingConfigured(embeddingConfig);
+          const embeddingResponse = await requestEmbeddings(
+            embeddingConfig,
+            [trimmed],
+            searchAbort.signal,
+            !configKey || !this.dimensionsUnsupported.has(configKey),
+            canContinue
+          );
+          if (
+            searchAbort.signal.aborted ||
+            this.embeddingConfigKey !== configKeyAtStart ||
+            !embeddingConfigured(embeddingConfig)
+          ) {
+            vectorError = 'Embedding 已停用或配置已变化，已改用本地关键词检索';
+            vectorRequestFailed = true;
+            vectorHits = null;
+          } else if (this.activeVaultRootKey !== rootKeyAtStart) {
+            vectorError = '知识库 Vault 已切换，已放弃旧根向量结果并按当前根检索';
+            vectorRequestFailed = true;
+            vectorHits = null;
+          } else {
+            if (embeddingResponse.dimensionsRejected && configKey) {
+              this.dimensionsUnsupported.add(configKey);
             }
-            hits.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
-            if (hits.length > 0) vectorHits = hits;
+            const [queryVector] = embeddingResponse.vectors;
+            if (queryVector && queryVector.length > 0) {
+              if (dimensions !== null && queryVector.length !== dimensions) {
+                throw new Error(
+                  `Embedding 维度不符：配置 ${dimensions}，服务端实际 ${queryVector.length}；已改用本地关键词检索`
+                );
+              }
+              const currentScope = this.vaultScope();
+              const selected: Array<{ row: Row; score: number }> = [];
+              const candidateRows = db
+                .prepare(
+                  `SELECT id, kind, title, source_path, lesson_key, course_url, content,
+                        doc_id, page, anchor_seconds, embedding_json
+                 FROM kb_chunks
+                 WHERE embedding_json IS NOT NULL
+                   AND embedding_model = ?
+                   AND embedding_endpoint = ?
+                   AND embedding_dimensions = ?${currentScope.sql}`
+                )
+                .all(
+                  embeddingConfig.model,
+                  endpoint,
+                  queryVector.length,
+                  ...currentScope.args
+                ) as Row[];
+              for (const row of candidateRows) {
+                const vector = parseStoredVector(row.embedding_json);
+                if (!vector || vector.length !== queryVector.length) continue;
+                const score = cosineSimilarity(queryVector, vector);
+                if (score === null) continue;
+                selected.push({ row, score });
+              }
+              selected.sort(
+                (a, b) => b.score - a.score || String(a.row.id).localeCompare(String(b.row.id))
+              );
+              if (selected.length > 0) {
+                vectorHits = selected
+                  .slice(0, Math.max(safeLimit * 4, 20))
+                  .map(({ row, score }) =>
+                    this.rowToHit(row, trimmed, Math.round(score * 10000) / 10000, 'embedding')
+                  );
+              }
+            }
           }
         }
-      } catch {
+      } catch (error) {
         // Vector search failed; FTS5/keyword recall below still keeps search usable offline.
+        vectorError = sanitizeUrlCredentialsInText(errorMessage(error));
+        vectorRequestFailed = true;
         vectorHits = null;
+      } finally {
+        unsubscribeSettings();
+        this.searchEmbeddingAborts.delete(searchAbort);
       }
     }
 
@@ -1329,7 +2061,12 @@ export class KbStore {
       Math.max(FTS_CANDIDATE_LIMIT, safeLimit * 10)
     );
     if (!vectorHits) {
-      return { ok: true, mode: 'keyword', hits: keywordHits.slice(0, safeLimit) };
+      return {
+        ok: !vectorRequestFailed,
+        mode: 'keyword',
+        hits: keywordHits.slice(0, safeLimit),
+        ...(vectorError ? { error: vectorError } : {})
+      };
     }
 
     // Hybrid recall: merge vector + FTS5/keyword hits, dedupe by sourcePath + id.
@@ -1417,13 +2154,15 @@ export function createKbRoutes(
 ): HttpRouteMatch {
   return async (req, res, url) => {
     try {
+      const deps = reindexDeps();
+      kb.setActiveVaultRoot(typeof deps.vaultRoot === 'string' ? deps.vaultRoot : '');
       if (url.pathname === '/api/kb/status' && req.method === 'GET') {
+        if (!embeddingConfigured(getEmbeddingConfig())) kb.cancelEmbedding();
         const status = kb.getStatus(getEmbeddingConfig());
         sendJson(res, 200, { ok: true, ...status, status });
         return true;
       }
       if (url.pathname === '/api/kb/reindex' && req.method === 'POST') {
-        const deps = reindexDeps();
         const result = await kb.reindex({
           store: deps.store,
           vaultRoot: deps.vaultRoot,
@@ -1438,6 +2177,7 @@ export function createKbRoutes(
         return true;
       }
       if (url.pathname === '/api/kb/search' && req.method === 'POST') {
+        if (!embeddingConfigured(getEmbeddingConfig())) kb.cancelEmbedding();
         const body = await readJsonBody(req);
         const query = typeof body.query === 'string' ? body.query : '';
         const limit = typeof body.limit === 'number' ? body.limit : 8;

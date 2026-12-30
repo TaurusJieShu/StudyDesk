@@ -331,9 +331,10 @@ describe('v0.7.6 全量集成静默 E2E 与截图证据', () => {
       await page.getByTestId('nav-workbench').click();
       await expect(page.getByTestId('notes-module')).toBeVisible();
       const viewTabs = page.locator('.mode-seg .seg-btn');
-      await expect(viewTabs).toHaveCount(2);
-      await expect(page.getByTestId('notes-mode-notes')).toContainText('随堂笔记');
-      await expect(page.getByTestId('notes-mode-cards')).toContainText('摘录');
+      await expect(viewTabs).toHaveCount(3);
+      await expect(page.getByTestId('notes-mode-notes')).toHaveText('伴看');
+      await expect(page.getByTestId('notes-mode-distilled')).toHaveText('成品');
+      await expect(page.getByTestId('notes-mode-cards')).toHaveText('摘录');
       await expect(page.getByText('纯文档')).toHaveCount(0);
 
       const editorHeight = await page

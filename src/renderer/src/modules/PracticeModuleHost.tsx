@@ -19,7 +19,7 @@ import type {
   PracticeV2ViewSlots
 } from './practice-v2/PracticeV2Module';
 import { PracticeModule } from './PracticeModule';
-import { PracticeV3Root } from './practice-v3/PracticeV3Root';
+import { PracticeV3Root, type PracticeV3FlushHandle } from './practice-v3/PracticeV3Root';
 import '../styles/practice-v2.css';
 
 export type PracticeHostUiVersion = 'v3' | 'v2' | 'legacy';
@@ -31,6 +31,7 @@ export interface PracticeModuleHostProps {
   onToast: (tone: 'info' | 'success' | 'error', text: string) => void;
   onRevealPath: (targetPath: string) => void;
   onDetachWindow?: () => void;
+  onRegisterFlush?: (handle: PracticeV3FlushHandle | null) => void;
   components?: PracticeV2ViewComponents;
   slots?: PracticeV2ViewSlots;
   onOpenEvidence?: PracticeV2ModuleProps['onOpenEvidence'];
@@ -167,6 +168,7 @@ export function PracticeModuleHost({
   onToast,
   onRevealPath,
   onDetachWindow,
+  onRegisterFlush,
   components,
   slots,
   onOpenEvidence,
@@ -268,7 +270,13 @@ export function PracticeModuleHost({
       />
     );
   } else if (version === 'v3') {
-    content = <PracticeV3Root onToast={onToast} onSwitchLegacy={() => switchVersion('legacy')} />;
+    content = (
+      <PracticeV3Root
+        onToast={onToast}
+        onSwitchLegacy={() => switchVersion('legacy')}
+        onRegisterFlush={onRegisterFlush}
+      />
+    );
   } else if (!resolvedClient) {
     content = (
       <section

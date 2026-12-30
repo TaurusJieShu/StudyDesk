@@ -1,10 +1,15 @@
 import { DESK_MCP_TOOL_NAMES, DESK_MCP_GUIDE_SECTION } from './desk-mcp-tools.mjs';
 import { PRACTICE_MCP_GUIDE_SECTION } from './practice-mcp-tools.mjs';
+import {
+  VIDEO_DISTILL_GUIDE_SECTION,
+  VIDEO_DISTILL_TOOL_ANNOTATIONS,
+  VIDEO_DISTILL_TOOL_NAMES
+} from './video-mcp-tools.mjs';
 
 export const STUDYDESK_MCP_PROFILE = 'studydesk-captured-v1';
 export const STUDYDESK_GUIDE_URI = 'studydesk://guide';
 export const VIDEO_NOTES_URI = 'studydesk://skills/video-notes/';
-export const STUDYDESK_SERVER_VERSION = '0.7.9';
+export const STUDYDESK_SERVER_VERSION = '0.7.10';
 
 export const STUDYDESK_TOOL_NAMES = Object.freeze([
   'read_session_material',
@@ -35,6 +40,7 @@ export const STUDYDESK_TOOL_NAMES = Object.freeze([
   'mark_frame_feedback',
   'get_frame_feedback',
   'search_knowledge_base',
+  ...VIDEO_DISTILL_TOOL_NAMES,
   'practice_overview',
   'practice_upload_image',
   'practice_save_questions',
@@ -89,7 +95,9 @@ function toolAnnotations(readOnlyHint, idempotentHint, destructiveHint, openWorl
  * - update_issue appends a history entry per call, and export_material_pack /
  *   export_review_bundle mint a fresh version/export, so they are not idempotent.
  * - export_review_bundle can replace an existing file when save_path is given.
- * - All tools are local-only (closed world): openWorldHint is false throughout.
+ * - All tools stay on the local receiver except start_video_distill and
+ *   retry_task, which can reach a public video URL or user-configured remote
+ *   ASR and therefore declare openWorldHint=true.
  */
 export const TOOL_ANNOTATIONS = Object.freeze({
   read_session_material: toolAnnotations(true, true, false),
@@ -103,6 +111,7 @@ export const TOOL_ANNOTATIONS = Object.freeze({
   get_flashcards_summary: toolAnnotations(true, true, false),
   list_due_flashcards: toolAnnotations(true, true, false),
   export_anki_tsv: toolAnnotations(true, true, false),
+  ...VIDEO_DISTILL_TOOL_ANNOTATIONS,
   list_packs: toolAnnotations(true, true, false),
   get_manifest: toolAnnotations(true, true, false),
   list_scenes: toolAnnotations(true, true, false),
@@ -151,6 +160,7 @@ const KB_DEFAULT_NOTE =
 
 export const STUDYDESK_GUIDE_HINTS = Object.freeze([
   'Discover tools from the live tools/list schema (names, descriptions, inputSchema, annotations); never hardcode the tool count or assume a fixed catalog.',
+  'Start a single-video distillation with get_app_status → start_video_distill({url}|{desk_item_id}) → poll get_task → retry_task(mode:"asr") once when pending audio remains → read all material → write_note → read_note → mark_task_distilled. Never substitute prepare_video or batch tasks.',
   'Paginate get_transcript from offset=0 (limit=200) until next_offset=null; pass cursor/transcript_version back on every page and restart at offset=0 when stale_cursor=true.',
   'Inspect images directly first: call get_frame_at/get_frames/get_frame_region and view the returned native image content. OCR is advisory-only and may return configured:false.',
   'While inspecting frames for distillation, call mark_frame_feedback (pack + items[{card_id|scene_index|t, verdict:"unnecessary"|"useful", reason?, duplicate_of?}]) to batch-label redundant or useful frames into the local training sample store; get_frame_feedback(pack) reads back existing labels. Both tools are hidden from tools/list unless frameFeedbackEnabled is on; they never delete original frames and never override human labels.',
@@ -305,12 +315,13 @@ export function renderStudyDeskGuideMarkdown(options = {}) {
 
 Resource: \`${STUDYDESK_GUIDE_URI}\` · Profile: \`${STUDYDESK_MCP_PROFILE}\` · Server: \`${serverVersion}\` · Tools currently exposed: ${toolCount}
 
-StudyDesk is a local-first captured-material provider (sampled frames + captured audio windows) and a finished-note write-back surface for the user's Obsidian Vault. It does not prepare, download, or analyze whole videos.
+StudyDesk is a local-first captured-material provider (sampled frames + captured audio windows), a finished-note write-back surface for the user's Obsidian Vault, and a bounded single-video distillation starter. It does not expose a general VPM prepare_video surface, batch queue, or arbitrary whole-library downloader.
 
 ## 1. Discover tools by schema, not by hardcoded count
 - Call \`tools/list\` and read each tool's \`description\`, \`inputSchema\`, and \`ToolAnnotations\` before use.
 - The catalog may grow; the current count (${toolCount}) is informational only. Never hardcode the count or assume a tool exists just because a guide mentions it.
-- \`mark_frame_feedback\` and \`get_frame_feedback\` are present only while \`frameFeedbackEnabled\` is on: tools/list exposes 46 core tools by default and 48 when the local sample store is enabled. If a cached client calls either while disabled, it receives \`enabled:false\` plus an actionable hint and no sample-store writes.
+- \`mark_frame_feedback\` and \`get_frame_feedback\` are present only while \`frameFeedbackEnabled\` is on: tools/list exposes ${STUDYDESK_CORE_TOOL_NAMES.length} core tools by default and ${STUDYDESK_TOOL_NAMES.length} when the local sample store is enabled. If a cached client calls either while disabled, it receives \`enabled:false\` plus an actionable hint and no sample-store writes.
+- The six Issue #23 tools (\`get_app_status\`, \`start_video_distill\`, \`get_task\`, \`retry_task\`, \`cancel_task\`, \`read_note\`) are always part of the core surface. Only \`start_video_distill\` and \`retry_task\` can leave the local machine (public video download / configured remote ASR) and carry \`openWorldHint: true\`; the rest are local-only.
 - Do not call tools that are not offered: ${notOfferedList}.
 
 ## 2. Captured-material evidence workflow
@@ -350,5 +361,7 @@ If your client exposes only frame metadata and you can run commands on the Study
 ${PRACTICE_MCP_GUIDE_SECTION}
 
 ${DESK_MCP_GUIDE_SECTION}
+
+${VIDEO_DISTILL_GUIDE_SECTION}
 `;
 }

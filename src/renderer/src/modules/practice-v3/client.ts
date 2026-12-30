@@ -2800,7 +2800,7 @@ export function createInMemoryPracticeV3Client(
     async listIssues(filter: PracticeV3IssueFilter = {}) {
       const page = Math.max(1, Math.floor(filter.page ?? 1));
       const pageSize = Math.min(
-        100,
+        200,
         Math.max(1, Math.floor(filter.pageSize ?? filter.limit ?? 50))
       );
       const filtered = state.issues
@@ -2958,6 +2958,19 @@ export function createInMemoryPracticeV3Client(
         }
       };
 
+      if (
+        batch &&
+        input.action !== 'create_batch' &&
+        input.expectedVersion !== undefined &&
+        batch.version !== input.expectedVersion
+      ) {
+        return practiceV3Failure('VERSION_CONFLICT', '黑板批次版本已更新', {
+          batchId: batch.id,
+          expected: input.expectedVersion,
+          current: batch.version
+        });
+      }
+
       switch (input.action) {
         case 'create_batch': {
           const maxSortOrder = state.batches.reduce(
@@ -3045,6 +3058,10 @@ export function createInMemoryPracticeV3Client(
             return true;
           });
           affected = before - state.cards.length;
+          if (batch && affected > 0) {
+            batch.version += 1;
+            batch.updatedAt = timestamp;
+          }
           break;
         }
         case 'resolve_cards': {
@@ -3067,6 +3084,10 @@ export function createInMemoryPracticeV3Client(
               }
             }
           }
+          if (batch && affected > 0) {
+            batch.version += 1;
+            batch.updatedAt = timestamp;
+          }
           break;
         }
         case 'clear_resolved': {
@@ -3077,6 +3098,10 @@ export function createInMemoryPracticeV3Client(
             return false;
           });
           affected = before - state.cards.length;
+          if (batch && affected > 0) {
+            batch.version += 1;
+            batch.updatedAt = timestamp;
+          }
           break;
         }
         case 'reorder': {
@@ -3095,6 +3120,10 @@ export function createInMemoryPracticeV3Client(
               target.sortOrder = input.sortOrder;
               affected += 1;
             }
+          }
+          if (batch && affected > 0) {
+            batch.version += 1;
+            batch.updatedAt = timestamp;
           }
           break;
         }

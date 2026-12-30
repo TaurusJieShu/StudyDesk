@@ -6,6 +6,7 @@ import {
   callTest,
   launchApp,
   listFiles,
+  openAfterClassFromMoreMenu,
   pressSelectionHotkey,
   readStoredCards,
   REPO_ROOT,
@@ -166,7 +167,7 @@ describe('交付截图与私有素材证据', () => {
       await callTest(app, 'captureWindow', path.join(SCREENSHOT_DIR, '03-cards.png'));
 
       // 课后整理入口：导出素材包与提示词（素材留在应用后台，成品才进 vault）
-      await page.getByTestId('btn-promote-quick').click();
+      await openAfterClassFromMoreMenu(page);
       await expect(page.getByTestId('afterclass-modal')).toBeVisible();
       await page.getByTestId('export-toggle').click();
       await expect(page.getByTestId('export-subject')).toBeVisible();

@@ -141,7 +141,7 @@ describe('v0.7.5 Chrome 扩展 manifest 权限红线与 commands', () => {
       suggested_key: { default: 'Alt+Shift+D' },
       description: '开启/停止自动截屏蒸馏'
     });
-    expect(manifest.version).toBe('0.7.9');
+    expect(manifest.version).toBe('0.7.10');
   });
 });
 
@@ -288,7 +288,7 @@ describe('v0.7.6 导航保帧：同视频不重置、真换课自动封口并自
     expect(state.sessionId).toBe(2);
     expect(Number(state.capturedFrames)).toBe(1);
     const body = harness.promoteBodies[0]!;
-    expect(body.sessionId).toBe(1);
+    expectSessionLocal(body.sessionId, 1);
     expect(body.courseUrl).toBe('https://www.bilibili.com/video/BV1');
     expect(body.cardIds).toEqual([...frameIds, 'audio-a1', 'audio-a2']);
     expect(body.audioCardIds).toEqual(['audio-a1', 'audio-a2']);
@@ -371,7 +371,7 @@ describe('v0.7.6 导航保帧：同视频不重置、真换课自动封口并自
     const afterState = asRecord(harness.store.sd_auto_capture);
     expect(afterState.sessionId).toBe(2);
     const body = harness.promoteBodies[0]!;
-    expect(body.sessionId).toBe(1);
+    expectSessionLocal(body.sessionId, 1);
     expect(body.cardIds).toEqual([...frameIds, 'audio-a1', 'audio-a-late']);
     expect(body.audioCardIds).toEqual(['audio-a1', 'audio-a-late']);
     expect(body.cardIds).not.toContain('frame-2');
@@ -440,7 +440,7 @@ describe('v0.7.6 导航保帧：同视频不重置、真换课自动封口并自
     await tickPromise;
     await waitUntil(() => harness.promoteBodies.length === 1);
     const body = harness.promoteBodies[0]!;
-    expect(body.sessionId).toBe(1);
+    expectSessionLocal(body.sessionId, 1);
     expect(body.cardIds).toEqual([...frameIds, 'frame-a-late']);
     expect(body.cardIds).not.toContain('frame-2');
     state = asRecord(harness.store.sd_auto_capture);
@@ -502,7 +502,7 @@ describe('v0.7.6 导航保帧：同视频不重置、真换课自动封口并自
     await waitUntil(() => harness.promoteBodies.length === 1);
 
     const body = harness.promoteBodies[0]!;
-    expect(body.sessionId).toBe(1);
+    expectSessionLocal(body.sessionId, 1);
     expect(body.audioCardIds).toEqual(['audio-a-early', 'audio-a1']);
     expect(body.cardIds).toEqual([...frameIds, 'audio-a-early', 'audio-a1']);
     const state = asRecord(harness.store.sd_auto_capture);
@@ -543,7 +543,7 @@ describe('v0.7.6 导航保帧：同视频不重置、真换课自动封口并自
     await harness.autoTick(1);
     expect(harness.captureCalls).toBe(capturesBefore);
     const body = harness.promoteBodies[0]!;
-    expect(body.sessionId).toBe(1);
+    expectSessionLocal(body.sessionId, 1);
     expect(body.courseUrl).toBe('https://www.bilibili.com/video/BV1');
     expect(body.cardIds).toEqual(frameIds);
     const sealed = asRecord((state.sealedSessions as unknown[])[0]);
@@ -578,7 +578,7 @@ describe('v0.7.6 导航保帧：同视频不重置、真换课自动封口并自
     const state = asRecord(harness.store.sd_auto_capture);
     expect(state.active).toBe(false);
     const body = harness.promoteBodies[0]!;
-    expect(body.sessionId).toBe(1);
+    expectSessionLocal(body.sessionId, 1);
     expect(body.cardIds).toEqual(frameIds);
     const sealed = asRecord((state.sealedSessions as unknown[])[0]);
     expect(sealed).toMatchObject({
@@ -631,7 +631,7 @@ describe('v0.7.6 导航保帧：同视频不重置、真换课自动封口并自
     expect(retried.ok, JSON.stringify(retried)).toBe(true);
     expect(harness.promoteBodies).toHaveLength(2);
     const body = harness.promoteBodies[1]!;
-    expect(body.sessionId).toBe(1);
+    expectSessionLocal(body.sessionId, 1);
     expect(body.cardIds).toEqual(frameIds);
     expect(body.cardIds).not.toContain('frame-2');
 
@@ -670,7 +670,7 @@ describe('v0.7.6 导航保帧：同视频不重置、真换课自动封口并自
     const state = asRecord(harness.store.sd_auto_capture);
     expect(state.active).toBe(false);
     const body = harness.promoteBodies[0]!;
-    expect(body.sessionId).toBe(1);
+    expectSessionLocal(body.sessionId, 1);
     expect(body.cardIds).toEqual([...frameIds, 'audio-close-a']);
     expect(body.audioCardIds).toEqual(['audio-close-a']);
     const sealed = asRecord((state.sealedSessions as unknown[])[0]);
@@ -737,7 +737,7 @@ describe('v0.7.6 导航保帧：同视频不重置、真换课自动封口并自
     const state = asRecord(harness.store.sd_auto_capture);
     expect(state.pendingFrameUploads).toBe(0);
     expect(state.pendingFrameCount).toBe(0);
-    expect(harness.promoteBodies[0]!.sessionId).toBe(1);
+    expectSessionLocal(harness.promoteBodies[0]!.sessionId, 1);
     expect(harness.promoteBodies[0]!.cardIds).toEqual(snapshot.cardIds);
     const sealed = asRecord((state.sealedSessions as unknown[])[0]);
     expect(sealed.archiveStatus).toBe('promoted');
@@ -798,8 +798,8 @@ describe('v0.7.6 导航保帧：同视频不重置、真换课自动封口并自
     const stopped = await harness.send({ type: 'SD_BG_AUTO_STOP' });
     expect(stopped.ok).toBe(true);
     expect(harness.promoteBodies).toHaveLength(2);
-    expect(harness.promoteBodies[0]!.sessionId).toBe(1);
-    expect(harness.promoteBodies[1]!.sessionId).toBe(2);
+    expectSessionLocal(harness.promoteBodies[0]!.sessionId, 1);
+    expectSessionLocal(harness.promoteBodies[1]!.sessionId, 2);
     const afterPartial = asRecord(harness.store.sd_auto_capture);
     expect(afterPartial.completedSessions).toEqual([]);
     expect(afterPartial.cardIds).toEqual(['frame-b']);
@@ -811,7 +811,7 @@ describe('v0.7.6 导航保帧：同视频不重置、真换课自动封口并自
     const retried = await harness.send({ type: 'SD_BG_AUTO_PROMOTE' });
     expect(retried.ok, JSON.stringify(retried)).toBe(true);
     expect(harness.promoteBodies).toHaveLength(3);
-    expect(harness.promoteBodies[2]!.sessionId).toBe(2);
+    expectSessionLocal(harness.promoteBodies[2]!.sessionId, 2);
     expect(harness.promoteBodies[2]!.cardIds).toEqual(['frame-b']);
     const finalState = asRecord(harness.store.sd_auto_capture);
     expect(finalState.promotedAt).toBeTruthy();
@@ -1016,7 +1016,7 @@ describe('v0.7.5 Astra R7 P0-6/P1-3 并发边界闭合（background 消息级）
       expect(
         harness.offscreenMessages.some((message) => message.type === 'SD_OFFSCREEN_ROTATE_LESSON')
       ).toBe(true);
-      expect(harness.offscreen.recording?.sessionId).toBe('auto-2');
+      expectSessionLocal(harness.offscreen.recording?.sessionId, 2);
       const switched = asRecord(harness.store.sd_auto_capture);
       expect(switched.sessionId).toBe(2);
       expect(switched.lessonUrl).toBe('https://www.bilibili.com/video/BV1?p=2');
@@ -1089,7 +1089,7 @@ describe('v0.7.5 Astra R7 P0-6/P1-3 并发边界闭合（background 消息级）
       harness.offscreenMessages.some(
         (message) =>
           message.type === 'SD_OFFSCREEN_ROTATE_LESSON' &&
-          asRecord(message.meta).sessionId === 'auto-3'
+          sessionLocalOf(asRecord(message.meta).sessionId) === 3
       )
     );
     expect(rotateGate.isPending()).toBe(true);
@@ -1180,7 +1180,7 @@ describe('v0.7.5 Astra R7 P0-6/P1-3 并发边界闭合（background 消息级）
       harness.offscreenMessages.some(
         (message) =>
           message.type === 'SD_OFFSCREEN_ROTATE_LESSON' &&
-          asRecord(message.meta).sessionId === 'auto-3'
+          sessionLocalOf(asRecord(message.meta).sessionId) === 3
       )
     );
     expect(rotateGate.isPending()).toBe(true);
@@ -1806,7 +1806,9 @@ describe('v0.7.5 commands / 连接健康与 popup 体验', () => {
   });
 
   it('shows the offline StudyDesk guidance + retry button and refreshes health without uncaught errors', () => {
-    expect(popupHtml).toContain('请先打开 StudyDesk 桌面应用（本机 127.0.0.1:47821）');
+    expect(popupHtml).toContain(
+      '请先启动 StudyDesk → 设置 → 外部连接，复制当前地址和令牌后保存并重试'
+    );
     expect(popupHtml).toContain('id="connOfflineGuide"');
     expect(popupHtml).toContain('id="retryConnBtn"');
     expect(popupHtml).toContain('重试连接');
@@ -2491,6 +2493,8 @@ interface BackgroundAudioHelpers {
     stoppingSessionId: unknown
   ) => boolean;
   autoSessionSnapshot: (state: unknown, stoppedAt: unknown) => Record<string, unknown>;
+  captureSessionKeyForEntry: (entry: unknown) => string;
+  newAutoCaptureSessionKey: (localSessionId?: number | null) => string;
   buildLessonSwitchState: (
     state: unknown,
     input: Record<string, unknown>
@@ -2514,6 +2518,8 @@ const bgAudio = extractBackgroundHelpers<BackgroundAudioHelpers>(
     'autoSessionIdFromKey',
     'mergeAudioCardIdsIntoAutoState',
     'autoTickResultAcceptable',
+    'newAutoCaptureSessionKey',
+    'captureSessionKeyForEntry',
     'autoSessionSnapshot',
     'hasSealedMaterial',
     'buildLessonSwitchState'
@@ -2545,12 +2551,12 @@ function makeLessonPageInfo(overrides: Record<string, unknown> = {}): Record<str
 }
 
 describe('v0.7.5 P2-1 manifest 版本对齐', () => {
-  it('ships extension/manifest.json version 0.7.9 on MV3', () => {
+  it('ships extension/manifest.json version 0.7.10 on MV3', () => {
     const manifest = JSON.parse(read('extension/manifest.json')) as {
       version: string;
       manifest_version: number;
     };
-    expect(manifest.version).toBe('0.7.9');
+    expect(manifest.version).toBe('0.7.10');
     expect(manifest.manifest_version).toBe(3);
   });
 });
@@ -2761,10 +2767,10 @@ describe('v0.7.5 P1-3 字幕 cue 按分片窗口真实裁剪', () => {
     });
     const backgroundSrc = read('extension/background.js');
     expect(backgroundSrc).toContain(
-      'if (rawSegments.length === 0) return emptySliceCaptionPatch();'
+      'if (rawSegments.length === 0) {\n        return {\n          ok: true,\n          patch: {\n            ...emptySliceCaptionPatch(),'
     );
     expect(backgroundSrc).toContain(
-      'if (rawSegments.length === 0) {\n        return { ok: true, patch: emptySliceCaptionPatch() };'
+      'if (rawSegments.length === 0) {\n            return {\n              ...emptySliceCaptionPatch(),'
     );
   });
 
@@ -3082,6 +3088,17 @@ type JsonRecord = Record<string, unknown>;
 
 function asRecord(value: unknown): JsonRecord {
   return value && typeof value === 'object' ? (value as JsonRecord) : {};
+}
+
+function sessionLocalOf(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value !== 'string') return null;
+  const matched = /^auto-(\d+)(?:-[A-Za-z0-9._-]+)?$/.exec(value.trim());
+  return matched ? Number(matched[1]) : null;
+}
+
+function expectSessionLocal(value: unknown, localId: number): void {
+  expect(sessionLocalOf(value)).toBe(localId);
 }
 
 function jsonResponse(payload: unknown, status = 200) {
@@ -3413,13 +3430,16 @@ async function createBackgroundHarness(options: HarnessOptions = {}): Promise<Ba
         ? {
             label: offscreen.recording.label,
             ownerId: offscreen.recording.ownerId,
+            tabId: 7,
             operationId: offscreen.recording.operationId,
             sessionId: offscreen.recording.sessionId,
+            autoTrack: true,
             elapsedMs: 1000,
             bytesSoFar: 1000,
             segmentBytes: 0,
             segmentIndex: 0,
             recorderState: 'recording',
+            trackReadyState: 'live',
             mimeType: 'audio/webm;codecs=opus',
             monitor: { enabled: true },
             uploading: false
@@ -4161,9 +4181,9 @@ describe('v0.7.5 统一蒸馏行为回归（background 消息级）', () => {
     expect(rotateMeta.course).toBe('动手学深度学习v2');
     expect(rotateMeta.lessonTitle).toBe('P2 · 动手学深度学习v2');
     expect(rotateMeta.captions).toBeNull();
-    expect(rotateMeta.sessionId).toBe('auto-2');
+    expectSessionLocal(rotateMeta.sessionId, 2);
     const frozenLesson = asRecord(rotate && rotate.frozenLessonMeta);
-    expect(frozenLesson.sessionId).toBe('auto-1');
+    expectSessionLocal(frozenLesson.sessionId, 1);
     expect(frozenLesson.url).toBe('https://www.bilibili.com/video/BV1');
     expect(frozenLesson.captions).toEqual(lessonACaptions);
     const finalPatch = asRecord(rotate && rotate.finalMetaPatch);
@@ -4208,12 +4228,12 @@ describe('v0.7.5 统一蒸馏行为回归（background 消息级）', () => {
 
     expect(harness.promoteBodies).toHaveLength(2);
     const [lessonABody, lessonBBody] = harness.promoteBodies;
-    expect(lessonABody!.sessionId).toBe(1);
+    expectSessionLocal(lessonABody!.sessionId, 1);
     expect(lessonABody!.courseUrl).toBe('https://www.bilibili.com/video/BV1');
     expect(lessonABody!.cardIds).toEqual(['frame-1', 'audio-a1', 'audio-a2']);
     expect(lessonABody!.audioCardIds).toEqual(['audio-a1', 'audio-a2']);
     expect(asRecord(lessonABody!.autoCapture).audioCardIds).toEqual(['audio-a1', 'audio-a2']);
-    expect(lessonBBody!.sessionId).toBe(2);
+    expectSessionLocal(lessonBBody!.sessionId, 2);
     expect(lessonBBody!.courseUrl).toBe('https://www.bilibili.com/video/BV1?p=2');
     expect(lessonBBody!.cardIds).toEqual(['frame-2', 'audio-b1', 'audio-b2']);
     expect(lessonBBody!.audioCardIds).toEqual(['audio-b1', 'audio-b2']);
@@ -4255,12 +4275,12 @@ describe('v0.7.5 统一蒸馏行为回归（background 消息级）', () => {
     }
     expect(rotate).toBeTruthy();
     expect(pageInfoGate.isPending()).toBe(true);
-    expect(harness.offscreen.recording?.sessionId).toBe('auto-2');
+    expectSessionLocal(harness.offscreen.recording?.sessionId, 2);
     const rotateMeta = asRecord(rotate && rotate.meta);
     expect(rotateMeta.title).toBe('P2 · 动手学深度学习v2');
     expect(rotateMeta.captions).toBeNull();
     const frozenA = asRecord(rotate && rotate.frozenLessonMeta);
-    expect(frozenA.sessionId).toBe('auto-1');
+    expectSessionLocal(frozenA.sessionId, 1);
     expect(frozenA.captions).toEqual(lessonACaptions);
     expect(JSON.stringify(frozenA.captions)).not.toContain('B-cue-slow-page');
     expect(
@@ -4980,7 +5000,7 @@ describe('v0.7.6 Astra 11 项审阅闭合回归', () => {
 
     state = asRecord(harness.store.sd_auto_capture);
     const body = harness.promoteBodies[0]!;
-    expect(body.sessionId).toBe(1);
+    expectSessionLocal(body.sessionId, 1);
     expect(Array.isArray(body.cardIds)).toBe(true);
     expect(body.cardIds).toHaveLength(1);
     const sealedA = asRecord((state.sealedSessions as unknown[])[0]);
@@ -5053,7 +5073,7 @@ describe('v0.7.6 Astra 11 项审阅闭合回归', () => {
     expect(harness.captureBodies[0]!.operationId).toBe(operationId);
     expect(harness.captureBodies[0]!.url).toBe('https://www.bilibili.com/video/BV1');
     const body = harness.promoteBodies[0]!;
-    expect(body.sessionId).toBe(1);
+    expectSessionLocal(body.sessionId, 1);
     expect(Array.isArray(body.cardIds)).toBe(true);
     expect(body.cardIds).toHaveLength(13);
     expect(body.cardIds).toContain('frame-r-13');
@@ -5156,7 +5176,7 @@ describe('v0.7.6 Astra 11 项审阅闭合回归', () => {
     );
     expect(rotateGate.isPending()).toBe(true);
     // Offscreen has already rebased to Lesson B while the ROTATE response hangs.
-    expect(harness.offscreen.recording?.sessionId).toBe('auto-2');
+    expectSessionLocal(harness.offscreen.recording?.sessionId, 2);
 
     harness.offscreen.stopResult = defaultStopResult({
       sessionId: 'auto-2',
@@ -5174,7 +5194,9 @@ describe('v0.7.6 Astra 11 项审阅闭合回归', () => {
 
     const state = asRecord(harness.store.sd_auto_capture);
     expect(state.active).toBe(false);
-    const bodies = new Map(harness.promoteBodies.map((body) => [Number(body.sessionId), body]));
+    const bodies = new Map(
+      harness.promoteBodies.map((body) => [sessionLocalOf(body.sessionId), body])
+    );
     const bodyA = bodies.get(1);
     const bodyB = bodies.get(2);
     expect(bodyA).toBeTruthy();
@@ -5247,7 +5269,7 @@ describe('v0.7.6 Astra 11 项审阅闭合回归', () => {
     expect(retriedA.ok).toBe(true);
     await waitUntil(() => harness.promoteBodies.length === 1);
     const bodyA = harness.promoteBodies[0]!;
-    expect(bodyA.sessionId).toBe(1);
+    expectSessionLocal(bodyA.sessionId, 1);
     expect(bodyA.audioCardIds).toEqual(['audio-a1', 'audio-a-retry']);
     let state = asRecord(harness.store.sd_auto_capture);
     expect(state.completedSessions).toEqual([]);
@@ -5267,7 +5289,7 @@ describe('v0.7.6 Astra 11 项审阅闭合回归', () => {
     expect(retriedB.ok).toBe(true);
     await waitUntil(() => harness.promoteBodies.length === 2);
     const bodyB = harness.promoteBodies[1]!;
-    expect(bodyB.sessionId).toBe(2);
+    expectSessionLocal(bodyB.sessionId, 2);
     expect(bodyB.audioCardIds).toEqual(['audio-b-retry']);
     state = asRecord(harness.store.sd_auto_capture);
     expect(state.audioPending).toBe(false);
@@ -5356,7 +5378,7 @@ describe('v0.7.6 Astra 11 项审阅闭合回归', () => {
     expect(res.sessionId).toBe(1);
     expect(res.promotedSessionIds).toEqual([1]);
     expect(harness.promoteBodies).toHaveLength(2);
-    expect(harness.promoteBodies[1]!.sessionId).toBe(1);
+    expectSessionLocal(harness.promoteBodies[1]!.sessionId, 1);
     expect(harness.promoteBodies[1]!.cardIds).toEqual(frameIds);
     const state = asRecord(harness.store.sd_auto_capture);
     expect(state.promotedAt).toBeTruthy();
@@ -5411,7 +5433,7 @@ describe('v0.7.6 Astra 11 项审阅闭合回归', () => {
     expect(res.ok, JSON.stringify(res)).toBe(true);
     expect(res.sessionId).toBe(2);
     expect(harness.promoteBodies).toHaveLength(1);
-    expect(harness.promoteBodies[0]!.sessionId).toBe(2);
+    expectSessionLocal(harness.promoteBodies[0]!.sessionId, 2);
     expect(harness.promoteBodies[0]!.cardIds).toEqual(['a-1', 'a-2', 'a-3']);
     const state = asRecord(harness.store.sd_auto_capture);
     const completed = (state.completedSessions as unknown[]).map(asRecord);
@@ -5481,8 +5503,8 @@ describe('v0.7.6 Astra 11 项审阅闭合回归', () => {
     const first = await harness.send({ type: 'SD_BG_AUTO_PROMOTE' });
     expect(first.ok).toBe(true);
     expect(harness.promoteBodies).toHaveLength(2);
-    expect(harness.promoteBodies[0]!.sessionId).toBe(1);
-    expect(harness.promoteBodies[1]!.sessionId).toBe(2);
+    expectSessionLocal(harness.promoteBodies[0]!.sessionId, 1);
+    expectSessionLocal(harness.promoteBodies[1]!.sessionId, 2);
     let state = asRecord(harness.store.sd_auto_capture);
     expect(state.promotedAt).toBeTruthy();
     expect((state.completedSessions as unknown[]).length).toBe(1);
@@ -5491,8 +5513,10 @@ describe('v0.7.6 Astra 11 项审阅闭合回归', () => {
     const retried = await harness.send({ type: 'SD_BG_AUTO_PROMOTE' });
     expect(retried.ok, JSON.stringify(retried)).toBe(true);
     expect(harness.promoteBodies).toHaveLength(3);
-    expect(harness.promoteBodies[2]!.sessionId).toBe(1);
-    expect(harness.promoteBodies.filter((body) => body.sessionId === 2)).toHaveLength(1);
+    expectSessionLocal(harness.promoteBodies[2]!.sessionId, 1);
+    expect(
+      harness.promoteBodies.filter((body) => sessionLocalOf(body.sessionId) === 2)
+    ).toHaveLength(1);
     state = asRecord(harness.store.sd_auto_capture);
     expect((state.completedSessions as unknown[]).length).toBe(0);
   });
@@ -5711,7 +5735,7 @@ describe('v0.7.6 Astra 11 项审阅闭合回归', () => {
     const state = asRecord(harness.store.sd_auto_capture);
     expect(state.active).toBe(false);
     expect(state.sessionId).toBe(1);
-    expect(harness.promoteBodies[0]!.sessionId).toBe(1);
+    expectSessionLocal(harness.promoteBodies[0]!.sessionId, 1);
     expect(harness.promoteBodies[0]!.cardIds).toEqual(frameIds);
     expect(harness.captureCalls).toBe(capturesBefore);
     await harness.autoTick(1);
@@ -6183,7 +6207,7 @@ describe('v0.7.6 Astra 第二轮审阅闭合回归（故障注入）', () => {
     expect(postedBodies).toHaveLength(2);
     expect(postedBodies[1]!.operationId).toBe(operationId);
     const body = harness.promoteBodies[0]!;
-    expect(body.sessionId).toBe(1);
+    expectSessionLocal(body.sessionId, 1);
     expect(Array.isArray(body.cardIds)).toBe(true);
     expect(body.cardIds).toHaveLength(13);
     expect(body.cardIds).toContain('frame-u-13');
@@ -6456,7 +6480,7 @@ describe('v0.7.6 Astra 第二轮审阅闭合回归（故障注入）', () => {
     harness.emitTabUpdated(7, { url: harness.tab.url, status: 'complete' }, { ...harness.tab });
     await waitUntil(() => harness.promoteBodies.length === 1);
     const body = harness.promoteBodies[0]!;
-    expect(body.sessionId).toBe(1);
+    expectSessionLocal(body.sessionId, 1);
     expect(body.cardIds).toEqual(frameIds);
     state = asRecord(harness.store.sd_auto_capture);
     expect(state.sessionId).toBe(2);
@@ -6735,7 +6759,9 @@ describe('v0.7.6 Astra 第二轮审阅闭合回归（故障注入）', () => {
 
     let state = asRecord(harness.store.sd_auto_capture);
     expect(state.active).toBe(false);
-    const bodyB = harness.promoteBodies.map(asRecord).find((body) => Number(body.sessionId) === 2);
+    const bodyB = harness.promoteBodies
+      .map(asRecord)
+      .find((body) => sessionLocalOf(body.sessionId) === 2);
     expect(bodyB).toBeTruthy();
     expect(bodyB!.cardIds).toContain('audio-b-lost-tail');
     const sealedA = (state.sealedSessions as JsonRecord[])
@@ -6772,11 +6798,11 @@ describe('v0.7.6 Astra 第二轮审阅闭合回归（故障注入）', () => {
       backgroundUploads: 0
     });
     await waitUntil(
-      () => harness.promoteBodies.filter((body) => Number(body.sessionId) === 1).length >= 2
+      () => harness.promoteBodies.filter((body) => sessionLocalOf(body.sessionId) === 1).length >= 2
     );
     const bodyA = harness.promoteBodies
       .map(asRecord)
-      .filter((body) => Number(body.sessionId) === 1)
+      .filter((body) => sessionLocalOf(body.sessionId) === 1)
       .pop()!;
     expect(bodyA.cardIds).toContain('audio-a-late');
     expect(bodyA.cardIds).not.toContain('audio-b-lost-tail');
@@ -6827,7 +6853,7 @@ describe('v0.7.6 Astra 第二轮审阅闭合回归（故障注入）', () => {
     await harness.send({ type: 'SD_BG_AUTO_STATE' });
     await waitUntil(() => harness.promoteBodies.length === 1);
     const body = harness.promoteBodies[0]!;
-    expect(body.sessionId).toBe(1);
+    expectSessionLocal(body.sessionId, 1);
     expect(body.cardIds).toEqual([...frameIds, 'audio-late-fp']);
     expect(body.audioCardIds).toEqual(['audio-late-fp']);
 
@@ -7699,7 +7725,7 @@ describe('v0.7.6 Astra 第四轮终审闭合回归（故障注入）', () => {
     });
     expect(res.ok, JSON.stringify(res)).toBe(true);
     expect(harness.promoteBodies).toHaveLength(1);
-    expect(harness.promoteBodies[0]!.sessionId).toBe(1);
+    expectSessionLocal(harness.promoteBodies[0]!.sessionId, 1);
     expect(harness.promoteBodies[0]!.cardIds).toEqual(['a-1', 'a-2', 'a-3']);
     const state = asRecord(harness.store.sd_auto_capture);
     expect(state.sessionId).toBe(3);

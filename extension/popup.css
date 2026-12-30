@@ -1086,6 +1086,17 @@ main {
   display: none;
 }
 
+.pending-audio[data-severity='danger'] {
+  border-color: #dfbaa9;
+  border-left-color: var(--ochre);
+  background: var(--ochre-soft);
+  color: #6d2608;
+}
+
+.pending-audio[data-severity='danger'] .pending-audio-body small {
+  color: #84300c;
+}
+
 .pending-audio-body {
   display: flex;
   flex: 1;

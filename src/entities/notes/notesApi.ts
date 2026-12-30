@@ -42,6 +42,8 @@ import {
   NotesVault,
   type NoteAssetInput,
   type NoteAssetResult,
+  type NoteReadRequest,
+  type NoteReadResult,
   type NoteSummary,
   type NoteWriteInput,
   type NoteWriteResult
@@ -164,6 +166,8 @@ export interface NotesApi {
     scope?: NotesSessionScope
   ) => { ok: boolean; material?: unknown; error?: string };
   writeNote: (input: NotesWriteInput) => NotesWriteResult;
+  /** Restricted read-only access to Vault-managed finished notes. */
+  readNote: (input: NoteReadRequest) => NoteReadResult;
   writeAsset: (input: NoteAssetInput & { cardId?: string; artifactId?: string }) => NoteAssetResult;
   listNotes: () => NoteSummary[];
   exportPack: (input: NotesExportRequest) => ExportPackResult;
@@ -546,6 +550,7 @@ export function createNotesApi(options: CreateNotesApiOptions): NotesApi {
       }
       return { ...result, lint: lintSummary };
     },
+    readNote: (input) => vault.readNote(input),
     writeAsset: (input) => {
       const result = vault.writeNoteAsset(input);
       if (result.ok && (input.cardId || input.artifactId)) {

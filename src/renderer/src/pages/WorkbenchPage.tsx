@@ -66,6 +66,7 @@ import { parseStandaloneModule, resolveStandaloneRoute } from '../modules/parseS
 import { HomeModule } from '../modules/HomeModule';
 import { PdfPptModule } from '../modules/PdfPptModule';
 import { PracticeModuleHost } from '../modules/PracticeModuleHost';
+import type { PracticeV3FlushHandle } from '../modules/practice-v3/PracticeV3Root';
 import { SettingsModule } from '../modules/SettingsModule';
 import { VaultNotesModule } from '../modules/VaultNotesModule';
 import { useVaultWorkspaceHost } from '../modules/vault/useVaultWorkspaceHost';
@@ -213,6 +214,10 @@ export function WorkbenchPage(): ReactElement {
   });
   const vaultHostRef = useRef(vaultHost);
   vaultHostRef.current = vaultHost;
+  const practiceFlushRef = useRef<PracticeV3FlushHandle | null>(null);
+  const registerPracticeFlush = useCallback((handle: PracticeV3FlushHandle | null) => {
+    practiceFlushRef.current = handle;
+  }, []);
   const activeModuleRef = useRef(activeModule);
   activeModuleRef.current = activeModule;
   const hiddenModules = useMemo(
@@ -227,14 +232,22 @@ export function WorkbenchPage(): ReactElement {
         : standaloneModule === 'vault'
           ? 'vault'
           : 'workbench';
-      if (activeModuleRef.current !== 'vault' || target === 'vault') {
-        setActiveModuleState(target);
+      const current = activeModuleRef.current;
+      if (current === 'vault' && target !== 'vault') {
+        void vaultHostRef.current.flushAll().then((ok) => {
+          if (ok) setActiveModuleState(target);
+          else desk.pushToast('error', VAULT_SWITCH_BLOCK_MESSAGE);
+        });
         return;
       }
-      void vaultHostRef.current.flushAll().then((ok) => {
-        if (ok) setActiveModuleState(target);
-        else desk.pushToast('error', VAULT_SWITCH_BLOCK_MESSAGE);
-      });
+      if (current === 'practice' && target !== 'practice' && practiceFlushRef.current) {
+        void practiceFlushRef.current.flush().then((ok) => {
+          if (ok) setActiveModuleState(target);
+          else desk.pushToast('error', '错题草稿尚未保存，已留在当前页面，请重试');
+        });
+        return;
+      }
+      setActiveModuleState(target);
     },
     [desk.pushToast, hiddenModules, plugins, standaloneModule]
   );
@@ -287,7 +300,11 @@ export function WorkbenchPage(): ReactElement {
     const flush = async () => {
       document.documentElement.inert = true;
       try {
-        const ok = await vaultHostRef.current.flushAll();
+        const vaultOk = await vaultHostRef.current.flushAll();
+        const practiceOk = practiceFlushRef.current
+          ? await practiceFlushRef.current.flush()
+          : true;
+        const ok = vaultOk && practiceOk;
         if (!ok) release();
         return ok;
       } catch {
@@ -307,9 +324,10 @@ export function WorkbenchPage(): ReactElement {
   useEffect(() => {
     const flushDrafts = () => {
       void vaultHostRef.current.flushAll();
+      void practiceFlushRef.current?.flush();
     };
     const beforeUnload = (event: BeforeUnloadEvent) => {
-      if (vaultHostRef.current.hasPending()) {
+      if (vaultHostRef.current.hasPending() || practiceFlushRef.current?.hasPending()) {
         event.preventDefault();
         event.returnValue = '';
       }
@@ -321,6 +339,7 @@ export function WorkbenchPage(): ReactElement {
       window.removeEventListener('beforeunload', beforeUnload);
       window.removeEventListener('pagehide', flushDrafts);
       void vaultHostRef.current.flushAll();
+      void practiceFlushRef.current?.flush();
     };
   }, []);
 
@@ -495,6 +514,18 @@ export function WorkbenchPage(): ReactElement {
     setShortcutHelpOpen(false);
     setStrategyModalOpen(true);
   }, []);
+
+  const openVaultNoteFromNotes = useCallback(
+    (relPath: string) => {
+      if (!isModuleVisible('vault', hiddenModules, plugins)) {
+        desk.pushToast('info', '笔记库模块已隐藏，无法打开成品笔记');
+        return;
+      }
+      setActiveModule('vault');
+      setVaultOpenRequest({ relPath, nonce: Date.now() });
+    },
+    [desk.pushToast, hiddenModules, plugins, setActiveModule]
+  );
 
   const sidebarCollapsed = sidebarManual !== null ? sidebarManual : narrowWindow;
   const uiZoomFactor = desk.state?.uiZoomFactor ?? 1;
@@ -767,6 +798,12 @@ export function WorkbenchPage(): ReactElement {
           toggleSplitOrientation();
           return;
         case 'workbench.captureFrame':
+          if (source === 'native') void window.studydesk?.startSelection();
+          return;
+        case 'notes.captureVideoFrame':
+          if (source === 'native') void desk.captureVideoFrame();
+          return;
+        case 'notes.selectCaptureFrame':
           if (source === 'native') void window.studydesk?.startSelection();
           return;
         case 'workbench.grabAudioTranscript':
@@ -1170,9 +1207,12 @@ export function WorkbenchPage(): ReactElement {
             cardsState={desk.cardsState}
             surfaceMode="detached"
             focusRequest={desk.focusRequest}
+            pendingNoteInserts={desk.pendingNoteInserts}
+            onConsumePendingNoteInsert={desk.consumePendingNoteInsert}
             onStartSelection={() => {
               desk.pushToast('info', '框选重点画面请在主窗口中进行');
             }}
+            onCaptureVideoFrame={desk.captureVideoFrame}
             onRequestAudio={async () => {
               desk.pushToast('info', '抓取课程音频请在主窗口中进行');
               return false;
@@ -1197,6 +1237,8 @@ export function WorkbenchPage(): ReactElement {
             onSaveLessonNote={desk.saveLessonNote}
             onSaveLessonNoteToVault={desk.saveLessonNoteToVault}
             onListLessonNotes={desk.listLessonNotes}
+            onReadVaultNote={desk.readVaultNote}
+            onOpenVaultNote={openVaultNoteFromNotes}
             onOpenCourse={desk.openCourse}
             onRetryCardTranscribe={desk.retryCardTranscribe}
           />
@@ -1291,6 +1333,7 @@ export function WorkbenchPage(): ReactElement {
             surfaceMode="detached"
             onToast={desk.pushToast}
             onRevealPath={desk.revealPath}
+            onRegisterFlush={registerPracticeFlush}
           />
         </ModuleErrorBoundary>
       );
@@ -1538,7 +1581,10 @@ export function WorkbenchPage(): ReactElement {
                   surfaceMode="docked"
                   layoutOrientation={splitMode}
                   focusRequest={desk.focusRequest}
+                  pendingNoteInserts={desk.pendingNoteInserts}
+                  onConsumePendingNoteInsert={desk.consumePendingNoteInsert}
                   onStartSelection={desk.startSelection}
+                  onCaptureVideoFrame={desk.captureVideoFrame}
                   onRequestAudio={desk.requestAudioGrab}
                   onDraft={desk.setDraft}
                   onSaveNote={desk.saveNote}
@@ -1562,6 +1608,8 @@ export function WorkbenchPage(): ReactElement {
                   onSyncLessonNoteRefs={desk.syncLessonNoteRefs}
                   onSaveLessonNoteToVault={desk.saveLessonNoteToVault}
                   onListLessonNotes={desk.listLessonNotes}
+                  onReadVaultNote={desk.readVaultNote}
+                  onOpenVaultNote={openVaultNoteFromNotes}
                   onOpenCourse={desk.openCourse}
                   onNavigateTasks={() => setActiveModule('tasks')}
                   onRetryCardTranscribe={desk.retryCardTranscribe}
@@ -1598,7 +1646,10 @@ export function WorkbenchPage(): ReactElement {
                 cardsState={desk.cardsState}
                 surfaceMode="focused"
                 focusRequest={desk.focusRequest}
+                pendingNoteInserts={desk.pendingNoteInserts}
+                onConsumePendingNoteInsert={desk.consumePendingNoteInsert}
                 onStartSelection={desk.startSelection}
+                onCaptureVideoFrame={desk.captureVideoFrame}
                 onRequestAudio={desk.requestAudioGrab}
                 onDraft={desk.setDraft}
                 onSaveNote={desk.saveNote}
@@ -1622,6 +1673,8 @@ export function WorkbenchPage(): ReactElement {
                 onSyncLessonNoteRefs={desk.syncLessonNoteRefs}
                 onSaveLessonNoteToVault={desk.saveLessonNoteToVault}
                 onListLessonNotes={desk.listLessonNotes}
+                onReadVaultNote={desk.readVaultNote}
+                onOpenVaultNote={openVaultNoteFromNotes}
                 onOpenCourse={desk.openCourse}
                 onNavigateTasks={() => setActiveModule('tasks')}
                 onRetryCardTranscribe={desk.retryCardTranscribe}
@@ -1726,6 +1779,7 @@ export function WorkbenchPage(): ReactElement {
                 surfaceMode="focused"
                 onToast={desk.pushToast}
                 onRevealPath={desk.revealPath}
+                onRegisterFlush={registerPracticeFlush}
                 onDetachWindow={() => void desk.openModuleWindow('practice')}
               />
             </ModuleErrorBoundary>

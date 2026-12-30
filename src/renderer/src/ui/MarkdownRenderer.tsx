@@ -29,6 +29,8 @@ export interface RenderMarkdownOptions {
   resolveImageSrc?: (rawSrc: string) => string | null;
   onClickWikilink?: (target: string) => void;
   headingIdPrefix?: string;
+  /** Reuse a caller's already-parsed heading map for this exact source/prefix. */
+  markdownHeadingIds?: Map<number, string>;
   /** Strip leading YAML frontmatter (`---\n...\n---`) before rendering (Vault notes). */
   stripYamlFrontmatter?: boolean;
   /** Legacy click handler for `[m:ss]` course timestamp anchors. */
@@ -37,6 +39,8 @@ export interface RenderMarkdownOptions {
   onJumpCard?: (target: CardJumpTarget) => void;
   /** Optional CardSeek-compatible alias for `onJumpCard`. */
   onSeek?: (target: CardJumpTarget) => void;
+  /** Optional lightbox for read-only finished-note images without a timestamp. */
+  onPreviewImage?: (source: { src: string; alt: string }) => void;
   /** Optional card lookup for inline `studydesk-card:<id>` screenshot references. */
   cardsById?: Map<string, CardDto>;
   /** Current lesson URL used when a `data:image` anchor falls back to same-course seeking. */
@@ -47,8 +51,11 @@ export interface InlineRenderOptions {
   resolveImageSrc?: (rawSrc: string) => string | null;
   onClickWikilink?: (target: string) => void;
   headingIdPrefix?: string;
+  /** Caller-owned line→id map from the same AST/source version. */
+  markdownHeadingIds?: Map<number, string>;
   onJumpSeconds?: (seconds: number) => void;
   onJumpCard?: (target: CardJumpTarget) => void;
+  onPreviewImage?: (source: { src: string; alt: string }) => void;
   currentCourseUrl?: string;
   cardsById?: Map<string, CardDto>;
 }
@@ -210,6 +217,11 @@ export function resetMarkdownHeadingCache(): void {
 }
 
 function parseMarkdownHeadings(markdown: string, idPrefix: string): MarkdownHeading[] {
+  return parseMarkdownHeadingsFromRoot(parseNoteMarkdown(markdown), idPrefix);
+}
+
+/** Reuse an existing AST for the same source instead of re-parsing the whole note. */
+export function parseMarkdownHeadingsFromRoot(root: Root, idPrefix: string): MarkdownHeading[] {
   markdownHeadingCacheStats.parses += 1;
   const result: MarkdownHeading[] = [];
   const used = new Set<string>();
@@ -240,7 +252,7 @@ function parseMarkdownHeadings(markdown: string, idPrefix: string): MarkdownHead
     }
     if (node.children) node.children.forEach(visit);
   };
-  visit(parseNoteMarkdown(markdown));
+  visit(root);
   return result;
 }
 
@@ -360,27 +372,63 @@ function emitJump(options: {
 
 function renderTimeAnchors(text: string, raw: string, options: InlineRenderOptions): ReactNode[] {
   const parts: ReactNode[] = [];
-  const rawAnchors = [...raw.matchAll(/(\\*)\[(?:\d+:)?\d+:\d{2}\]/g)];
+  const rawAnchors = [...raw.matchAll(/(\\*)\[(?:t=)?(?:\d+:)?\d+:\d{2}\]/gi)];
+  const rawTBare = [...raw.matchAll(/(?<!\[)(\\*)t=(\d+):(\d{2})(?::(\d{2}))?\b/gi)];
   let rawIndex = 0;
+  let rawTIndex = 0;
   let offset = 0;
-  for (const match of text.matchAll(/\[(?:\d+:)?\d+:\d{2}\]/g)) {
-    const token = match[0];
-    const original = rawAnchors[rawIndex];
-    const hasSourceMarker = original?.[0].endsWith(token);
-    if (hasSourceMarker) rawIndex += 1;
-    const seconds =
-      hasSourceMarker && (original?.[1]?.length ?? 0) % 2 === 0
-        ? parseTimestampSeconds(token)
-        : null;
+  const patterns = [
+    { re: /\[(?:t=)?(?:\d+:)?\d+:\d{2}\]/gi, kind: 'bracket' as const },
+    { re: /(?<!\[)\bt=(\d+):(\d{2})(?::(\d{2}))?\b/gi, kind: 't' as const }
+  ];
+  const allMatches: Array<{
+    index: number;
+    token: string;
+    kind: 'bracket' | 't';
+    groups?: RegExpExecArray;
+  }> = [];
+  for (const pattern of patterns) {
+    for (const match of text.matchAll(pattern.re)) {
+      allMatches.push({
+        index: match.index ?? 0,
+        token: match[0],
+        kind: pattern.kind,
+        groups: pattern.kind === 't' ? (match as RegExpExecArray) : undefined
+      });
+    }
+  }
+  allMatches.sort((left, right) => left.index - right.index);
+  for (const match of allMatches) {
+    const token = match.token;
+    let seconds: number | null = null;
+    if (match.kind === 'bracket') {
+      const original = rawAnchors[rawIndex];
+      const hasSourceMarker = original?.[0].endsWith(token);
+      if (hasSourceMarker) rawIndex += 1;
+      const inner = token.slice(1, -1).replace(/^t=/i, '');
+      seconds =
+        hasSourceMarker && (original?.[1]?.length ?? 0) % 2 === 0
+          ? parseTimestampSeconds(inner)
+          : null;
+    } else {
+      const original = rawTBare[rawTIndex];
+      const hasSourceMarker = original?.[0].endsWith(token);
+      if (hasSourceMarker) rawTIndex += 1;
+      if (hasSourceMarker && (original?.[1]?.length ?? 0) % 2 === 0) {
+        seconds = parseTimestampSeconds(token.slice(2));
+      }
+    }
     if (seconds === null) continue;
-    parts.push(text.slice(offset, match.index));
-    offset = match.index + token.length;
+    const index = match.index;
+    if (index < offset) continue;
+    parts.push(text.slice(offset, index));
+    offset = index + token.length;
     const label = formatAnchor(seconds) + ' ↗';
     const { onJumpCard, onJumpSeconds, currentCourseUrl } = options;
     parts.push(
       onJumpCard || onJumpSeconds ? (
         <button
-          key={match.index}
+          key={index}
           type="button"
           className="md-time-anchor"
           data-anchor-seconds={seconds}
@@ -397,7 +445,7 @@ function renderTimeAnchors(text: string, raw: string, options: InlineRenderOptio
           {label}
         </button>
       ) : (
-        <span key={match.index} className="md-time-anchor is-static">
+        <span key={index} className="md-time-anchor is-static">
           {label}
         </span>
       )
@@ -412,7 +460,7 @@ function renderImageBlock(
   key: string,
   options: RenderMarkdownOptions
 ): ReactElement {
-  const { cardsById, onJumpCard, onJumpSeconds, currentCourseUrl } = options;
+  const { cardsById, onJumpCard, onJumpSeconds, currentCourseUrl, onPreviewImage } = options;
   const alt = image.alt;
   const src = image.src;
   if (src.startsWith('studydesk-card:')) {
@@ -485,6 +533,16 @@ function renderImageBlock(
             onClick={() => emitJump({ onJumpCard, onJumpSeconds, target })}
             title={`点击跳回视频 ${formatAnchor(target.seconds)}`}
             data-testid="md-inline-data-image-btn"
+          >
+            <img src={displaySrc} alt={alt || '附图'} draggable={false} />
+          </button>
+        ) : onPreviewImage ? (
+          <button
+            type="button"
+            className="md-inline-figure-btn"
+            onClick={() => onPreviewImage({ src: displaySrc, alt: alt || '附图' })}
+            title="点击放大预览"
+            data-testid="md-inline-figure-preview"
           >
             <img src={displaySrc} alt={alt || '附图'} draggable={false} />
           </button>
@@ -572,9 +630,10 @@ export function createNoteMarkdownRenderer(
   const jumpOptions = { ...options, onJumpCard: options.onJumpCard ?? options.onSeek };
   const definitions = markdownDefinitions(root);
   const headingIds =
-    options.headingIdPrefix !== undefined
+    options.markdownHeadingIds ??
+    (options.headingIdPrefix !== undefined
       ? markdownHeadingLineMap(source, options.headingIdPrefix)
-      : null;
+      : null);
   const raw = (node: RootContent): string =>
     source.slice(node.position?.start.offset, node.position?.end.offset);
 
@@ -704,6 +763,23 @@ export function createNoteMarkdownRenderer(
             currentCourseUrl: jumpOptions.currentCourseUrl
           });
           if (!target || insideLink || !(jumpOptions.onJumpCard || jumpOptions.onJumpSeconds)) {
+            if (!insideLink && jumpOptions.onPreviewImage) {
+              return (
+                <button
+                  key={index}
+                  type="button"
+                  className="md-inline-image"
+                  title="点击放大预览"
+                  data-testid="md-inline-image-preview"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    jumpOptions.onPreviewImage?.({ src, alt: image.alt });
+                  }}
+                >
+                  {img}
+                </button>
+              );
+            }
             return (
               <span key={index} className="md-inline-image">
                 {img}

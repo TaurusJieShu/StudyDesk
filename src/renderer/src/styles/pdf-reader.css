@@ -638,17 +638,23 @@ section.pdf-module {
   padding: 2px 0;
 }
 
+/* Border lives on the outer box; the image + selection overlay share one
+   borderless content rect so high-zoom normalized coordinates stay aligned. */
 .pdf-module .pdf-page-frame {
   position: relative;
-  display: inline-block;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  width: fit-content;
   flex-shrink: 0;
   max-width: 100%;
-  border: 1px solid var(--color-border);
   border-radius: var(--pdf-radius-lg);
   background: var(--color-surface);
   box-shadow: var(--shadow-md);
   overflow: hidden;
   user-select: none;
+  outline: 1px solid var(--color-border);
+  outline-offset: 0;
 }
 
 .pdf-module .pdf-page-frame.is-fit-page img {
@@ -660,10 +666,42 @@ section.pdf-module {
   cursor: crosshair;
 }
 
+.pdf-module .pdf-page-frame.is-custom {
+  max-width: none;
+}
+
 .pdf-module .pdf-page-frame img {
   display: block;
-  max-width: 100%;
+  width: 100%;
+  max-width: none;
   height: auto;
+}
+
+/* Keep the image and the selection overlay in the same borderless content box. */
+.pdf-module .pdf-page-frame.is-custom img {
+  width: 100%;
+  max-width: none;
+}
+
+.pdf-module .pdf-crop-unavailable-note {
+  position: absolute;
+  inset: auto 8px 8px 8px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--color-accent-warm-border);
+  border-radius: var(--pdf-radius-md);
+  background: var(--color-accent-warm-soft);
+  color: var(--color-accent-warm);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  pointer-events: auto;
+}
+
+.pdf-module .pdf-crop-unavailable-note-muted {
+  color: var(--color-text-muted);
 }
 
 .pdf-module .pdf-crop-box {
@@ -745,6 +783,19 @@ section.pdf-module {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.pdf-module .pdf-text-empty-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--pdf-radius-lg);
+  background: var(--color-surface-subtle);
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
 }
 
 .pdf-module .pdf-fallback-card {

@@ -87,6 +87,8 @@ const PENDING_STATUSES: ReadonlySet<DistillTaskStatus> = new Set([
 
 const SERIES_TAG_PATTERN =
   /【([^】]{1,48})】|［([^］]{1,48})］|「([^」]{1,48})」|\[([^\]]{1,48})\]/g;
+const TRAILING_SERIES_TAG_PATTERN =
+  /【([^】]{1,48})】[\s。，、；：！？.!?,;:…—–\-~～·•]*$/;
 
 export function distillQueueStatusBucket(status: DistillTaskStatus): DistillQueueStatusBucket {
   return status === 'queued' ? 'preparing' : status;
@@ -112,14 +114,23 @@ function normalizeIdentity(value: string): string {
 }
 
 /**
- * Extracts a bracketed series/course tag from anywhere in a task title
- * (leading, middle, or trailing), e.g. `04 数据操作 + 数据预处理【动手学深度学习v2】`.
- * Chinese brackets (`【】` / `［］` / `「」`) win over ASCII `[]` when both exist,
- * and longer tags win within the same bracket class to avoid episode markers.
+ * Extracts a bracketed series/course tag from a task title.
+ * A trailing non-empty `【系列名】` (ignoring trailing spaces/punctuation) wins
+ * so multi-tag titles like `【直播精华】01【数学】` split by their series suffix.
+ * When no trailing `【...】` tag is present, falls back to Chinese brackets
+ * (`【】` / `［］` / `「」`) over ASCII `[]`, then longest, then earliest.
  */
 export function extractDistillSeriesTag(title: string): ExtractedSeriesTag | null {
   const source = title ?? '';
   if (!source) return null;
+  const trailing = TRAILING_SERIES_TAG_PATTERN.exec(source);
+  if (trailing) {
+    const rawContent = trailing[1] ?? '';
+    const normalized = normalizeIdentity(rawContent);
+    if (normalized) {
+      return { key: normalized, label: `【${rawContent}】` };
+    }
+  }
   SERIES_TAG_PATTERN.lastIndex = 0;
   let best: {
     priority: number;

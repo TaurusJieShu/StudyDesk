@@ -1535,7 +1535,8 @@ describe('system actions and safety regressions', () => {
     expect(await ws.trash({ relPath: 'notes/keep.md' })).toEqual({
       ok: true,
       relPath: 'notes/keep.md',
-      trashed: true
+      trashed: true,
+      isDirectory: false
     });
     expect(trashSpy).toHaveBeenCalledWith(path.join(realRoot, 'notes/keep.md'));
     expect(fs.existsSync(path.join(root, 'notes/keep.md'))).toBe(false);

@@ -31,7 +31,7 @@ import { EditPenIcon } from './Icons';
 import {
   buildStudyDeskCardJumpTarget,
   createNoteMarkdownRenderer,
-  extractMarkdownHeadings,
+  parseMarkdownHeadingsFromRoot,
   parseMarkdownImageLine,
   parseTimestampFromText,
   renderInlineMarkdown,
@@ -40,6 +40,17 @@ import {
 } from './MarkdownRenderer';
 import { parseNoteMarkdown, resolveSafeMarkdownImage } from './markdownSyntax';
 import '../styles/live-markdown.css';
+
+type DocumentLike = {
+  caretPositionFromPoint?: (
+    x: number,
+    y: number
+  ) => { offsetNode?: Node | null; offset?: number | null } | null;
+  caretRangeFromPoint?: (
+    x: number,
+    y: number
+  ) => { startContainer?: Node | null; startOffset?: number | null } | null;
+};
 
 export const INLINE_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
 export const INLINE_IMAGE_MIME_TYPES = [
@@ -132,6 +143,7 @@ export interface LiveMarkdownEditorProps {
   resolveImageSrc?: (rawSrc: string) => string | null;
   onClickWikilink?: (target: string) => void;
   onCompositionStateChange?: (composing: boolean) => void;
+  onBlur?: () => void;
   headingIdPrefix?: string;
   ariaLabelPrefix?: string;
   testIdPrefix?: string;
@@ -160,7 +172,77 @@ const LIST_LINE_RE = /^(\s*)([-*+]|\d+[.)])\s+/;
 const MANUAL_CAPTURE_SOURCE_RE = /(manual|crop|selection|viewport|full-page)/;
 const NON_MANUAL_CAPTURE_SOURCE_RE = /(auto|distill|extension|chrome|heartbeat|interval|scene)/;
 
+const LIVE_DOCUMENT_CACHE_LIMIT = 4;
+const liveDocumentCache = new Map<string, Root>();
+const LIVE_SINGLE_LINE_CACHE_LIMIT = 2000;
+const liveSingleLineCache = new Map<string, LiveMarkdownBlock>();
+
+export function parseLiveMarkdownDocument(markdown: string): Root {
+  const cached = liveDocumentCache.get(markdown);
+  if (cached) {
+    liveDocumentCache.delete(markdown);
+    liveDocumentCache.set(markdown, cached);
+    return cached;
+  }
+  const parsed = parseNoteMarkdown(markdown);
+  liveDocumentCache.set(markdown, parsed);
+  while (liveDocumentCache.size > LIVE_DOCUMENT_CACHE_LIMIT) {
+    const oldest = liveDocumentCache.keys().next();
+    if (oldest.done) break;
+    liveDocumentCache.delete(oldest.value);
+  }
+  return parsed;
+}
+
+export function getLiveMarkdownDocumentCacheSize(): number {
+  return liveDocumentCache.size;
+}
+
+export function resetLiveMarkdownDocumentCache(): void {
+  liveDocumentCache.clear();
+  liveSingleLineCache.clear();
+}
+
+export function reuseLiveMarkdownBlocks(
+  previous: readonly LiveMarkdownBlock[],
+  next: readonly LiveMarkdownBlock[]
+): LiveMarkdownBlock[] {
+  if (previous.length === 0) return [...next];
+  const previousByKey = new Map(
+    previous.map((block) => [
+      `${block.startLine}:${block.endLine}:${block.kind}:${block.raw}`,
+      block
+    ])
+  );
+  return next.map((block) => {
+    const key = `${block.startLine}:${block.endLine}:${block.kind}:${block.raw}`;
+    const reused = previousByKey.get(key);
+    if (!reused) return block;
+    // Rich nodes carry absolute mdast offsets; always keep the freshly parsed node.
+    if (block.node || reused.node) return block;
+    if (!block.node && !reused.node) return reused;
+    return block;
+  });
+}
+
 function parseSingleLineBlock(line: string, index: number): LiveMarkdownBlock {
+  const cached = liveSingleLineCache.get(line);
+  if (cached) {
+    liveSingleLineCache.delete(line);
+    liveSingleLineCache.set(line, cached);
+    return { ...cached, startLine: index, endLine: index };
+  }
+  const parsed = parseSingleLineBlockUncached(line, index);
+  liveSingleLineCache.set(line, parsed);
+  while (liveSingleLineCache.size > LIVE_SINGLE_LINE_CACHE_LIMIT) {
+    const oldest = liveSingleLineCache.keys().next();
+    if (oldest.done) break;
+    liveSingleLineCache.delete(oldest.value);
+  }
+  return parsed;
+}
+
+function parseSingleLineBlockUncached(line: string, index: number): LiveMarkdownBlock {
   const clean = line.replace(/\r$/, '');
   const trimmed = clean.trim();
   if (!trimmed) {
@@ -275,7 +357,8 @@ function hasRichBlock(node: RootContent): boolean {
 /** Keep source ranges for the existing line editor and the shared multi-line previews. */
 export function parseLiveMarkdownBlocks(markdown: string, document?: Root): LiveMarkdownBlock[] {
   const lines = markdown.split('\n');
-  const root = document ?? (/\||\$\$/.test(markdown) ? parseNoteMarkdown(markdown) : undefined);
+  const root =
+    document ?? (/\||\$\$/.test(markdown) ? parseLiveMarkdownDocument(markdown) : undefined);
   const richBlocks = new Map<number, LiveMarkdownBlock>();
   for (const node of root?.children ?? []) {
     if (!node.position || !hasRichBlock(node)) continue;
@@ -526,6 +609,380 @@ function blockStartDocOffset(markdown: string, startLine: number): number {
   return lines.join('\n').length + 1;
 }
 
+/**
+ * Translate a clicked rich/Live block into a document line/column. Prefer an
+ * exact DOM caret range; otherwise fall back to the source line containing the
+ * click, not the block's trailing line/content.
+ */
+export function resolveBlockClickPosition(params: {
+  block: Pick<LiveMarkdownBlock, 'startLine' | 'endLine' | 'raw' | 'kind'>;
+  clickY?: number;
+  blockTop?: number;
+  lineHeight?: number;
+  lineOffsets?: number[];
+  caretOffset?: number | null;
+  tableCellLine?: number | null;
+  tableCellColumn?: number | null;
+  tableCellCaretOffset?: number | null;
+}): { line: number; column: number } {
+  const {
+    block,
+    clickY,
+    blockTop,
+    lineHeight,
+    lineOffsets,
+    caretOffset,
+    tableCellLine,
+    tableCellColumn,
+    tableCellCaretOffset
+  } = params;
+  const lines = block.raw.split('\n');
+  const hasClosingFence =
+    block.kind === 'code' &&
+    lines.length >= 2 &&
+    /^\s*(?:```|~~~)/.test(lines[lines.length - 1] ?? '');
+  const codeBodyStart = block.kind === 'code' && lines.length > 1 ? 1 : 0;
+  const codeBodyEnd =
+    block.kind === 'code' && hasClosingFence
+      ? lines.length - 2
+      : lines.length - 1;
+  const codeBodyStartOffset =
+    block.kind === 'code' && lines.length > 1 ? (lines[0]?.length ?? 0) + 1 : 0;
+  const rawCodeBodyEndOffset =
+    block.kind === 'code' && hasClosingFence
+      ? block.raw.length - (lines[lines.length - 1]?.length ?? 0) - 1
+      : block.raw.length;
+  const codeBodyEndOffset =
+    rawCodeBodyEndOffset < codeBodyStartOffset ? codeBodyStartOffset : rawCodeBodyEndOffset;
+  const clampLine = (relative: number): number => {
+    if (block.kind === 'code') {
+      if (codeBodyEnd < codeBodyStart) return block.startLine;
+      return block.startLine + Math.max(codeBodyStart, Math.min(codeBodyEnd, relative));
+    }
+    return block.startLine + Math.max(0, Math.min(lines.length - 1, relative));
+  };
+  if (tableCellLine !== null && tableCellLine !== undefined) {
+    const relative = Math.max(0, Math.min(lines.length - 1, tableCellLine - block.startLine));
+    const lineText = lines[relative] ?? '';
+    const baseColumn = tableCellSourceColumn(lineText, tableCellColumn ?? 0);
+    if (typeof tableCellCaretOffset === 'number' && Number.isFinite(tableCellCaretOffset)) {
+      const bounds = tableCellSourceBounds(lineText, tableCellColumn ?? 0);
+      const rawCellText = bounds ? lineText.slice(bounds.contentStart, bounds.contentEnd) : '';
+      const mapped = mapInlineVisibleOffsetToRaw(
+        rawCellText,
+        Math.max(0, Math.floor(tableCellCaretOffset))
+      );
+      return {
+        line: block.startLine + relative,
+        column: baseColumn + mapped
+      };
+    }
+    return {
+      line: block.startLine + relative,
+      column: baseColumn
+    };
+  }
+  if (typeof caretOffset === 'number' && Number.isFinite(caretOffset)) {
+    if (block.kind === 'code') {
+      if (codeBodyEnd < codeBodyStart || rawCodeBodyEndOffset < codeBodyStartOffset) {
+        return { line: block.startLine, column: 0 };
+      }
+      const offset = Math.max(
+        codeBodyStartOffset,
+        Math.min(codeBodyEndOffset, Math.floor(caretOffset))
+      );
+      const within = docOffsetToLineColumn(block.raw, offset);
+      return { line: block.startLine + within.line, column: within.column };
+    }
+    const offset = Math.max(0, Math.min(block.raw.length, Math.floor(caretOffset)));
+    const within = docOffsetToLineColumn(block.raw, offset);
+    return {
+      line: block.startLine + within.line,
+      column: within.column
+    };
+  }
+  if (
+    typeof clickY === 'number' &&
+    typeof blockTop === 'number' &&
+    typeof lineHeight === 'number' &&
+    lineHeight > 0
+  ) {
+    const relative = Math.max(0, Math.floor((clickY - blockTop) / lineHeight));
+    const line = clampLine(relative);
+    const widths = lineOffsets ?? [];
+    const relativeClamped = line - block.startLine;
+    const column = widths.length
+      ? Math.max(0, Math.min(lines[relativeClamped]?.length ?? 0, widths[relativeClamped] ?? 0))
+      : 0;
+    return { line, column };
+  }
+  return {
+    line: block.startLine,
+    column: 0
+  };
+}
+
+/** Convert a DOM caret inside a rendered rich block into a block-relative offset. */
+export function resolveDomCaretOffset(input: {
+  node: Node | null | undefined;
+  offset?: number | null;
+  container: Node | null | undefined;
+  fallback?: number | null;
+}): number | null {
+  const { node, container } = input;
+  const offset = input.offset ?? 0;
+  if (!node || !container || typeof document === 'undefined' || typeof Range === 'undefined')
+    return input.fallback ?? null;
+  try {
+    if (!container.contains(node)) return input.fallback ?? null;
+    const range = document.createRange();
+    range.selectNodeContents(container);
+    range.setEnd(node, Math.max(0, offset));
+    return range.toString().length;
+  } catch {
+    return input.fallback ?? null;
+  }
+}
+
+/** Resolve a DOM click point into a caret inside the rendered block. */
+export function resolveDomClickCaretOffset(input: {
+  block: Node | null;
+  x?: number | null;
+  y?: number | null;
+  caretPositionFromPoint?: (x: number, y: number) => {
+    offsetNode?: Node | null;
+    offset?: number | null;
+  } | null;
+  caretRangeFromPoint?: (x: number, y: number) => {
+    startContainer?: Node | null;
+    startOffset?: number | null;
+  } | null;
+}): number | null {
+  const { block } = input;
+  if (!block || typeof input.x !== 'number' || typeof input.y !== 'number') return null;
+  try {
+    const position = input.caretPositionFromPoint?.(input.x, input.y);
+    if (position?.offsetNode) {
+      return resolveDomCaretOffset({
+        node: position.offsetNode,
+        offset: position.offset,
+        container: block
+      });
+    }
+    const range = input.caretRangeFromPoint?.(input.x, input.y);
+    if (range?.startContainer) {
+      return resolveDomCaretOffset({
+        node: range.startContainer,
+        offset: range.startOffset,
+        container: block
+      });
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function headingSourcePrefixLength(rawLine: string): number {
+  const clean = rawLine.replace(/\r$/, '');
+  const match = /^(#{1,6}(?:[ \t]+|$))/.exec(clean);
+  return match ? (match[1]?.length ?? 0) : 0;
+}
+
+export function codeBlockBodyStartOffset(rawBlock: string): number {
+  const newlineIndex = rawBlock.indexOf('\n');
+  return newlineIndex >= 0 ? newlineIndex + 1 : 0;
+}
+
+/**
+ * Maps a visible character offset inside rendered inline Markdown text back to
+ * the corresponding character offset in the raw Markdown source segment.
+ */
+export function mapInlineVisibleOffsetToRaw(source: string, visibleOffset: number): number {
+  const target = Math.max(0, Math.floor(visibleOffset));
+  if (target === 0 || !source) return 0;
+  let rawIndex = 0;
+  let visible = 0;
+  const finish = (): number => Math.min(source.length, rawIndex);
+
+  while (rawIndex < source.length && visible < target) {
+    const ch = source[rawIndex] ?? '';
+    // Backslash escape: skip the backslash and consume the escaped character.
+    if (ch === '\\' && rawIndex + 1 < source.length) {
+      rawIndex += 2;
+      visible += 1;
+      continue;
+    }
+    // Inline code span: skip matching opening/closing backticks.
+    if (ch === '`') {
+      let tickLen = 1;
+      while (source[rawIndex + tickLen] === '`') tickLen += 1;
+      const closeIndex = source.indexOf('`'.repeat(tickLen), rawIndex + tickLen);
+      if (closeIndex >= 0) {
+        const innerStart = rawIndex + tickLen;
+        const innerLen = closeIndex - innerStart;
+        const remaining = target - visible;
+        if (remaining <= innerLen) return innerStart + remaining;
+        visible += innerLen;
+        rawIndex = closeIndex + tickLen;
+        continue;
+      }
+    }
+    // Markdown link [label](url): count only the visible label text.
+    if (ch === '[') {
+      const labelClose = source.indexOf('](', rawIndex + 1);
+      if (labelClose >= 0) {
+        const urlClose = source.indexOf(')', labelClose + 2);
+        if (urlClose >= 0) {
+          const innerSource = source.slice(rawIndex + 1, labelClose);
+          const innerVisible = mapInlineVisibleLength(innerSource);
+          if (target <= visible + innerVisible) {
+            return rawIndex + 1 + mapInlineVisibleOffsetToRaw(innerSource, target - visible);
+          }
+          visible += innerVisible;
+          rawIndex = urlClose + 1;
+          continue;
+        }
+      }
+    }
+    // Paired inline emphasis / strikethrough markers: **, __, ~~, *, _.
+    const doubleMarker = source.slice(rawIndex, rawIndex + 2);
+    if (doubleMarker === '**' || doubleMarker === '__' || doubleMarker === '~~') {
+      const closeIndex = source.indexOf(doubleMarker, rawIndex + 2);
+      if (closeIndex > rawIndex + 2) {
+        const innerSource = source.slice(rawIndex + 2, closeIndex);
+        const innerVisible = mapInlineVisibleLength(innerSource);
+        if (target <= visible + innerVisible) {
+          return rawIndex + 2 + mapInlineVisibleOffsetToRaw(innerSource, target - visible);
+        }
+        visible += innerVisible;
+        rawIndex = closeIndex + 2;
+        continue;
+      }
+    }
+    if (ch === '*' || ch === '_') {
+      const closeIndex = source.indexOf(ch, rawIndex + 1);
+      if (closeIndex > rawIndex + 1) {
+        const innerSource = source.slice(rawIndex + 1, closeIndex);
+        const innerVisible = mapInlineVisibleLength(innerSource);
+        if (target <= visible + innerVisible) {
+          return rawIndex + 1 + mapInlineVisibleOffsetToRaw(innerSource, target - visible);
+        }
+        visible += innerVisible;
+        rawIndex = closeIndex + 1;
+        continue;
+      }
+    }
+    rawIndex += 1;
+    visible += 1;
+  }
+  return finish();
+}
+
+function mapInlineVisibleLength(source: string): number {
+  let rawIndex = 0;
+  let visible = 0;
+  while (rawIndex < source.length) {
+    const ch = source[rawIndex] ?? '';
+    if (ch === '\\' && rawIndex + 1 < source.length) {
+      rawIndex += 2;
+      visible += 1;
+      continue;
+    }
+    if (ch === '`') {
+      let tickLen = 1;
+      while (source[rawIndex + tickLen] === '`') tickLen += 1;
+      const closeIndex = source.indexOf('`'.repeat(tickLen), rawIndex + tickLen);
+      if (closeIndex >= 0) {
+        visible += closeIndex - (rawIndex + tickLen);
+        rawIndex = closeIndex + tickLen;
+        continue;
+      }
+    }
+    if (ch === '[') {
+      const labelClose = source.indexOf('](', rawIndex + 1);
+      if (labelClose >= 0) {
+        const urlClose = source.indexOf(')', labelClose + 2);
+        if (urlClose >= 0) {
+          visible += mapInlineVisibleLength(source.slice(rawIndex + 1, labelClose));
+          rawIndex = urlClose + 1;
+          continue;
+        }
+      }
+    }
+    const doubleMarker = source.slice(rawIndex, rawIndex + 2);
+    if (doubleMarker === '**' || doubleMarker === '__' || doubleMarker === '~~') {
+      const closeIndex = source.indexOf(doubleMarker, rawIndex + 2);
+      if (closeIndex > rawIndex + 2) {
+        visible += mapInlineVisibleLength(source.slice(rawIndex + 2, closeIndex));
+        rawIndex = closeIndex + 2;
+        continue;
+      }
+    }
+    if (ch === '*' || ch === '_') {
+      const closeIndex = source.indexOf(ch, rawIndex + 1);
+      if (closeIndex > rawIndex + 1) {
+        visible += mapInlineVisibleLength(source.slice(rawIndex + 1, closeIndex));
+        rawIndex = closeIndex + 1;
+        continue;
+      }
+    }
+    rawIndex += 1;
+    visible += 1;
+  }
+  return visible;
+}
+
+export function tableCellSourceBounds(
+  line: string,
+  cellIndex: number
+): { start: number; end: number; contentStart: number; contentEnd: number } | null {
+  const cells: Array<{ start: number; end: number }> = [];
+  let start = 0;
+  let escaped = false;
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (char === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (char !== '|') continue;
+    if (start === 0 && index === 0) {
+      start = 1;
+      continue;
+    }
+    cells.push({ start, end: index });
+    start = index + 1;
+  }
+  if (start < line.length) cells.push({ start, end: line.length });
+  const cell = cells[Math.max(0, Math.min(cells.length - 1, cellIndex))];
+  if (!cell) return null;
+  let contentStart = cell.start;
+  while (
+    contentStart < cell.end &&
+    (line[contentStart] === ' ' || line[contentStart] === '\t')
+  ) {
+    contentStart += 1;
+  }
+  let contentEnd = cell.end;
+  while (
+    contentEnd > contentStart &&
+    (line[contentEnd - 1] === ' ' || line[contentEnd - 1] === '\t')
+  ) {
+    contentEnd -= 1;
+  }
+  return { start: cell.start, end: cell.end, contentStart, contentEnd };
+}
+
+/** Map a table cell index to the source column at the start of that cell's text. */
+export function tableCellSourceColumn(line: string, cellIndex: number): number {
+  const bounds = tableCellSourceBounds(line, cellIndex);
+  return bounds ? bounds.contentStart : 0;
+}
 export function navigateBlockCaret(params: {
   blocks: LiveMarkdownBlock[];
   activeLine: number;
@@ -787,6 +1244,7 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
       resolveImageSrc,
       onClickWikilink,
       onCompositionStateChange,
+      onBlur,
       headingIdPrefix,
       currentTimeSeconds = 0,
       getCurrentTimeSeconds,
@@ -844,36 +1302,69 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
       id: number;
     } | null>(null);
     const caretRequestIdRef = useRef(0);
+    const previousBlocksRef = useRef<LiveMarkdownBlock[]>([]);
     valueRef.current = value;
     activeLineRef.current = activeLine;
     draftRef.current = draft;
 
-    const markdownDocument = useMemo(() => parseNoteMarkdown(value), [value]);
-    const blocks = useMemo(
-      () => parseLiveMarkdownBlocks(value, markdownDocument),
-      [value, markdownDocument]
+    const markdownDocument = useMemo(
+      () => (sourceMode ? null : parseLiveMarkdownDocument(value)),
+      [value, sourceMode]
     );
-    const isDocumentBlank = blocks.every((block) => block.kind === 'empty');
+    const headingLineIds = useMemo(
+      () =>
+        headingIdPrefix !== undefined && !sourceMode && markdownDocument
+          ? new Map(
+              parseMarkdownHeadingsFromRoot(markdownDocument, headingIdPrefix).map((heading) => [
+                heading.line,
+                heading.id
+              ])
+            )
+          : null,
+      [markdownDocument, headingIdPrefix, sourceMode]
+    );
+    const parsedBlocks = useMemo(
+      () => (sourceMode ? [] : parseLiveMarkdownBlocks(value, markdownDocument ?? undefined)),
+      [value, markdownDocument, sourceMode]
+    );
+    const blocksRef = useRef<LiveMarkdownBlock[]>([]);
+    blocksRef.current = parsedBlocks;
+    const blocks = useMemo(() => {
+      const next = reuseLiveMarkdownBlocks(previousBlocksRef.current, parsedBlocks);
+      previousBlocksRef.current = next;
+      return next;
+    }, [parsedBlocks]);
+    const isDocumentBlank = sourceMode
+      ? value.trim().length === 0
+      : blocks.every((block) => block.kind === 'empty');
     const activeBlockIndex =
       activeLine === null
         ? -1
         : blocks.findIndex((block) => activeLine >= block.startLine && activeLine <= block.endLine);
     const activeBlock = activeBlockIndex >= 0 ? (blocks[activeBlockIndex] ?? null) : null;
 
+    const resolveImageSrcRef = useRef(resolveImageSrc);
+    resolveImageSrcRef.current = resolveImageSrc;
+    const onClickWikilinkRef = useRef(onClickWikilink);
+    onClickWikilinkRef.current = onClickWikilink;
     const inlineOptions = useMemo<InlineRenderOptions>(
       () => ({
         onJumpCard: onSeek ? (target: CardJumpTarget) => onSeek(target) : undefined,
         currentCourseUrl,
         cardsById,
-        resolveImageSrc,
-        onClickWikilink,
-        headingIdPrefix
+        resolveImageSrc: (src: string) => resolveImageSrcRef.current?.(src) ?? null,
+        onClickWikilink: (target: string) => onClickWikilinkRef.current?.(target),
+        headingIdPrefix,
+        ...(headingLineIds ? { markdownHeadingIds: headingLineIds } : {})
       }),
-      [onSeek, currentCourseUrl, cardsById, resolveImageSrc, onClickWikilink, headingIdPrefix]
+      [onSeek, currentCourseUrl, cardsById, headingIdPrefix, headingLineIds]
     );
     const markdownRenderer = useMemo(
-      () => createNoteMarkdownRenderer(value, markdownDocument, inlineOptions),
-      [value, markdownDocument, inlineOptions]
+      () =>
+        sourceMode || !markdownDocument
+          ? null
+          : createNoteMarkdownRenderer(value, markdownDocument, inlineOptions),
+      [value, markdownDocument, inlineOptions, sourceMode]
     );
 
     const captureCurrentSnapshot = useCallback(
@@ -1223,8 +1714,7 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
         const line = activeLineRef.current;
         if (line === null) return;
         const baseMarkdown = valueRef.current;
-        const baseBlocks = parseLiveMarkdownBlocks(baseMarkdown);
-        const block = findBlockContaining(baseBlocks, line);
+        const block = findBlockContaining(blocksRef.current, line);
         if (!block) return;
         const nextMarkdown = replaceBlockRange(baseMarkdown, block, nextDraft.split('\n'));
         draftRef.current = nextDraft;
@@ -1471,6 +1961,7 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
       setActiveLine(null);
       setDraft('');
       draftRef.current = '';
+      onBlur?.();
     };
 
     const handleSourceBlur = (): void => {
@@ -1500,9 +1991,7 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
     }, []);
 
     const insertCurrentTimestampAtCaret = useCallback((): void => {
-      const resolvedSeconds = getCurrentTimeSeconds
-        ? getCurrentTimeSeconds()
-        : currentTimeSeconds;
+      const resolvedSeconds = getCurrentTimeSeconds ? getCurrentTimeSeconds() : currentTimeSeconds;
       const snippet = `[${formatAnchor(resolvedSeconds)}] `;
       if (sourceMode) {
         const base = valueRef.current;
@@ -1547,7 +2036,14 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
       const targetLine = block.startLine + beforeLines.length - 1;
       const column = (beforeLines[beforeLines.length - 1] ?? '').length;
       applyStructuralEdit(nextMarkdown, targetLine, column);
-    }, [currentTimeSeconds, getCurrentTimeSeconds, sourceMode, emitMarkdown, applyStructuralEdit, readSourceSelection]);
+    }, [
+      currentTimeSeconds,
+      getCurrentTimeSeconds,
+      sourceMode,
+      emitMarkdown,
+      applyStructuralEdit,
+      readSourceSelection
+    ]);
 
     const resolveCurrentNoteBindings = useCallback((): EffectiveNoteEditorBindings => {
       const map =
@@ -1926,27 +2422,22 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
         if (!options?.blockLevel) insertion = insertion.replace(/\n/g, ' ');
         const nextDraft = `${before}${prefix}${insertion}${suffix}${after}`;
         const nextMarkdown = replaceBlockRange(base, block, nextDraft.split('\n'));
-        const isStandaloneImageSnippet = /^\s*!\[[^\]]*\]\([^)]+\)\s*$/.test(snippet);
+        const isStandaloneImageSnippet = snippet
+          .split('\n')
+          .every((item) => !item.trim() || /^\s*!\[[^\]]*\]\([^)]+\)\s*$/.test(item));
         const trimmedCurrentDraft = currentDraft.trim();
-        if (isStandaloneImageSnippet && trimmedCurrentDraft.length === 0 && options?.blockLevel) {
+        if (isStandaloneImageSnippet && options?.blockLevel) {
           pushHistoryBefore(captureCurrentSnapshot(), 'structural');
-          const afterLine = block.endLine + 1;
+          const afterLine = block.endLine + (trimmedCurrentDraft.length === 0 ? 1 : 2);
           emitMarkdown(nextMarkdown, options);
           activeLineRef.current = null;
           setActiveLine(null);
           setDraft('');
           draftRef.current = '';
+          const safeAfterLine = Math.min(afterLine, Math.max(0, nextMarkdown.split('\n').length - 1));
           lastDocSelectionRef.current = {
-            start: lineColumnToDocOffset(
-              nextMarkdown,
-              Math.min(afterLine, nextMarkdown.split('\n').length - 1),
-              0
-            ),
-            end: lineColumnToDocOffset(
-              nextMarkdown,
-              Math.min(afterLine, nextMarkdown.split('\n').length - 1),
-              0
-            )
+            start: lineColumnToDocOffset(nextMarkdown, safeAfterLine, 0),
+            end: lineColumnToDocOffset(nextMarkdown, safeAfterLine, 0)
           };
           return true;
         }
@@ -2020,6 +2511,12 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
       }
       const currentBlocks = parseLiveMarkdownBlocks(valueRef.current);
       const lastBlock = currentBlocks[currentBlocks.length - 1];
+      if (lastBlock && lastBlock.kind === 'image') {
+        // Keep freshly inserted standalone images visually rendered instead of
+        // immediately reopening them as raw Markdown source text.
+        editorRef.current?.focus?.();
+        return;
+      }
       if (lastBlock) {
         const lastLines = lastBlock.raw.split('\n');
         activateBlock(lastBlock, lastBlock.endLine, (lastLines[lastLines.length - 1] ?? '').length);
@@ -2103,6 +2600,151 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
       const nextMarkdown = `${base}\n`;
       const newLineIndex = base.split('\n').length;
       applyStructuralEdit(nextMarkdown, newLineIndex, 0);
+    };
+
+    const activateRenderedBlock = (
+      event: ReactMouseEvent<HTMLElement> | undefined,
+      block: LiveMarkdownBlock
+    ): void => {
+      if (readOnly || composingRef.current) return;
+      if (typeof window !== 'undefined' && typeof window.getSelection === 'function') {
+        const selection = window.getSelection();
+        if (selection && !selection.isCollapsed) return;
+      }
+      type ClickTarget = EventTarget & {
+        closest?: (selector: string) => ClickTarget | null;
+        innerText?: string;
+        dataset?: DOMStringMap;
+        getBoundingClientRect?: () => { top: number };
+      };
+      const target = event?.target as ClickTarget | null | undefined;
+      const closest = (selector: string): ClickTarget | null =>
+        target && typeof target.closest === 'function' ? target.closest(selector) : null;
+      if (
+        closest('button, a, input, select, textarea, img, [role="button"], [data-md-interactive]')
+      ) {
+        return;
+      }
+      const row = closest('tr[data-md-source-line]');
+      if (closest('.md-table-scroll') && !row) return;
+      let tableCellColumn: number | undefined;
+      let cellContainer: Node | null = null;
+      if (row) {
+        const cell = closest('th, td');
+        cellContainer = (cell as unknown as Node | null) ?? null;
+        const cellRow = cell?.closest?.('tr') as HTMLElement | null;
+        tableCellColumn =
+          cellRow && typeof (cellRow as HTMLTableRowElement).cells !== 'undefined'
+            ? Array.prototype.indexOf.call(
+                (cellRow as HTMLTableRowElement).cells,
+                cell
+              )
+            : cell && (cell as HTMLElement).parentElement
+              ? Array.from((cell as HTMLElement).parentElement!.children).indexOf(
+                  cell as Element
+                )
+              : 0;
+      }
+      const blockContainer =
+        (closest('.live-md-block') as Node | null) ??
+        (event?.currentTarget as unknown as Node | undefined);
+      const codeContainer =
+        block.kind === 'code'
+          ? ((closest('code') ??
+              closest('pre') ??
+              (blockContainer as { querySelector?: (selector: string) => Node | null } | null)?.querySelector?.('code') ??
+              null) as Node | null)
+          : null;
+      const caretContainer = row && cellContainer
+        ? cellContainer
+        : block.kind === 'code'
+          ? codeContainer
+          : blockContainer;
+      const selection =
+        typeof window !== 'undefined' && typeof window.getSelection === 'function'
+          ? window.getSelection()
+          : null;
+      const selectionCaret =
+        selection && selection.isCollapsed
+          ? resolveDomCaretOffset({
+              node: selection.anchorNode,
+              offset: selection.anchorOffset,
+              container: caretContainer ?? null
+            })
+          : null;
+      const dom = typeof document !== 'undefined' ? (document as DocumentLike) : null;
+      const pointCaret = resolveDomClickCaretOffset({
+        block: caretContainer ?? null,
+        x: event?.clientX,
+        y: event?.clientY,
+        ...(dom?.caretPositionFromPoint
+          ? {
+              caretPositionFromPoint: (x: number, y: number) =>
+                dom.caretPositionFromPoint?.(x, y) as
+                  | { offsetNode?: Node | null; offset?: number | null }
+                  | null
+            }
+          : {}),
+        ...(dom?.caretRangeFromPoint
+          ? {
+              caretRangeFromPoint: (x: number, y: number) =>
+                dom.caretRangeFromPoint?.(x, y) as
+                  | { startContainer?: Node | null; startOffset?: number | null }
+                  | null
+            }
+          : {})
+      });
+      const rawDomCaret = pointCaret ?? selectionCaret;
+      let mappedCaretOffset: number | null = rawDomCaret;
+      let tableCellCaretOffset: number | undefined;
+      if (row && cellContainer) {
+        tableCellCaretOffset = rawDomCaret !== null ? rawDomCaret : undefined;
+      } else if (rawDomCaret !== null) {
+        if (block.kind === 'heading') {
+          const prefixLen = headingSourcePrefixLength(block.raw);
+          mappedCaretOffset =
+            prefixLen + mapInlineVisibleOffsetToRaw(block.raw.slice(prefixLen), rawDomCaret);
+        } else if (block.kind === 'code') {
+          mappedCaretOffset = codeBlockBodyStartOffset(block.raw) + rawDomCaret;
+        }
+      }
+      const position = resolveBlockClickPosition({
+        block,
+        ...(row?.dataset?.mdSourceLine
+          ? { tableCellLine: Number(row.dataset.mdSourceLine) - 1 }
+          : {}),
+        ...(tableCellColumn !== undefined ? { tableCellColumn } : {}),
+        ...(tableCellCaretOffset !== undefined ? { tableCellCaretOffset } : {}),
+        ...(mappedCaretOffset !== null ? { caretOffset: mappedCaretOffset } : {})
+      });
+      if (block.kind === 'code' && rawDomCaret === null) {
+        const inner = closest('code, pre');
+        const codeLines = (block.code ?? '').split('\n');
+        const codeRect = inner?.getBoundingClientRect?.();
+        const compute = inner && codeLines.some((line) => line.length > 0)
+          ? (() => {
+              const style = window.getComputedStyle(inner as unknown as Element);
+              const lineHeight =
+                Number.parseFloat(style.lineHeight) ||
+                (Number.parseFloat(style.fontSize) || 14) * 1.5;
+              const clickY = (event?.clientY ?? 0) - (codeRect?.top ?? 0);
+              const relative = Math.max(
+                0,
+                Math.min(codeLines.length - 1, Math.floor(clickY / Math.max(1, lineHeight)))
+              );
+              return {
+                line: Math.max(
+                  block.startLine + 1,
+                  Math.min(block.startLine + codeLines.length, block.startLine + 1 + relative)
+                ),
+                column: 0
+              };
+            })()
+          : position;
+        activateBlock(block, compute.line, compute.column);
+        return;
+      }
+      activateBlock(block, position.line, position.column);
     };
 
     const jumpToTarget = useCallback(
@@ -2285,30 +2927,13 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
 
     const renderBlock = (block: LiveMarkdownBlock): ReactElement => {
       const key = `block-${block.startLine}-${block.kind}`;
-      const lineContent = block.raw.split('\n');
-      const lastLine = lineContent[lineContent.length - 1] ?? '';
-      const activate = (column = lastLine.length): void => {
-        activateBlock(block, block.endLine, column);
-      };
       if (block.node) {
         return (
           <div
             key={key}
             className="live-md-block live-md-rich-block"
             data-kind={block.kind}
-            onClick={(event) => {
-              if (
-                !(event.target instanceof Element) ||
-                window.getSelection()?.isCollapsed === false
-              )
-                return;
-              const row = event.target.closest<HTMLElement>('tr[data-md-source-line]');
-              if (event.target.closest('.md-table-scroll') && !row) return;
-              const line = row
-                ? Number(row.dataset.mdSourceLine) - 1
-                : Math.min(block.startLine + 1, block.endLine);
-              activateBlock(block, line, (lineContent[line - block.startLine] ?? '').length);
-            }}
+            onClick={(event) => activateRenderedBlock(event, block)}
             onKeyDown={(event) => {
               if (
                 event.key !== 'Enter' ||
@@ -2320,7 +2945,7 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
               activateBlock(block, block.startLine, 0);
             }}
           >
-            {markdownRenderer.blocks([block.node])}
+            {markdownRenderer?.blocks([block.node])}
           </div>
         );
       }
@@ -2332,7 +2957,7 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
               key={key}
               className="live-md-empty-placeholder"
               data-testid="live-md-empty-placeholder"
-              onClick={() => activate(0)}
+              onClick={(event) => activateRenderedBlock(event, block)}
             >
               <span>{placeholder}</span>
             </div>
@@ -2343,7 +2968,7 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
             key={key}
             className="live-md-block live-md-empty"
             data-kind="empty"
-            onClick={() => activate(0)}
+            onClick={(event) => activateRenderedBlock(event, block)}
           />
         );
       }
@@ -2353,7 +2978,12 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
       }
       if (block.kind === 'code') {
         return (
-          <div key={key} className="live-md-code-wrap" data-kind="code" onClick={() => activate(0)}>
+          <div
+            key={key}
+            className="live-md-code-wrap"
+            data-kind="code"
+            onClick={(event) => activateRenderedBlock(event, block)}
+          >
             {block.lang ? <span className="live-md-code-lang mono">{block.lang}</span> : null}
             <pre className="live-md-block live-md-code">
               <code>{block.code ?? ''}</code>
@@ -2383,12 +3013,10 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
             data-level={level}
             id={
               headingIdPrefix !== undefined && level <= 4
-                ? extractMarkdownHeadings(value, headingIdPrefix).find(
-                    (heading) => heading.line === block.startLine + 1
-                  )?.id
+                ? inlineOptions.markdownHeadingIds?.get(block.startLine + 1)
                 : undefined
             }
-            onClick={() => activate()}
+            onClick={(event) => activateRenderedBlock(event, block)}
           >
             {inline}
           </HeadingTag>
@@ -2401,7 +3029,7 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
             className="live-md-block live-md-quote"
             data-kind="quote"
             style={{ marginLeft: (block.indent ?? 0) * 6 }}
-            onClick={() => activate()}
+            onClick={(event) => activateRenderedBlock(event, block)}
           >
             {inline}
           </blockquote>
@@ -2414,7 +3042,7 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
             className="live-md-block live-md-list-item"
             data-kind="bullet"
             style={{ paddingLeft: (block.indent ?? 0) * 16 }}
-            onClick={() => activate()}
+            onClick={(event) => activateRenderedBlock(event, block)}
           >
             <span className="live-md-bullet" aria-hidden="true">
               •
@@ -2430,7 +3058,7 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
             className="live-md-block live-md-list-item live-md-ordered-item"
             data-kind="ordered"
             style={{ paddingLeft: (block.indent ?? 0) * 16 }}
-            onClick={() => activate()}
+            onClick={(event) => activateRenderedBlock(event, block)}
           >
             <span className="live-md-ordinal mono">{block.orderedNumber ?? 1}.</span>
             <span className="live-md-list-text">{inline}</span>
@@ -2446,7 +3074,7 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
             data-kind="task"
             data-checked={checked ? 'true' : 'false'}
             style={{ paddingLeft: (block.indent ?? 0) * 16 }}
-            onClick={() => activate()}
+            onClick={(event) => activateRenderedBlock(event, block)}
           >
             <button
               type="button"
@@ -2473,7 +3101,7 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
           key={key}
           className="live-md-block live-md-paragraph"
           data-kind="paragraph"
-          onClick={() => activate()}
+          onClick={(event) => activateRenderedBlock(event, block)}
         >
           {inline}
         </p>
@@ -2500,7 +3128,7 @@ export const LiveMarkdownEditor = forwardRef<LiveMarkdownEditorHandle, LiveMarkd
             }${isDocumentBlank && draft.length === 0 ? ' is-placeholder-only' : ''}`}
             value={draft}
             readOnly={readOnly}
-            rows={block.kind === 'code' || block.node ? draftLineCount : 1}
+            rows={block.kind === 'code' || block.kind === 'math' ? draftLineCount : 1}
             spellCheck={false}
             autoCapitalize="off"
             autoCorrect="off"
