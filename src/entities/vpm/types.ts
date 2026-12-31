@@ -32,6 +32,11 @@ export interface VpmTranscriptWindow {
   duration_s: number | null;
   start_estimated: boolean;
   source: string | null;
+  playback_rate?: number;
+  normalized?: boolean;
+  asr_normalized_to_1x?: boolean;
+  audio_duration_s?: number;
+  video_span_s?: number;
 }
 
 export interface VpmTranscriptCoverage {
@@ -42,6 +47,9 @@ export interface VpmTranscriptCoverage {
   duration_s: number | null;
   timebase: string;
   windows: VpmTranscriptWindow[];
+  playback_rates?: Record<string, number>;
+  has_speedup_chunks?: boolean;
+  recorded_audio_s?: number;
   note: string;
 }
 

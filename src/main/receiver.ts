@@ -1,19 +1,29 @@
 import { handleDeskReceiverRoute, type ReceiverDeskApi } from './deskReceiverRoutes';
 import { redactWindowsPaths } from '../shared/sanitizeError';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { CaptionCue } from '../entities/transcript/segment';
 import { parseNoteWriteRequest, type NotesApi } from '../entities/notes/notesApi';
+import { parseAdditionalSourcesFromRecord } from '../entities/notes/distillNote';
 import { guardTaskMutationWhileLeased } from '../plugins/video-distill/taskOperationLease';
-import { verifyVaultCompletionForTask } from '../plugins/video-distill/vaultPublishJournal';
+import {
+  verifySharedBatchCompletion,
+  verifyVaultCompletionForTask
+} from '../plugins/video-distill/vaultPublishJournal';
 import { resolveTaskTargetId } from '../plugins/video-distill/routes';
+import { taskAudioChunkStoreOf } from '../core/taskStore';
 import { handleVideoMcpRoute, isOwnedVideoMcpRoute, type VideoMcpContext } from './videoMcpRoutes';
 import type { NotesVault } from '../entities/notes/notesVault';
 import type { TaskStoreLike } from '../core/contracts';
-import type { DistillTaskStatus, UpdateDistillTaskInput } from '../shared/tasks';
+import {
+  appendPartialAsrDistilledCoverageNote,
+  type DistillTaskStatus,
+  type UpdateDistillTaskInput
+} from '../shared/tasks';
 
 export const MAX_BODY_BYTES = 64 * 1024 * 1024;
 /** M09: total bytes buffered across all concurrent HTTP bodies + WS sessions. */
@@ -176,9 +186,62 @@ export function isVideoMcpRoutePath(pathname: string): boolean {
   return (
     pathname === '/api/app/status' ||
     pathname === '/api/tasks/start-video' ||
+    pathname === '/api/tasks/control-video' ||
+    pathname === '/api/player/control' ||
     pathname === '/api/notes/read' ||
-    /^\/api\/tasks\/[^/]+\/(?:status|retry|cancel)$/.test(pathname)
+    pathname === '/api/notes/manage' ||
+    /^\/api\/tasks\/[^/]+\/(?:status|retry|cancel|remove)$/.test(pathname)
   );
+}
+
+type VideoMcpRouteDispatcher = (
+  ctx: VideoMcpContext,
+  methodRaw: string,
+  pathname: string,
+  raw: Buffer | null,
+  query?: URLSearchParams
+) => Promise<{ status: number; body: Record<string, unknown> } | null>;
+
+const dispatchVideoMcpRoute: VideoMcpRouteDispatcher = handleVideoMcpRoute;
+
+function listManagedNoteFolders(vaultRoot: string): string[] {
+  const folders: string[] = [];
+  let realNotesRoot: string;
+  try {
+    const notesAbs = path.join(vaultRoot, 'notes');
+    const st = fs.lstatSync(notesAbs);
+    if (st.isSymbolicLink() || !st.isDirectory()) return folders;
+    realNotesRoot = fs.realpathSync(notesAbs);
+  } catch {
+    return folders;
+  }
+  const walk = (dirAbs: string, relPrefix: string): void => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dirAbs, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') || entry.name.toLowerCase() === 'assets') continue;
+      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+      const abs = path.join(dirAbs, entry.name);
+      try {
+        const st = fs.lstatSync(abs);
+        if (st.isSymbolicLink() || !st.isDirectory()) continue;
+        const real = fs.realpathSync(abs);
+        if (!real.startsWith(realNotesRoot + path.sep)) continue;
+      } catch {
+        continue;
+      }
+      const rel = `${relPrefix}/${entry.name}`;
+      folders.push(rel);
+      walk(abs, rel);
+    }
+  };
+  walk(realNotesRoot, 'notes');
+  folders.sort((a, b) => a.localeCompare(b));
+  return folders;
 }
 
 export interface ReceiverHandle {
@@ -725,7 +788,10 @@ export function createReceiver(options: ReceiverOptions): Promise<ReceiverHandle
           });
           return;
         }
-        if (options.videoMcp && isOwnedVideoMcpRoute(pathname)) {
+        if (
+          options.videoMcp &&
+          (isOwnedVideoMcpRoute(pathname) || isVideoMcpRoutePath(pathname))
+        ) {
           const needsBody = req.method === 'POST';
           let raw: Buffer | null = null;
           try {
@@ -747,11 +813,12 @@ export function createReceiver(options: ReceiverOptions): Promise<ReceiverHandle
             }
             throw error;
           }
-          const result = await handleVideoMcpRoute(
+          const result = await dispatchVideoMcpRoute(
             options.videoMcp,
             req.method ?? 'GET',
             pathname,
-            raw
+            raw,
+            url.searchParams
           );
           if (!result) {
             json(res, 404, {
@@ -930,7 +997,39 @@ export function createReceiver(options: ReceiverOptions): Promise<ReceiverHandle
             return;
           }
           if (req.method === 'GET' && pathname === '/api/notes/list') {
-            json(res, 200, { ok: true, notes: api.listNotes() });
+            const includeFoldersRaw = url.searchParams.get('include_folders');
+            if (
+              includeFoldersRaw !== null &&
+              includeFoldersRaw !== 'true' &&
+              includeFoldersRaw !== 'false'
+            ) {
+              json(res, 400, {
+                ok: false,
+                code: 'INVALID_ARGUMENT',
+                error: 'include_folders 必须是 true 或 false'
+              });
+              return;
+            }
+            const notes = api.listNotes();
+            if (includeFoldersRaw === 'true') {
+              const folders = options.notesVault
+                ? listManagedNoteFolders(options.notesVault.root)
+                : Array.from(
+                    new Set(
+                      notes.flatMap((note) => {
+                        const parts = note.relPath.split('/');
+                        const out: string[] = [];
+                        for (let i = 2; i < parts.length; i += 1) {
+                          out.push(parts.slice(0, i).join('/'));
+                        }
+                        return out;
+                      })
+                    )
+                  ).sort((a, b) => a.localeCompare(b));
+              json(res, 200, { ok: true, notes, folders });
+              return;
+            }
+            json(res, 200, { ok: true, notes });
             return;
           }
           if (req.method === 'POST' && pathname === '/api/notes/write') {
@@ -1114,24 +1213,216 @@ export function createReceiver(options: ReceiverOptions): Promise<ReceiverHandle
                     });
                     return;
                   }
+                  const parsedAdditional = parseAdditionalSourcesFromRecord(
+                    body,
+                    taskId,
+                    body.expectedPackId as string | null | undefined
+                  );
+                  if (!parsedAdditional.ok) {
+                    json(res, 400, { ok: false, error: parsedAdditional.error });
+                    return;
+                  }
+                  const additionalSources = parsedAdditional.sources ?? [];
                   const taskDbPath = (options.tasks as { dbPath?: unknown } | undefined)?.dbPath;
+                  const draftsDir =
+                    typeof taskDbPath === 'string' && taskDbPath && taskDbPath !== ':memory:'
+                      ? path.join(path.dirname(taskDbPath), 'drafts')
+                      : undefined;
+                  const explicitNotePath =
+                    typeof (body.notePath ?? body.note_path) === 'string'
+                      ? String(body.notePath ?? body.note_path)
+                      : undefined;
+                  const allowPartialAsr =
+                    body.allow_partial_asr === true || body.allowPartialAsr === true;
+                  const chunkStore = taskAudioChunkStoreOf(options.tasks);
+                  const getTaskAudioChunks = chunkStore
+                    ? (id: string) => chunkStore.listAudioChunks(id)
+                    : undefined;
+                  if (additionalSources.length > 0) {
+                    const targets = [
+                      { taskId, expectedPackId: body.expectedPackId },
+                      ...additionalSources.map((src) => ({
+                        taskId: src.taskId,
+                        expectedPackId: src.packId
+                      }))
+                    ];
+                    const batchTargets: Array<{
+                      task: NonNullable<ReturnType<typeof tasks.getTask>>;
+                      expectedPackId: unknown;
+                    }> = [];
+                    const leasedChecked = new Set<string>();
+                    for (const target of targets) {
+                      const member = tasks.getTask(target.taskId);
+                      if (!member) {
+                        json(res, 404, { ok: false, error: `任务不存在：${target.taskId}` });
+                        return;
+                      }
+                      if (!leasedChecked.has(target.taskId)) {
+                        leasedChecked.add(target.taskId);
+                        const memberLeaseGuard = guardTaskMutationWhileLeased({
+                          taskId: target.taskId,
+                          action: 'update',
+                          patch: input as unknown as Record<string, unknown>
+                        });
+                        if (memberLeaseGuard) {
+                          json(res, 409, { ok: false, error: memberLeaseGuard });
+                          return;
+                        }
+                      }
+                      batchTargets.push({ task: member, expectedPackId: target.expectedPackId });
+                    }
+                    const verifiedBatch = verifySharedBatchCompletion({
+                      vault: options.notesVault,
+                      targets: batchTargets,
+                      ...(draftsDir ? { draftsDir } : {}),
+                      ...(explicitNotePath ? { notePath: explicitNotePath } : {}),
+                      allowPartialAsr,
+                      ...(getTaskAudioChunks ? { getTaskAudioChunks } : {})
+                    });
+                    if (!verifiedBatch.ok) {
+                      json(res, 409, {
+                        ok: false,
+                        error: verifiedBatch.error,
+                        ...(verifiedBatch.hint ? { hint: verifiedBatch.hint } : {})
+                      });
+                      return;
+                    }
+                    const progressLabel = input.progressLabel || '已蒸馏并写回成品笔记';
+                    const planWarningsById = new Map(
+                      verifiedBatch.plans.map((plan) => [plan.task.id, plan.warnings])
+                    );
+                    let updatedTasks = [];
+                    let results = [];
+                    if (typeof tasks.completeDistillTasksBatch === 'function') {
+                      const committed = tasks.completeDistillTasksBatch({
+                        items: verifiedBatch.plans.map((plan) => ({
+                          taskId: plan.task.id,
+                          expectedPackId: plan.task.packId ?? null,
+                          noteRelPath: plan.relPath,
+                          ...(plan.partialAsrRescued
+                            ? {
+                                partialAsrRescued: true,
+                                coverageNote: appendPartialAsrDistilledCoverageNote(
+                                  plan.task.coverageNote
+                                )
+                              }
+                            : {})
+                        })),
+                        progressLabel
+                      });
+                      if (!committed.ok) {
+                        json(res, 500, {
+                          ok: false,
+                          error: `批量结单事务失败，已全部回滚：${committed.error}`
+                        });
+                        return;
+                      }
+                      updatedTasks = committed.tasks;
+                      results = committed.results.map((entry) => ({
+                        taskId: entry.taskId,
+                        packId: entry.packId,
+                        ok: true,
+                        status: entry.status,
+                        alreadyDistilled: entry.alreadyDistilled,
+                        notePath: entry.notePath,
+                        warnings: planWarningsById.get(entry.taskId) ?? []
+                      }));
+                    } else {
+                      if (verifiedBatch.plans.length > 1) {
+                        json(res, 501, {
+                          ok: false,
+                          error:
+                            '当前任务存储不支持原子批量结单事务（completeDistillTasksBatch），已拒绝本次批量操作且未写入任何任务'
+                        });
+                        return;
+                      }
+                      for (const plan of verifiedBatch.plans) {
+                        const alreadyDistilled = plan.task.status === 'distilled';
+                        const nextTask = alreadyDistilled
+                          ? plan.task
+                          : tasks.updateTask({
+                              id: plan.task.id,
+                              status: 'distilled',
+                              progress: 100,
+                              progressLabel,
+                              ...(plan.partialAsrRescued
+                                ? {
+                                    error: null,
+                                    coverageNote: appendPartialAsrDistilledCoverageNote(
+                                      plan.task.coverageNote
+                                    )
+                                  }
+                                : {})
+                            });
+                        if (!nextTask) {
+                          json(res, 500, {
+                            ok: false,
+                            error: `更新任务 ${plan.task.id} 状态失败`
+                          });
+                          return;
+                        }
+                        if (tasks.recordPublishedDistillNote) {
+                          const recorded = tasks.recordPublishedDistillNote({
+                            taskId: plan.task.id,
+                            noteRelPath: plan.relPath,
+                            packId: plan.task.packId ?? null
+                          });
+                          if (!recorded) {
+                            json(res, 500, {
+                              ok: false,
+                              error: `写入任务 ${plan.task.id} 案头凭据失败`
+                            });
+                            return;
+                          }
+                        }
+                        updatedTasks.push(nextTask);
+                        results.push({
+                          taskId: plan.task.id,
+                          packId: plan.task.packId ?? null,
+                          ok: true,
+                          status: nextTask.status,
+                          alreadyDistilled,
+                          notePath: plan.relPath,
+                          warnings: plan.warnings
+                        });
+                      }
+                    }
+                    const allWarnings = verifiedBatch.plans.flatMap((plan) => plan.warnings);
+                    json(res, 200, {
+                      ok: true,
+                      task: updatedTasks[0]!,
+                      tasks: updatedTasks,
+                      results,
+                      ...(allWarnings.length > 0 ? { warnings: allWarnings } : {})
+                    });
+                    return;
+                  }
                   const verification = verifyVaultCompletionForTask({
                     vault: options.notesVault,
                     task: existing,
                     expectedPackId: body.expectedPackId,
-                    ...(typeof taskDbPath === 'string' && taskDbPath && taskDbPath !== ':memory:'
-                      ? { draftsDir: path.join(path.dirname(taskDbPath), 'drafts') }
-                      : {}),
-                    ...(typeof (body.notePath ?? body.note_path) === 'string'
-                      ? { notePath: String(body.notePath ?? body.note_path) }
-                      : {})
+                    ...(draftsDir ? { draftsDir } : {}),
+                    ...(explicitNotePath ? { notePath: explicitNotePath } : {}),
+                    allowPartialAsr,
+                    ...(getTaskAudioChunks ? { getTaskAudioChunks } : {})
                   });
                   if (verification.error) {
-                    json(res, 409, { ok: false, error: verification.error });
+                    json(res, 409, {
+                      ok: false,
+                      error: verification.error,
+                      ...(verification.hint ? { hint: verification.hint } : {})
+                    });
                     return;
                   }
                   completionWarnings = verification.warnings;
                   if (existing.status === 'distilled') {
+                    if (verification.relPath) {
+                      tasks.recordPublishedDistillNote?.({
+                        taskId,
+                        noteRelPath: verification.relPath,
+                        packId: existing.packId ?? null
+                      });
+                    }
                     json(res, 200, {
                       ok: true,
                       task: existing,
@@ -1139,12 +1430,35 @@ export function createReceiver(options: ReceiverOptions): Promise<ReceiverHandle
                     });
                     return;
                   }
-                  input = {
+                  const updated = tasks.updateTask({
                     id: taskId,
                     status: 'distilled',
                     progress: 100,
-                    progressLabel: input.progressLabel || '已蒸馏并写回成品笔记'
-                  };
+                    progressLabel: input.progressLabel || '已蒸馏并写回成品笔记',
+                    ...(verification.partialAsrRescued
+                      ? {
+                          error: null,
+                          coverageNote: appendPartialAsrDistilledCoverageNote(existing.coverageNote)
+                        }
+                      : {})
+                  });
+                  if (!updated) {
+                    json(res, 404, { ok: false, error: 'task not found' });
+                    return;
+                  }
+                  if (verification.relPath) {
+                    tasks.recordPublishedDistillNote?.({
+                      taskId,
+                      noteRelPath: verification.relPath,
+                      packId: existing.packId ?? null
+                    });
+                  }
+                  json(res, 200, {
+                    ok: true,
+                    task: updated,
+                    ...(completionWarnings.length > 0 ? { warnings: completionWarnings } : {})
+                  });
+                  return;
                 }
                 if (input.status === 'cancelled') {
                   // Fallback route (no plugin service handle): still advance

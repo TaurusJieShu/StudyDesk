@@ -558,9 +558,9 @@ process.stdout.write('downloaded\\n');
       const cards = store.listAllWithMeta().filter((card) => card.taskId === reloaded.id);
       expect(cards.length).toBeGreaterThan(0);
       expect(cards.some((card) => card.audio)).toBe(true);
-      const pack = buildPacks(store.listAllWithMeta()).find(
-        (item) => item.manifest.pack === reloaded.packId
-      );
+      const pack = buildPacks(store.listAllWithMeta(), {
+        resolveTaskPackId: (taskId) => (taskId === reloaded.id ? reloaded.packId : null)
+      }).find((item) => item.manifest.pack === reloaded.packId);
       expect(pack?.manifest.counts.scenes).toBeGreaterThan(0);
       expect(pack?.manifest.asr.source).toBeTruthy();
     } finally {

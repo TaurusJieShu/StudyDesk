@@ -55,8 +55,16 @@ import type { KbSearchHit } from '../../../shared/kb';
 import { OPTIONAL_HIDEABLE_MODULES, type OptionalModuleId } from '../../../shared/modules';
 import {
   DEFAULT_DISTILL_INTERVAL_SECONDS,
+  DEFAULT_DISTILL_MAX_FRAMES,
+  DEFAULT_OPENAI_ASR_TIMEOUT_SECONDS,
+  isValidDistillMaxFrames,
+  isValidOpenAiAsrTimeoutSeconds,
   MAX_DISTILL_INTERVAL_SECONDS,
+  MAX_DISTILL_MAX_FRAMES,
+  MAX_OPENAI_ASR_TIMEOUT_SECONDS,
   MIN_DISTILL_INTERVAL_SECONDS,
+  MIN_DISTILL_MAX_FRAMES,
+  MIN_OPENAI_ASR_TIMEOUT_SECONDS,
   type BrandLogoId,
   type AsrMode,
   type AsrProvider
@@ -87,6 +95,7 @@ interface AiPolicyFormValues {
   defaultDetectionMode: WebDistillDetectionMode;
   defaultSensitivity: SceneSensitivity;
   defaultIntervalSeconds: string;
+  defaultMaxFrames: string;
   captureAudio: boolean;
   autoStartOnPlay: boolean;
   autoFinalizeOnLessonSwitch: boolean;
@@ -117,6 +126,7 @@ const DEFAULT_AI_POLICY_FORM: AiPolicyFormValues = {
   defaultDetectionMode: 'scene',
   defaultSensitivity: 'medium',
   defaultIntervalSeconds: String(DEFAULT_DISTILL_INTERVAL_SECONDS),
+  defaultMaxFrames: String(DEFAULT_DISTILL_MAX_FRAMES),
   captureAudio: true,
   autoStartOnPlay: false,
   autoFinalizeOnLessonSwitch: true,
@@ -133,6 +143,7 @@ function aiPolicyFromSettings(loaded: PublicStudyDeskSettings): AiPolicyFormValu
     defaultDetectionMode: loaded.distill.defaultDetectionMode,
     defaultSensitivity: loaded.distill.defaultSensitivity,
     defaultIntervalSeconds: String(loaded.distill.defaultIntervalSeconds),
+    defaultMaxFrames: String(loaded.distill.defaultMaxFrames ?? DEFAULT_DISTILL_MAX_FRAMES),
     captureAudio: loaded.distill.captureAudio,
     autoStartOnPlay: Boolean(loaded.distill.autoStartOnPlay),
     autoFinalizeOnLessonSwitch: loaded.distill.autoFinalizeOnLessonSwitch,
@@ -330,6 +341,7 @@ export function SettingsModule({
   const [asrApiKey, setAsrApiKey] = useState('');
   const [asrModel, setAsrModel] = useState('whisper-1');
   const [asrLanguage, setAsrLanguage] = useState('');
+  const [asrRequestTimeout, setAsrRequestTimeout] = useState('');
 
   // Distill + LLM draft state
   const [aiPolicy, setAiPolicy] = useState<AiPolicyFormValues>(DEFAULT_AI_POLICY_FORM);
@@ -338,6 +350,7 @@ export function SettingsModule({
     defaultDetectionMode: detectMode,
     defaultSensitivity: sensitivity,
     defaultIntervalSeconds: defaultInterval,
+    defaultMaxFrames,
     captureAudio,
     autoStartOnPlay,
     autoFinalizeOnLessonSwitch: autoFinalize,
@@ -461,6 +474,11 @@ export function SettingsModule({
         setAsrBaseUrl(loaded.asr.openai.baseUrl || 'https://api.openai.com/v1');
         setAsrModel(loaded.asr.openai.model || 'whisper-1');
         setAsrLanguage(loaded.asr.openai.language ?? '');
+        setAsrRequestTimeout(
+          loaded.asr.openai.requestTimeoutSeconds !== undefined
+            ? String(loaded.asr.openai.requestTimeoutSeconds)
+            : ''
+        );
         setAsrApiKey('');
         setAsrKeyOrigin(null);
       }
@@ -588,6 +606,19 @@ export function SettingsModule({
       .split(/[,，\n]+/)
       .map((s) => s.trim())
       .filter(Boolean);
+    const timeoutRaw = asrRequestTimeout.trim();
+    let requestTimeoutSeconds: number | null = null;
+    if (timeoutRaw) {
+      const parsedTimeout = Number(timeoutRaw);
+      if (!isValidOpenAiAsrTimeoutSeconds(parsedTimeout)) {
+        onToast(
+          'error',
+          `OpenAI 兼容 ASR 单次请求超时必须是 ${MIN_OPENAI_ASR_TIMEOUT_SECONDS}–${MAX_OPENAI_ASR_TIMEOUT_SECONDS} 之间的整数秒（留空回默认 ${DEFAULT_OPENAI_ASR_TIMEOUT_SECONDS}s）`
+        );
+        return;
+      }
+      requestTimeoutSeconds = parsedTimeout;
+    }
     const ok = await applyPatch(
       {
         asr: {
@@ -599,6 +630,7 @@ export function SettingsModule({
             baseUrl: asrBaseUrl.trim(),
             model: asrModel.trim() || 'whisper-1',
             language: asrLanguage.trim(),
+            requestTimeoutSeconds,
             ...(asrApiKey.trim() ? { apiKey: asrApiKey.trim() } : {})
           }
         }
@@ -646,6 +678,18 @@ export function SettingsModule({
           MAX_DISTILL_INTERVAL_SECONDS,
           Math.max(MIN_DISTILL_INTERVAL_SECONDS, Math.round(parsedInterval))
         );
+      }
+      if (mergedPolicy.patch.defaultMaxFrames !== undefined) {
+        const rawMaxFrames = mergedPolicy.patch.defaultMaxFrames.trim();
+        const parsedMaxFrames = rawMaxFrames === '' ? 0 : Number(rawMaxFrames);
+        if (!isValidDistillMaxFrames(parsedMaxFrames)) {
+          onToast(
+            'error',
+            `默认最大帧数必须是 ${MIN_DISTILL_MAX_FRAMES}–${MAX_DISTILL_MAX_FRAMES} 之间的整数（0 = 不限）`
+          );
+          return;
+        }
+        policyPatch.defaultMaxFrames = parsedMaxFrames;
       }
       if (mergedPolicy.patch.captureAudio !== undefined) {
         policyPatch.captureAudio = mergedPolicy.patch.captureAudio;
@@ -1669,6 +1713,11 @@ export function SettingsModule({
                   originWarning={asrOriginWarning}
                   testing={testingKinds.asr}
                   feedback={testFeedback.asr}
+                  requestTimeoutSeconds={asrRequestTimeout}
+                  onChangeRequestTimeoutSeconds={(v) => {
+                    setAsrRequestTimeout(v);
+                    markDirty('asr', 'asr');
+                  }}
                   showInlineTestBar={false}
                   onChangeBaseUrl={(v) => handleBaseUrlDraftChange('asr', v)}
                   onChangeModel={(v) => {
@@ -2113,6 +2162,68 @@ export function SettingsModule({
 
             {activeSection === 'connections' ? (
               <div className="settings-stack" data-testid="settings-section-connections">
+          <section className="paper-card settings-section" data-testid="agent-permissions-section">
+            <h2 className="settings-h2">Agent 操作权限</h2>
+            <div className="settings-row-item">
+              <div>
+                <strong>Agent 可移除历史任务时间窗口</strong>
+                <p className="settings-hint">
+                  设为 0 表示不限制历史；已成稿笔记与外部视频原件始终受保护
+                </p>
+              </div>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                <input
+                  className="paper-input mono"
+                  type="number"
+                  min={0}
+                  max={8760}
+                  step={1}
+                  aria-label="Agent 可移除历史任务时间窗口（小时）"
+                  style={{ width: 88, textAlign: 'right' }}
+                  key={settings?.agent.mutableWindowHours ?? 1}
+                  defaultValue={settings?.agent.mutableWindowHours ?? 1}
+                  disabled={!settings}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') event.currentTarget.blur();
+                  }}
+                  onBlur={(event) => {
+                    const value = event.currentTarget.value;
+                    const hours = Number(value);
+                    if (!value || !Number.isInteger(hours) || hours < 0 || hours > 8760) {
+                      event.currentTarget.value = String(settings?.agent.mutableWindowHours ?? 1);
+                      onToast('error', '请输入 0 到 8760 之间的整数');
+                      return;
+                    }
+                    if (hours !== settings?.agent.mutableWindowHours)
+                      void applyPatch(
+                        { agent: { mutableWindowHours: hours } },
+                        'Agent 权限已保存',
+                        'preserve'
+                      );
+                  }}
+                />
+                <span className="settings-hint">小时</span>
+              </div>
+            </div>
+            <div className="settings-row-item">
+              <div>
+                <strong>允许 Agent 整理笔记库目录</strong>
+                <p className="settings-hint">允许 Agent 在笔记库中新建、移动或重命名目录与文件</p>
+              </div>
+              <ToggleSwitch
+                checked={settings?.agent.vaultOrganizeEnabled ?? true}
+                disabled={!settings}
+                label="允许 Agent 整理笔记库目录"
+                onChange={(next) =>
+                  void applyPatch(
+                    { agent: { vaultOrganizeEnabled: next } },
+                    'Agent 权限已保存',
+                    'preserve'
+                  )
+                }
+              />
+            </div>
+          </section>
 
           <div className="paper-card settings-section">
             <div className="settings-block-head">
@@ -2420,6 +2531,17 @@ export function SettingsModule({
                     />
                   </div>
                 </section>
+
+                <section className="paper-card settings-section" data-testid="settings-about-version">
+                  <div className="settings-row-item">
+                    <div>
+                      <strong>应用版本</strong>
+                      <p className="settings-hint mono" data-testid="settings-display-version">
+                        StudyDesk {settings?.displayVersion ?? '0.7.11'}
+                      </p>
+                    </div>
+                  </div>
+                </section>
               </div>
             ) : null}
           </div>
@@ -2524,6 +2646,22 @@ export function SettingsModule({
                     })
                   }
                   data-testid="default-distill-interval"
+                />
+              </label>
+              <label className="settings-field">
+                <span>默认最大帧数（0 = 不限，仅靠视觉去重控量）</span>
+                <input
+                  className="paper-input mono"
+                  type="number"
+                  min={MIN_DISTILL_MAX_FRAMES}
+                  max={MAX_DISTILL_MAX_FRAMES}
+                  step={1}
+                  value={defaultMaxFrames}
+                  onChange={(e) => {
+                    setAiPolicy((prev) => ({ ...prev, defaultMaxFrames: e.target.value }));
+                    markDirty('ai');
+                  }}
+                  data-testid="default-distill-max-frames"
                 />
               </label>
             </div>

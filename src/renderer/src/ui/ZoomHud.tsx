@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type ReactElement } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type ReactElement } from 'react';
 import { desktopShortcutLabels } from '../../../shared/shortcutLabels';
+import type { ZoomHudSafePlacement } from '../features/studyDesk/nativeViewSafeArea';
 
 export type ZoomHudPhase = 'hidden' | 'visible' | 'leaving';
 
@@ -170,6 +171,7 @@ export class ZoomHudController {
 export interface ZoomHudViewProps {
   phase: ZoomHudPhase;
   factor: number;
+  safePlacement?: ZoomHudSafePlacement;
   onReset: () => void;
   onHoverStart?: () => void;
   onHoverEnd?: () => void;
@@ -178,6 +180,7 @@ export interface ZoomHudViewProps {
 export function ZoomHudView({
   phase,
   factor,
+  safePlacement,
   onReset,
   onHoverStart,
   onHoverEnd
@@ -185,10 +188,21 @@ export function ZoomHudView({
   if (phase === 'hidden') return null;
   const shortcuts = desktopShortcutLabels();
   const percent = Math.round(factor * 100);
+  const anchor = safePlacement?.anchor ?? 'default';
+  const style: CSSProperties | undefined =
+    safePlacement && anchor !== 'default'
+      ? {
+          top: `${safePlacement.top}px`,
+          right: `${safePlacement.right}px`,
+          maxWidth: `${safePlacement.maxWidth}px`
+        }
+      : undefined;
   return (
     <button
       type="button"
-      className={`zoom-hud${phase === 'visible' ? ' is-visible' : ''}`}
+      className={`zoom-hud${phase === 'visible' ? ' is-visible' : ''}${safePlacement?.compact ? ' is-compact' : ''}`}
+      data-safe-anchor={anchor}
+      style={style}
       onClick={onReset}
       onMouseEnter={onHoverStart}
       onMouseLeave={onHoverEnd}
@@ -204,9 +218,11 @@ export function ZoomHudView({
 
 export function ZoomHud({
   factor,
+  safePlacement,
   onReset
 }: {
   factor: number;
+  safePlacement?: ZoomHudSafePlacement;
   onReset: () => void;
 }): ReactElement | null {
   const onResetRef = useRef(onReset);
@@ -234,6 +250,7 @@ export function ZoomHud({
     <ZoomHudView
       phase={snapshot.phase}
       factor={snapshot.factor}
+      safePlacement={safePlacement}
       onReset={() => controller.reset()}
       onHoverStart={() => controller.hoverStart()}
       onHoverEnd={() => controller.hoverEnd()}

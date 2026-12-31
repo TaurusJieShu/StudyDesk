@@ -279,3 +279,23 @@ export function CheckIcon(props: VaultIconProps): ReactElement {
     </svg>
   );
 }
+
+export function ExportMarkdownIcon(props: VaultIconProps): ReactElement {
+  return (
+    <svg {...baseProps(props)}>
+      <path d="M4 2.5h5.2L12.5 5.8v7.7H4a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Z" />
+      <path d="M9 2.5v3.3h3.5" />
+      <path d="M8 7.6v4.2M6.2 10.2 8 12l1.8-1.8" />
+    </svg>
+  );
+}
+
+export function ExportPdfIcon(props: VaultIconProps): ReactElement {
+  return (
+    <svg {...baseProps(props)}>
+      <path d="M4 2.5h5.2L12.5 5.8v7.7H4a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Z" />
+      <path d="M9 2.5v3.3h3.5" />
+      <path d="M5.5 9.2h5M5.5 11.4h3.2" />
+    </svg>
+  );
+}

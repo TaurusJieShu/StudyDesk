@@ -42,11 +42,10 @@ export function isFrameFeedbackReason(value: unknown): value is FrameFeedbackRea
 
 export function isHumanPriorityFrameFeedbackKind(
   kind: string | null | undefined
-): kind is 'deleted_frame' | 'note_cited' | 'evidence_used' | 'manual_capture' {
+): kind is 'deleted_frame' | 'note_cited' | 'manual_capture' {
   return (
     kind === 'deleted_frame' ||
     kind === 'note_cited' ||
-    kind === 'evidence_used' ||
     kind === 'manual_capture'
   );
 }
@@ -71,6 +70,7 @@ export interface FrameFeedbackReadSummary {
   humanDeleted: number;
   agentUseful: number;
   agentUnnecessary: number;
+  agentEvidence?: number;
   labelKinds: Partial<Record<FrameFeedbackLabelKind, number>>;
 }
 

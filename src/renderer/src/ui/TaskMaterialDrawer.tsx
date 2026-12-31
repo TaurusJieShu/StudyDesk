@@ -2,6 +2,7 @@ import { desktopShortcutLabels } from '../../../shared/shortcutLabels';
 import {
   useCallback,
   useEffect,
+  useMemo,
   useReducer,
   useRef,
   useState,
@@ -38,6 +39,20 @@ import {
   WarningIcon,
   WaveIcon
 } from './Icons';
+import {
+  buildFilteredGalleryFrames,
+  formatGalleryRangeLabel,
+  nextFrameMarkOpSeq,
+  pruneSelectionToVisible,
+  reconcileMarkOverrides,
+  recordFrameMarkOverrides,
+  resolveEffectiveUserFrameValue,
+  resolveLightboxState,
+  resolveSingleMarkSubmitTarget,
+  type FrameMarkMenuState,
+  type FrameMarkOverrideEntry,
+  type LightboxTarget
+} from './frameMarkDisplay';
 import { renderPaperMarkdown } from './MarkdownRenderer';
 import { StableActionButton } from './StableActionButton';
 import { cleanTaskDisplayTitle } from './taskHumanSummary';
@@ -526,7 +541,9 @@ export interface BatchDeleteSummary {
 export interface TaskMaterialDrawerProps {
   open: boolean;
   loading: boolean;
+  error?: string | null;
   snapshot: TaskMaterialSnapshot | null;
+  snapshotFetchSeq?: number;
   coverage: TaskCoverageReport | null;
   runningAsr: boolean;
   taskStatus?: string;
@@ -956,7 +973,9 @@ type InspectorTab = 'frames' | 'transcripts' | 'note';
 export function TaskMaterialDrawer({
   open,
   loading,
+  error = null,
   snapshot,
+  snapshotFetchSeq,
   coverage,
   runningAsr,
   taskStatus,
@@ -980,10 +999,8 @@ export function TaskMaterialDrawer({
   onToast
 }: TaskMaterialDrawerProps): ReactElement | null {
   const [tab, setTab] = useState<InspectorTab>('frames');
-  const [markMenu, setMarkMenu] = useState<'batch' | 'single' | null>(null);
-  const [markOverrides, setMarkOverrides] = useState<
-    Record<string, 'useful' | 'unnecessary' | null>
-  >({});
+  const [markMenu, setMarkMenu] = useState<FrameMarkMenuState>(null);
+  const [markOverrides, setMarkOverrides] = useState<Record<string, FrameMarkOverrideEntry>>({});
   const [markUndo, setMarkUndo] = useState<{
     message: string;
     changes: Array<{
@@ -1010,7 +1027,8 @@ export function TaskMaterialDrawer({
     return () => window.removeEventListener('keydown', onEscape, true);
   }, [markMenu]);
   const [windowStart, setWindowStart] = useState(0);
-  const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
+  const [hideWaste, setHideWaste] = useState(false);
+  const [lightboxTarget, setLightboxTarget] = useState<LightboxTarget | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuPlacement, setMenuPlacement] = useState<FloatingPlacement | null>(null);
   const [techModalOpen, setTechModalOpen] = useState(false);
@@ -1110,7 +1128,7 @@ export function TaskMaterialDrawer({
       {
         onDismiss: ({ restoreFocus }) => closeOverflowMenu(restoreFocus),
         isBlockedByTopLayer: () =>
-          lightboxIdx !== null ||
+          lightboxTarget !== null ||
           addFormOpen ||
           techModalOpen ||
           confirmBatchDelete ||
@@ -1126,28 +1144,65 @@ export function TaskMaterialDrawer({
     menuOpen,
     computeOverflowPlacement,
     closeOverflowMenu,
-    lightboxIdx,
+    lightboxTarget,
     addFormOpen,
     techModalOpen,
     confirmBatchDelete
   ]);
 
   const snapshotTaskId = snapshot?.taskId ?? null;
-  const snapshotFrameCount = snapshot?.frames.length ?? 0;
-  const lightboxOpen = open && lightboxIdx !== null && lightboxIdx < snapshotFrameCount;
+  const activeTaskIdRef = useRef<string | null>(snapshotTaskId);
+  activeTaskIdRef.current = snapshotTaskId;
+  const frames = useMemo(
+    () =>
+      (snapshot?.frames ?? []).map((frame) => ({
+        ...frame,
+        userFrameValue: resolveEffectiveUserFrameValue(
+          frame.cardId,
+          frame.userFrameValue,
+          markOverrides,
+          snapshotFetchSeq
+        )
+      })),
+    [snapshot?.frames, markOverrides, snapshotFetchSeq]
+  );
+  useEffect(() => {
+    if (typeof snapshotFetchSeq !== 'number') return;
+    setMarkOverrides((prev) => reconcileMarkOverrides(prev, snapshotFetchSeq));
+  }, [snapshot, snapshotFetchSeq]);
+  const wasteFilter = useMemo(
+    () => buildFilteredGalleryFrames(frames, hideWaste),
+    [frames, hideWaste]
+  );
+  const visibleItems = wasteFilter.visibleItems;
+  const visibleFrameCount = visibleItems.length;
+  const resolvedLightbox = useMemo(
+    () => resolveLightboxState(lightboxTarget, visibleItems, markMenu),
+    [lightboxTarget, visibleItems, markMenu]
+  );
+  const activeLightboxItem = resolvedLightbox.activeItem;
+  const activeLightboxIdx = resolvedLightbox.activeIndex;
+  const activeLightboxFrame = activeLightboxItem?.frame ?? null;
+  const activeLightboxMark = activeLightboxItem?.mark ?? null;
+  const lightboxOpen = open && activeLightboxItem !== null && activeLightboxIdx !== null;
+  const activeSingleMenuOpen =
+    markMenu?.kind === 'single' &&
+    activeLightboxFrame !== null &&
+    markMenu.cardId === activeLightboxFrame.cardId;
   useTopModal({
     id: MATERIAL_LIGHTBOX_MODAL_ID,
     open: lightboxOpen,
     getContainer: () => lightboxRef.current,
     getLayer: () => lightboxBackdropRef.current,
     onClose: () => {
-      if (markMenu === 'single') setMarkMenu(null);
-      else setLightboxIdx(null);
+      if (activeSingleMenuOpen) setMarkMenu(null);
+      else setLightboxTarget(null);
     }
   });
 
   useEffect(() => {
-    setLightboxIdx(null);
+    setLightboxTarget(null);
+    setHideWaste(false);
     setMarkMenu(null);
     setMarkUndo(null);
     setMarkOverrides({});
@@ -1171,12 +1226,27 @@ export function TaskMaterialDrawer({
     setWindowStart(0);
   }, [open, snapshotTaskId]);
 
-  // Keep windowStart valid when frames are added or removed on the same task.
+  // Keep windowStart valid when frames are added, removed, or hidden on the same task.
   useEffect(() => {
-    setWindowStart((prev) => clampWindowStart(prev, snapshotFrameCount));
-  }, [snapshotFrameCount]);
+    setWindowStart((prev) => clampWindowStart(prev, visibleFrameCount));
+  }, [visibleFrameCount]);
 
-  const lastFrameCountRef = useRef(snapshotFrameCount);
+  // Prune selections, anchor, and delete popovers whenever waste hiding shrinks the visible set.
+  useEffect(() => {
+    if (visibleFrameCount === frames.length) return;
+    const visibleIds = new Set(visibleItems.map((item) => item.frame.cardId));
+    setSelectedCardIds((prev) => {
+      if (prev.size === 0) return prev;
+      const next = pruneSelectionToVisible(prev, visibleIds);
+      return next.size === prev.size ? prev : next;
+    });
+    if (selectionAnchorCardId.current && !visibleIds.has(selectionAnchorCardId.current)) {
+      selectionAnchorCardId.current = null;
+    }
+    setConfirmDeleteCardId((prev) => (prev && !visibleIds.has(prev) ? null : prev));
+  }, [visibleFrameCount, frames.length, visibleItems]);
+
+  const lastFrameCountRef = useRef(visibleFrameCount);
 
   // When a frame was just added via "+ 补充画面", locate the exact card by its
   // returned `cardId` (Astra R1 P2-1), even if its timestamp places it at index 0
@@ -1184,14 +1254,14 @@ export function TaskMaterialDrawer({
   // than jumping blindly to the tail page.
   useEffect(() => {
     if (!pendingLocate || !snapshot) {
-      lastFrameCountRef.current = snapshotFrameCount;
+      lastFrameCountRef.current = visibleFrameCount;
       return;
     }
     if (pendingLocate.cardId) {
-      const exactIdx = snapshot.frames.findIndex((f) => f.cardId === pendingLocate.cardId);
+      const exactIdx = visibleItems.findIndex((item) => item.frame.cardId === pendingLocate.cardId);
       if (exactIdx >= 0) {
-        lastFrameCountRef.current = snapshotFrameCount;
-        setWindowStart(windowStartForIndex(exactIdx, snapshotFrameCount));
+        lastFrameCountRef.current = visibleFrameCount;
+        setWindowStart(windowStartForIndex(exactIdx, visibleFrameCount));
         setPendingLocate(null);
         return;
       }
@@ -1202,7 +1272,7 @@ export function TaskMaterialDrawer({
         typeof pendingLocate.snapshotTotalAtSubmit === 'number' &&
         snapshot.totalFrames > pendingLocate.snapshotTotalAtSubmit;
       if ((pendingLocate.refreshed || totalGrew) && snapshot.totalFrames > snapshot.frames.length) {
-        lastFrameCountRef.current = snapshotFrameCount;
+        lastFrameCountRef.current = visibleFrameCount;
         setPendingLocate(null);
         onToastRef.current?.(
           'info',
@@ -1211,59 +1281,92 @@ export function TaskMaterialDrawer({
       }
       return;
     }
-    if (snapshotFrameCount <= lastFrameCountRef.current) {
+    if (visibleFrameCount <= lastFrameCountRef.current) {
       if (
         pendingLocate.note &&
-        snapshot.frames.some((f) => f.note?.trim() === pendingLocate.note)
+        visibleItems.some((item) => item.frame.note?.trim() === pendingLocate.note)
       ) {
-        const idx = snapshot.frames.findLastIndex((f) => f.note?.trim() === pendingLocate.note);
-        if (idx >= 0) setWindowStart(windowStartForIndex(idx, snapshotFrameCount));
+        const idx = visibleItems.findLastIndex(
+          (item) => item.frame.note?.trim() === pendingLocate.note
+        );
+        if (idx >= 0) setWindowStart(windowStartForIndex(idx, visibleFrameCount));
         setPendingLocate(null);
       }
       return;
     }
-    lastFrameCountRef.current = snapshotFrameCount;
+    lastFrameCountRef.current = visibleFrameCount;
     if (typeof pendingLocate.anchorSeconds === 'number') {
       const targetSec = pendingLocate.anchorSeconds;
-      const matchIdx = snapshot.frames.findIndex(
-        (f) =>
-          typeof f.anchorSeconds === 'number' &&
-          Math.abs(f.anchorSeconds - targetSec) < 0.5 &&
-          (!pendingLocate.note || f.note?.trim() === pendingLocate.note)
+      const matchIdx = visibleItems.findIndex(
+        (item) =>
+          typeof item.frame.anchorSeconds === 'number' &&
+          Math.abs(item.frame.anchorSeconds - targetSec) < 0.5 &&
+          (!pendingLocate.note || item.frame.note?.trim() === pendingLocate.note)
       );
       if (matchIdx >= 0) {
-        setWindowStart(windowStartForIndex(matchIdx, snapshotFrameCount));
+        setWindowStart(windowStartForIndex(matchIdx, visibleFrameCount));
         setPendingLocate(null);
         return;
       }
     }
-    setWindowStart(windowStartForIndex(snapshotFrameCount - 1, snapshotFrameCount));
+    setWindowStart(windowStartForIndex(visibleFrameCount - 1, visibleFrameCount));
     setPendingLocate(null);
-  }, [pendingLocate, snapshot, snapshotFrameCount]);
+  }, [pendingLocate, snapshot, visibleFrameCount, visibleItems]);
 
-  // Clamp lightbox index if snapshot shrank while previewing.
+  // Keep lightbox target locked by cardId, close stale single-frame mark menus,
+  // and keep gallery page synchronized when predecessor frames hide/reappear.
   useEffect(() => {
-    if (lightboxIdx !== null && lightboxIdx >= snapshotFrameCount) {
-      setLightboxIdx(snapshotFrameCount > 0 ? snapshotFrameCount - 1 : null);
+    if (!open) return;
+    if (!lightboxTarget) {
+      if (markMenu?.kind === 'single') setMarkMenu(null);
+      return;
     }
-  }, [lightboxIdx, snapshotFrameCount]);
+    if (resolvedLightbox.shouldCloseSingleMarkMenu) {
+      setMarkMenu((prev) => (prev?.kind === 'single' ? null : prev));
+    }
+    if (resolvedLightbox.nextTarget !== lightboxTarget) {
+      setLightboxTarget(resolvedLightbox.nextTarget);
+    }
+    if (resolvedLightbox.activeIndex !== null) {
+      const expectedWindowStart = windowStartForIndex(
+        resolvedLightbox.activeIndex,
+        visibleFrameCount
+      );
+      setWindowStart((prev) => (prev === expectedWindowStart ? prev : expectedWindowStart));
+    }
+  }, [open, lightboxTarget, resolvedLightbox, markMenu?.kind, visibleFrameCount]);
 
   const moveLightbox = useCallback(
     (nextIdx: number | null): void => {
-      setLightboxIdx(nextIdx);
-      if (nextIdx !== null && snapshotFrameCount > 0) {
-        setWindowStart(windowStartForIndex(nextIdx, snapshotFrameCount));
+      if (nextIdx === null || nextIdx < 0 || nextIdx >= visibleItems.length) {
+        setLightboxTarget(null);
+        setMarkMenu((prev) => (prev?.kind === 'single' ? null : prev));
+        return;
       }
+      const nextItem = visibleItems[nextIdx];
+      if (!nextItem) {
+        setLightboxTarget(null);
+        setMarkMenu((prev) => (prev?.kind === 'single' ? null : prev));
+        return;
+      }
+      setLightboxTarget({ cardId: nextItem.frame.cardId, fallbackIndex: nextIdx });
+      setMarkMenu((prev) =>
+        prev?.kind === 'single' && prev.cardId !== nextItem.frame.cardId ? null : prev
+      );
+      setWindowStart(windowStartForIndex(nextIdx, visibleFrameCount));
     },
-    [snapshotFrameCount]
+    [visibleItems, visibleFrameCount]
   );
 
   const stepLightbox = useCallback(
     (delta: number): void => {
-      const nextIdx = nextLightboxIndex(lightboxIdx, delta, snapshotFrameCount);
+      const nextIdx = nextLightboxIndex(activeLightboxIdx, delta, visibleFrameCount);
+      if (nextIdx !== null) {
+        setMarkMenu((prev) => (prev?.kind === 'single' ? null : prev));
+      }
       moveLightbox(nextIdx);
     },
-    [lightboxIdx, snapshotFrameCount, moveLightbox]
+    [activeLightboxIdx, visibleFrameCount, moveLightbox]
   );
 
   const closeAddForm = useCallback((): void => {
@@ -1289,8 +1392,8 @@ export function TaskMaterialDrawer({
           closeOverflowMenu(true);
           return;
         }
-        if (lightboxIdx !== null) {
-          setLightboxIdx(null);
+        if (lightboxTarget !== null) {
+          setLightboxTarget(null);
           return;
         }
         if (addFormOpen) {
@@ -1316,8 +1419,8 @@ export function TaskMaterialDrawer({
         return;
       }
       if (
-        lightboxIdx !== null &&
-        snapshotFrameCount > 0 &&
+        lightboxOpen &&
+        visibleFrameCount > 0 &&
         (isTopModal(MATERIAL_LIGHTBOX_MODAL_ID) || getTopModalCount() === 0)
       ) {
         if (event.key === 'ArrowRight') {
@@ -1333,8 +1436,9 @@ export function TaskMaterialDrawer({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     open,
-    lightboxIdx,
-    snapshotFrameCount,
+    lightboxTarget,
+    lightboxOpen,
+    visibleFrameCount,
     addFormOpen,
     confirmDeleteCardId,
     confirmBatchDelete,
@@ -1349,7 +1453,7 @@ export function TaskMaterialDrawer({
   const handleConfirmDeleteFrame = useCallback(
     async (cardId: string): Promise<void> => {
       if (!snapshot || !onDeleteFrame || deletingCardId) return;
-      const targetIndex = snapshot.frames.findIndex((f) => f.cardId === cardId);
+      const targetIndex = visibleItems.findIndex((item) => item.frame.cardId === cardId);
       setDeletingCardId(cardId);
       try {
         const ok = await onDeleteFrame(snapshot.taskId, cardId);
@@ -1362,25 +1466,33 @@ export function TaskMaterialDrawer({
             next.delete(cardId);
             return next;
           });
-          const nextCount = Math.max(0, snapshotFrameCount - 1);
+          const nextCount = Math.max(0, visibleFrameCount - 1);
           setWindowStart((start) => clampWindowStart(start, nextCount));
-          if (lightboxIdx !== null) {
-            const removedGlobalIdx = targetIndex >= 0 ? targetIndex : lightboxIdx;
-            moveLightbox(nextCount === 0 ? null : Math.min(removedGlobalIdx, nextCount - 1));
+          if (lightboxTarget?.cardId === cardId) {
+            const remaining = visibleItems.filter((item) => item.frame.cardId !== cardId);
+            setMarkMenu((prev) => (prev?.kind === 'single' ? null : prev));
+            if (remaining.length === 0) {
+              setLightboxTarget(null);
+            } else {
+              const nextIdx = Math.min(targetIndex >= 0 ? targetIndex : 0, remaining.length - 1);
+              const nextItem = remaining[nextIdx]!;
+              setLightboxTarget({ cardId: nextItem.frame.cardId, fallbackIndex: nextIdx });
+              setWindowStart(windowStartForIndex(nextIdx, remaining.length));
+            }
           }
         }
       } finally {
         setDeletingCardId(null);
       }
     },
-    [snapshot, onDeleteFrame, deletingCardId, lightboxIdx, snapshotFrameCount, moveLightbox]
+    [snapshot, onDeleteFrame, deletingCardId, lightboxTarget, visibleFrameCount, visibleItems]
   );
 
   const handleBatchDelete = useCallback(async (): Promise<void> => {
     if (!snapshot || batchDeleting) return;
-    const ids = snapshot.frames
-      .filter((frame) => selectedCardIds.has(frame.cardId))
-      .map((frame) => frame.cardId);
+    const ids = visibleItems
+      .filter((item) => selectedCardIds.has(item.frame.cardId))
+      .map((item) => item.frame.cardId);
     if (ids.length === 0) return;
     setBatchDeleting(true);
     try {
@@ -1423,8 +1535,9 @@ export function TaskMaterialDrawer({
         setMultiSelectMode(false);
       }
       setConfirmBatchDelete(false);
-      setLightboxIdx(null);
-      const approxRemaining = Math.max(0, snapshotFrameCount - summary.okCount);
+      setLightboxTarget(null);
+      setMarkMenu(null);
+      const approxRemaining = Math.max(0, visibleFrameCount - summary.okCount);
       setWindowStart((start) => clampWindowStart(start, approxRemaining));
     } finally {
       setBatchDeleting(false);
@@ -1436,7 +1549,8 @@ export function TaskMaterialDrawer({
     onDeleteFrames,
     onDeleteFrame,
     onToast,
-    snapshotFrameCount
+    visibleFrameCount,
+    visibleItems
   ]);
 
   const toggleCardSelected = useCallback((cardId: string): void => {
@@ -1692,30 +1806,30 @@ export function TaskMaterialDrawer({
 
   if (!open) return null;
 
-  const frames = (snapshot?.frames ?? []).map((frame) => ({
-    ...frame,
-    userFrameValue: Object.prototype.hasOwnProperty.call(markOverrides, frame.cardId)
-      ? (markOverrides[frame.cardId] ?? undefined)
-      : frame.userFrameValue
-  }));
   const applyMarks = async (
     changes: Array<{ cardId: string; value: 'useful' | 'unnecessary' | null }>,
     undo = false
   ): Promise<void> => {
-    if (!snapshot || !window.studydesk?.tasks?.setFrameValues) return;
+    if (!snapshot || !window.studydesk?.tasks?.setFrameValues || changes.length === 0) return;
+    const requestTaskId = snapshot.taskId;
     try {
       const result = await window.studydesk.tasks.setFrameValues({
-        taskId: snapshot.taskId,
+        taskId: requestTaskId,
         changes
       });
       if (!result.ok) {
         onToast?.('error', result.error ?? '标记失败');
         return;
       }
-      setMarkOverrides((previous) => ({
-        ...previous,
-        ...Object.fromEntries(result.changed.map((entry) => [entry.cardId, entry.after]))
-      }));
+      if (activeTaskIdRef.current !== requestTaskId) return;
+      const writtenSeq = nextFrameMarkOpSeq();
+      const overrideUpdates = [
+        ...changes,
+        ...result.changed.map((entry) => ({ cardId: entry.cardId, value: entry.after }))
+      ];
+      setMarkOverrides((previous) =>
+        recordFrameMarkOverrides(previous, overrideUpdates, writtenSeq)
+      );
       setMarkMenu(null);
       if (undo) setMarkUndo(null);
       else if (result.changed.length) {
@@ -1735,69 +1849,137 @@ export function TaskMaterialDrawer({
     kind: 'batch' | 'single',
     ids: string[],
     current?: 'useful' | 'unnecessary'
-  ): ReactElement => (
-    <div className="frame-mark-wrap">
-      <button
-        type="button"
-        className="ghost-button compact frame-mark-button"
-        disabled={!ids.length}
-        aria-expanded={markMenu === kind}
-        onClick={() => setMarkMenu(markMenu === kind ? null : kind)}
-      >
-        标记
-      </button>
-      {markMenu === kind ? (
-        <div className="frame-mark-menu" role="menu">
-          {(
-            [
-              ['useful', '标为有用'],
-              ['unnecessary', '标为废帧'],
-              [null, '清除标记']
-            ] as const
-          ).map(([value, label]) => (
-            <button
-              key={label}
-              type="button"
-              role="menuitem"
-              disabled={kind === 'single' && value === null && !current}
-              onClick={() => void applyMarks(ids.map((cardId) => ({ cardId, value })))}
-            >
-              {label}
-              <span>{kind === 'single' && current === value ? '✓' : ''}</span>
-            </button>
-          ))}
-        </div>
-      ) : null}
-    </div>
-  );
+  ): ReactElement => {
+    const boundSingleCardId = kind === 'single' ? (ids[0] ?? null) : null;
+    const isOpen =
+      kind === 'batch'
+        ? markMenu?.kind === 'batch'
+        : markMenu?.kind === 'single' &&
+          boundSingleCardId !== null &&
+          markMenu.cardId === boundSingleCardId;
+    const lockedSingleCardId =
+      kind === 'single' && isOpen && markMenu?.kind === 'single' ? markMenu.cardId : null;
+    return (
+      <div className="frame-mark-wrap">
+        <button
+          type="button"
+          className="ghost-button compact frame-mark-button"
+          disabled={!ids.length}
+          aria-expanded={isOpen}
+          onClick={() => {
+            if (isOpen) {
+              setMarkMenu(null);
+            } else if (kind === 'batch') {
+              setMarkMenu({ kind: 'batch' });
+            } else if (boundSingleCardId) {
+              setMarkMenu({ kind: 'single', cardId: boundSingleCardId });
+            }
+          }}
+        >
+          标记
+        </button>
+        {isOpen ? (
+          <div className="frame-mark-menu" role="menu">
+            {(
+              [
+                ['useful', '标为有用'],
+                ['unnecessary', '标为废帧'],
+                [null, '清除标记']
+              ] as const
+            ).map(([value, label]) => (
+              <button
+                key={label}
+                type="button"
+                role="menuitem"
+                disabled={kind === 'single' && value === null && !current}
+                onClick={() => {
+                  if (kind === 'single') {
+                    const targetCardId = resolveSingleMarkSubmitTarget(
+                      lockedSingleCardId ? { kind: 'single', cardId: lockedSingleCardId } : null,
+                      activeLightboxFrame?.cardId ?? null
+                    );
+                    if (!targetCardId) {
+                      setMarkMenu(null);
+                      return;
+                    }
+                    void applyMarks([{ cardId: targetCardId, value }]);
+                    return;
+                  }
+                  void applyMarks(ids.map((cardId) => ({ cardId, value })));
+                }}
+              >
+                {label}
+                <span>{kind === 'single' && current === value ? '✓' : ''}</span>
+              </button>
+            ))}
+          </div>
+        ) : null}
+      </div>
+    );
+  };
   const transcripts = snapshot?.transcripts ?? [];
   const summary = snapshot?.summary;
-  const galleryWindow = computeGalleryWindow(frames, windowStart, GALLERY_WINDOW_SIZE);
+  const galleryWindow = computeGalleryWindow(visibleItems, windowStart, GALLERY_WINDOW_SIZE);
   const maxWindowStart = galleryWindow.maxWindowStart;
-  const selectFrame = (index: number, shift: boolean): void => {
-    const frame = frames[index];
-    if (!frame) return;
+  const galleryRangeLabel = formatGalleryRangeLabel(
+    galleryWindow.rangeLabel,
+    wasteFilter.hiddenCount
+  );
+  const toggleHideWaste = (): void => {
+    const nextHide = !wasteFilter.isHiding;
+    setHideWaste(nextHide);
+    if (nextHide) {
+      const nextFilter = buildFilteredGalleryFrames(frames, true);
+      const nextVisibleIds = new Set(nextFilter.visibleItems.map((item) => item.frame.cardId));
+      setSelectedCardIds((prev) => pruneSelectionToVisible(prev, nextVisibleIds));
+      if (selectionAnchorCardId.current && !nextVisibleIds.has(selectionAnchorCardId.current)) {
+        selectionAnchorCardId.current = null;
+      }
+      setConfirmDeleteCardId((prev) => (prev && !nextVisibleIds.has(prev) ? null : prev));
+      setConfirmBatchDelete(false);
+      setWindowStart((prev) => clampWindowStart(prev, nextFilter.visibleItems.length));
+    } else {
+      setWindowStart((prev) => clampWindowStart(prev, frames.length));
+    }
+  };
+  const selectFrame = (visibleIndex: number, shift: boolean): void => {
+    const item = visibleItems[visibleIndex];
+    if (!item) return;
     if (!multiSelectMode) setMultiSelectMode(true);
     if (shift && selectionAnchorCardId.current !== null) {
       const anchorCardId = selectionAnchorCardId.current;
       setSelectedCardIds((previous) =>
         selectFrameRangeByCardId(
-          frames.map((item) => item.cardId),
+          visibleItems.map((entry) => entry.frame.cardId),
           previous,
           anchorCardId,
-          frame.cardId
+          item.frame.cardId
         )
       );
     } else {
-      toggleCardSelected(frame.cardId);
+      toggleCardSelected(item.frame.cardId);
     }
   };
-  const activeLightboxFrame = lightboxIdx !== null ? (frames[lightboxIdx] ?? null) : null;
+  const jumpToGlobalFrame = (targetGlobalIndex: number): void => {
+    const target = frames[targetGlobalIndex];
+    if (!target) return;
+    const targetVisibleIdx = visibleItems.findIndex((item) => item.frame.cardId === target.cardId);
+    setMarkMenu(null);
+    if (targetVisibleIdx >= 0) {
+      moveLightbox(targetVisibleIdx);
+      return;
+    }
+    setHideWaste(false);
+    setLightboxTarget({ cardId: target.cardId, fallbackIndex: targetGlobalIndex });
+    setWindowStart(windowStartForIndex(targetGlobalIndex, frames.length));
+    onToast?.('info', `已显示全部画面以定位原帧 #${targetGlobalIndex + 1}`);
+  };
 
   const windowTimeSpan = (() => {
     if (galleryWindow.visibleFrames.length === 0) return '';
-    const first = galleryWindow.visibleFrames[0]?.anchorSeconds;
-    const last = galleryWindow.visibleFrames[galleryWindow.visibleFrames.length - 1]?.anchorSeconds;
+    const first = galleryWindow.visibleFrames[0]?.frame.anchorSeconds;
+    const last =
+      galleryWindow.visibleFrames[galleryWindow.visibleFrames.length - 1]?.frame.anchorSeconds;
     if (typeof first !== 'number' || typeof last !== 'number') return '';
     return `${formatCoverageClock(first)} – ${formatCoverageClock(last)}`;
   })();
@@ -2142,6 +2324,24 @@ export function TaskMaterialDrawer({
 
       {loading && !snapshot ? (
         <div className="material-inspector-loading">正在读取截图、语音转写与伴看笔记…</div>
+      ) : error && !snapshot ? (
+        <div
+          className="vault-conflict-box material-inspector-error"
+          role="alert"
+          data-testid="inspector-error"
+        >
+          <p>读取任务素材失败：{error}</p>
+          {onRefresh ? (
+            <button
+              type="button"
+              className="paper-button compact"
+              onClick={() => void onRefresh()}
+              data-testid="inspector-retry"
+            >
+              重试
+            </button>
+          ) : null}
+        </div>
       ) : snapshot && !snapshot.ok ? (
         <div className="vault-conflict-box" role="alert">
           无法读取本任务素材：{snapshot.error || '任务不存在或素材已移除'}
@@ -2220,7 +2420,9 @@ export function TaskMaterialDrawer({
                       type="button"
                       className="ghost-button compact"
                       onClick={() =>
-                        setSelectedCardIds(new Set(frames.map((frame) => frame.cardId)))
+                        setSelectedCardIds(
+                          new Set(visibleItems.map((item) => item.frame.cardId))
+                        )
                       }
                     >
                       全选
@@ -2253,6 +2455,29 @@ export function TaskMaterialDrawer({
                   </>
                 ) : null}
                 <StableActionButton
+                  className={`paper-button compact gallery-hide-waste-btn${wasteFilter.isHiding ? ' is-active' : ''}`}
+                  idleLabel={
+                    wasteFilter.isHiding
+                      ? `显示全部 (已藏 ${wasteFilter.hiddenCount})`
+                      : `隐藏废帧 (${wasteFilter.wasteCount})`
+                  }
+                  reserveLabels={[
+                    `隐藏废帧 (${wasteFilter.wasteCount})`,
+                    `显示全部 (已藏 ${wasteFilter.wasteCount})`
+                  ]}
+                  aria-pressed={wasteFilter.isHiding}
+                  disabled={wasteFilter.wasteCount === 0 && !wasteFilter.isHiding}
+                  title={
+                    wasteFilter.wasteCount === 0
+                      ? '当前没有已标记的废帧或重复帧'
+                      : wasteFilter.isHiding
+                        ? '点击重新显示全部画面（原图未删除）'
+                        : '仅在画廊视图隐藏废帧与重复帧，不删除原图'
+                  }
+                  onClick={toggleHideWaste}
+                  data-testid="toggle-hide-waste-frames"
+                />
+                <StableActionButton
                   className={`paper-button compact${multiSelectMode ? ' primary' : ''}`}
                   idleLabel={multiSelectMode ? '退出多选' : '多选管理'}
                   reserveLabels={['多选管理', '退出多选']}
@@ -2282,7 +2507,7 @@ export function TaskMaterialDrawer({
               <div className="gallery-window-bar" data-testid="gallery-window-bar">
                 <div className="gallery-window-meta">
                   <span className="gallery-range-label mono" data-testid="gallery-range-label">
-                    {galleryWindow.rangeLabel}
+                    {galleryRangeLabel}
                   </span>
                   {windowTimeSpan ? (
                     <span className="gallery-time-span mono" data-testid="gallery-time-span">
@@ -2319,7 +2544,7 @@ export function TaskMaterialDrawer({
                       disabled={galleryWindow.windowStart === 0}
                       onClick={() =>
                         setWindowStart((start) =>
-                          nextWindowStart(start, 'prev', frames.length, GALLERY_WINDOW_SIZE)
+                          nextWindowStart(start, 'prev', visibleFrameCount, GALLERY_WINDOW_SIZE)
                         )
                       }
                       data-testid="gallery-window-prev"
@@ -2332,7 +2557,7 @@ export function TaskMaterialDrawer({
                       disabled={galleryWindow.windowStart >= maxWindowStart}
                       onClick={() =>
                         setWindowStart((start) =>
-                          nextWindowStart(start, 'next', frames.length, GALLERY_WINDOW_SIZE)
+                          nextWindowStart(start, 'next', visibleFrameCount, GALLERY_WINDOW_SIZE)
                         )
                       }
                       data-testid="gallery-window-next"
@@ -2356,18 +2581,42 @@ export function TaskMaterialDrawer({
                 <div className="material-empty-box">
                   当前任务还没有可展示的画面截图。可在右上角更多操作中选择「补充画面」手动添加关键截图。
                 </div>
+              ) : visibleItems.length === 0 && wasteFilter.isHiding ? (
+                <div
+                  className="material-empty-box gallery-all-hidden-empty"
+                  data-testid="gallery-all-hidden-empty"
+                >
+                  <p>当前所有画面均已标为废帧并隐藏</p>
+                  <button
+                    type="button"
+                    className="paper-button compact"
+                    onClick={() => setHideWaste(false)}
+                    data-testid="show-all-hidden-frames"
+                  >
+                    显示全部画面
+                  </button>
+                </div>
               ) : (
                 <div className="material-frame-grid" data-testid="inspector-frame-grid">
-                  {galleryWindow.visibleFrames.map((frame, localIdx) => {
-                    const globalIdx = galleryWindow.windowStart + localIdx;
+                  {galleryWindow.visibleFrames.map((item, localIdx) => {
+                    const visibleIdx = galleryWindow.windowStart + localIdx;
+                    const { frame, globalIndex, frameNumber, mark } = item;
                     const checked = selectedCardIds.has(frame.cardId);
                     const showCheckbox = multiSelectMode || checked || selectedCardIds.size > 0;
+                    const thumbTitle =
+                      multiSelectMode || selectedCardIds.size > 0
+                        ? '点击选择画面，Shift 点击连续选择'
+                        : mark.tooltip
+                          ? `${mark.tooltip} · 点击放大查看原图`
+                          : '点击放大查看清晰原图（支持 ← / → 连续翻页）';
                     return (
                       <article
                         key={frame.cardId}
-                        className={`material-frame-card${checked ? ' is-selected' : ''}${frame.userFrameValue === 'unnecessary' ? ' is-unnecessary' : ''}`}
+                        className={`material-frame-card${checked ? ' is-selected' : ''}${mark.cardClassName ? ` ${mark.cardClassName}` : ''}`}
                         data-card-id={frame.cardId}
-                        data-global-index={globalIdx}
+                        data-global-index={globalIndex}
+                        data-mark-state={mark.visualState}
+                        data-mark-source={mark.source}
                         onClick={(event) => {
                           if (
                             (multiSelectMode || selectedCardIds.size > 0) &&
@@ -2375,7 +2624,7 @@ export function TaskMaterialDrawer({
                               'button, input, label, [role=dialog]'
                             )
                           )
-                            selectFrame(globalIdx, event.shiftKey);
+                            selectFrame(visibleIdx, event.shiftKey);
                         }}
                         data-testid="gallery-frame-card"
                       >
@@ -2385,14 +2634,10 @@ export function TaskMaterialDrawer({
                           onClick={(event) => {
                             event.stopPropagation();
                             if (multiSelectMode || selectedCardIds.size > 0)
-                              selectFrame(globalIdx, event.shiftKey);
-                            else moveLightbox(globalIdx);
+                              selectFrame(visibleIdx, event.shiftKey);
+                            else moveLightbox(visibleIdx);
                           }}
-                          title={
-                            multiSelectMode || selectedCardIds.size > 0
-                              ? '点击选择画面，Shift 点击连续选择'
-                              : '点击放大查看清晰原图（支持 ← / → 连续翻页）'
-                          }
+                          title={thumbTitle}
                         >
                           {frame.imageUrl && frame.fileExists ? (
                             <img
@@ -2409,11 +2654,15 @@ export function TaskMaterialDrawer({
                             <span className="material-frame-time mono">{frame.anchorLabel}</span>
                           ) : null}
                           <span className="material-frame-index mono">
-                            #{globalIdx + 1}
-                            {frame.userFrameValue ? (
-                              <span className={`frame-mark-label ${frame.userFrameValue}`}>
-                                {' '}
-                                {frame.userFrameValue === 'useful' ? '有用' : '废'}
+                            <span>#{frameNumber}</span>
+                            {mark.badgeText ? (
+                              <span className={mark.badgeClassName} data-testid="frame-mark-badge">
+                                {mark.badgeText}
+                              </span>
+                            ) : null}
+                            {mark.duplicateHintText ? (
+                              <span className="frame-mark-dup-ref" data-testid="frame-mark-dup-ref">
+                                {mark.duplicateHintText}
                               </span>
                             ) : null}
                           </span>
@@ -2431,14 +2680,14 @@ export function TaskMaterialDrawer({
                               }}
                               onChange={(event) =>
                                 selectFrame(
-                                  globalIdx,
+                                  visibleIdx,
                                   consumeCheckboxShift(
                                     (event?.nativeEvent as MouseEvent | undefined)?.shiftKey ===
                                       true
                                   )
                                 )
                               }
-                              aria-label={`选择第 ${globalIdx + 1} 张画面`}
+                              aria-label={`选择第 ${frameNumber} 张画面`}
                               data-testid={`select-frame-${frame.cardId}`}
                             />
                             <span
@@ -2464,10 +2713,10 @@ export function TaskMaterialDrawer({
                             className="material-frame-select material-frame-select-btn"
                             onClick={(event) => {
                               event.stopPropagation();
-                              selectFrame(globalIdx, event.shiftKey);
+                              selectFrame(visibleIdx, event.shiftKey);
                             }}
                             title="勾选以批量管理画面"
-                            aria-label={`勾选第 ${globalIdx + 1} 张画面`}
+                            aria-label={`勾选第 ${frameNumber} 张画面`}
                             aria-pressed={checked}
                             data-testid={`toggle-select-dot-${frame.cardId}`}
                           >
@@ -2922,8 +3171,8 @@ export function TaskMaterialDrawer({
         </div>
       ) : null}
 
-      {/* Full-Resolution Paper Lightbox (global frame index) */}
-      {activeLightboxFrame ? (
+      {/* Full-Resolution Paper Lightbox (visible frame sequence + global #N reference) */}
+      {activeLightboxFrame && activeLightboxItem && activeLightboxMark ? (
         <div
           ref={lightboxBackdropRef}
           className="cmd-palette-backdrop distill-lightbox-backdrop"
@@ -2934,7 +3183,7 @@ export function TaskMaterialDrawer({
               event.target === event.currentTarget &&
               (isTopModal(MATERIAL_LIGHTBOX_MODAL_ID) || getTopModalCount() === 0)
             ) {
-              setLightboxIdx(null);
+              setLightboxTarget(null);
             }
           }}
           data-testid="lightbox-backdrop"
@@ -2950,7 +3199,8 @@ export function TaskMaterialDrawer({
           >
             <div className="material-lightbox-bar">
               <span className="mono" data-testid="lightbox-counter">
-                {(lightboxIdx ?? 0) + 1} / {frames.length}
+                {(activeLightboxIdx ?? 0) + 1} / {visibleFrameCount}
+                {wasteFilter.isHiding ? ` (#${activeLightboxItem.frameNumber})` : ''}
                 {activeLightboxFrame.anchorLabel
                   ? ` · ${activeLightboxFrame.anchorLabel}`
                   : ''} · {activeLightboxFrame.sourceLabel}
@@ -2961,7 +3211,7 @@ export function TaskMaterialDrawer({
                   [activeLightboxFrame.cardId],
                   activeLightboxFrame.userFrameValue
                 )}
-                {frames.length > 1 ? (
+                {visibleFrameCount > 1 ? (
                   <>
                     <button
                       type="button"
@@ -3029,7 +3279,7 @@ export function TaskMaterialDrawer({
                 <button
                   type="button"
                   className="icon-button"
-                  onClick={() => setLightboxIdx(null)}
+                  onClick={() => setLightboxTarget(null)}
                   aria-label="关闭大图预览"
                   data-testid="close-lightbox"
                 >
@@ -3037,6 +3287,61 @@ export function TaskMaterialDrawer({
                 </button>
               </div>
             </div>
+            {activeLightboxMark.lightbox.hasMark ? (
+              <div
+                className={`material-lightbox-mark-strip is-${activeLightboxMark.lightbox.primaryTone}`}
+                data-testid="lightbox-mark-detail"
+              >
+                <span className="material-lightbox-mark-primary">
+                  {activeLightboxMark.lightbox.primaryText}
+                </span>
+                {activeLightboxMark.lightbox.duplicateTarget ? (
+                  <>
+                    <span className="material-lightbox-mark-sep" aria-hidden="true">
+                      ·
+                    </span>
+                    <button
+                      type="button"
+                      className="material-lightbox-dup-link mono"
+                      onClick={() =>
+                        jumpToGlobalFrame(activeLightboxMark.lightbox.duplicateTarget!.globalIndex)
+                      }
+                      data-testid="lightbox-duplicate-jump"
+                    >
+                      同 #{activeLightboxMark.lightbox.duplicateTarget.frameNumber}
+                      {activeLightboxMark.lightbox.duplicateTarget.anchorLabel
+                        ? ` (${activeLightboxMark.lightbox.duplicateTarget.anchorLabel})`
+                        : ''}
+                    </button>
+                  </>
+                ) : activeLightboxMark.lightbox.unresolvedDuplicate ? (
+                  <span className="material-lightbox-mark-secondary">· 原帧未在当前画廊</span>
+                ) : null}
+                {activeLightboxMark.lightbox.secondaryPrefix ? (
+                  <span className="material-lightbox-mark-secondary">
+                    （{activeLightboxMark.lightbox.secondaryPrefix}
+                    {activeLightboxMark.lightbox.secondaryDuplicateTarget ? (
+                      <>
+                        {' · '}
+                        <button
+                          type="button"
+                          className="material-lightbox-dup-link mono"
+                          onClick={() =>
+                            jumpToGlobalFrame(
+                              activeLightboxMark.lightbox.secondaryDuplicateTarget!.globalIndex
+                            )
+                          }
+                          data-testid="lightbox-duplicate-jump"
+                        >
+                          同 #{activeLightboxMark.lightbox.secondaryDuplicateTarget.frameNumber}
+                        </button>
+                      </>
+                    ) : null}
+                    ）
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
             <div className="material-lightbox-stage">
               <img
                 src={activeLightboxFrame.imageUrl}

@@ -135,6 +135,7 @@ async function startRpcHttpBridge(vpm: VpmService, token: string) {
               'retry_task',
               'cancel_task',
               'read_note',
+              'control_video_distill',
               'get_task_coverage',
               'write_note',
               'mark_task_distilled',

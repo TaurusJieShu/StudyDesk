@@ -12,7 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-blue?style=flat-square" alt="License: GPL-3.0-only" /></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20arm64-black?style=flat-square" alt="macOS 14+ arm64" />
   <img src="https://img.shields.io/badge/Windows-x64-0078D4?style=flat-square" alt="Windows x64" />
-  <img src="https://img.shields.io/badge/MCP-52%20core%20tools-6f42c1?style=flat-square" alt="52 core MCP tools" />
+  <img src="https://img.shields.io/badge/MCP-56%20core%20tools-6f42c1?style=flat-square" alt="56 core MCP tools" />
 </p>
 
 <p align="center"><strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a></p>
@@ -28,34 +28,38 @@ your own vault, captured material stays in the app data directory, and nothing
 is sent anywhere unless you explicitly configure a remote endpoint or invoke an
 optional external tool.
 
-Current release: **0.7.10**. See [CHANGELOG.md](CHANGELOG.md) for the full
+Current release: **0.7.11**. See [CHANGELOG.md](CHANGELOG.md) for the full
 history.
 
-## What's new in v0.7.10
+## What's new in v0.7.11
 
-- **Single-video distillation MCP loop (closes #23)** — six new core MCP
-  tools (`get_app_status`, `start_video_distill`, `get_task`, `retry_task`,
-  `cancel_task`, `read_note`) bring the surface to **52 core tools** (54 with
-  optional local frame-feedback sample collection).
-- **Slimmer learning sidebar and Finished Notes tab** — reorganized to
-  **Companion | Finished | Excerpts**, letting you read pre-distilled notes
-  alongside the video with exact lesson/part matching, timestamp jumps, image
-  lightbox preview, and multi-note switching.
-- **Guaranteed screenshot insertion and dual-focus shortcuts** — fixes dropped
-  companion-note captures, adds fixed-width direct-insert buttons, and introduces
-  `⌘⇧S`/`Ctrl+Shift+S` (direct insert) and `⌘⌥S`/`Ctrl+Alt+S` (crop insert)
-  across both video and editor focus (36 commands, zero conflicts).
-- **1× offline ASR speed restoration and resume stability** — restores 2×/3×
-  recordings via `ffmpeg` `atempo` before offline transcription, fixes exit
-  audio-tail saving, cross-checkpoint deduplication, and manual frame-mark
-  protection.
-- **Security, privacy, and stability across modules** — strict vault/KB
-  isolation with immediate embedding stop, URL query/OAuth `#access_token`/log/
-  title/Windows-path redaction, single-window cold-start guard, durable Chrome
-  MV3 offline audio persistence, PDF/PPT paging draft safety and zoom anchor
-  fixes, practice V3 blackboard concurrency/flush/resume hardening, flashcard
-  deck isolation, editor click-column accuracy, trailing `【series】` pool
-  grouping, and thumbnail cache budget cleanup.
+- **Batch background prepare queue** — persistent unified queue (global 2 /
+  per-platform 1 downloads, 1 pipelined offline ASR worker, 1 muted
+  zero-crosstalk hidden capture worker with foreground same-site yielding) with
+  multi-select batch queueing from the desk homepage and distill pool.
+- **Unlimited default frames, rate-scaled sampling, and pre-sampling** —
+  `max_frames = 0` by default (positive cap enables priority pooling), relying
+  on visual deduplication and PiP/subtitle masking; playback-rate-adjusted
+  video-time intervals with animated-card settle checks; optional
+  `pre_sample: true` (first 5%, 16–60s) before `continue_capture`.
+- **MCP surface upgrade (56 core / 58 with frame feedback)** — adds
+  `control_study_player` (±0.15s seek, side-effect-free JPEG grabs, optional
+  `append_to_task_id`), guarded `remove_task` with configurable retention
+  hours, managed `manage_vault` inside `notes/`, foreground `auto_capture` +
+  `control_video_distill` / `cancel_task` (zero-cookie `yt-dlp`), build
+  fingerprints (`build` / `build_match`), folder projection on `list_notes`,
+  and pagination on `list_scenes`.
+- **Bilibili multi-part N:1 shared notes & Markdown/PDF export** — independent
+  per-part preparation merged into one finished note with cross-part
+  `[P2 04:15]` jumps; Markdown export strips machine frontmatter and bundles
+  `.assets/`; native `printToPDF` generates book-grade A4 PDFs with CJK
+  typography, KaTeX, wrapped code, repeating table headers, and page numbers.
+- **Gallery Agent marks, native safe areas, and fixes #26–#35** — human/AI mark
+  attribution and discard hiding, narrow-sidebar `WebContentsView` safe areas,
+  shared 284 dedup & 20–60s audio chunking, structured `APP_UNREACHABLE` MCP
+  errors, 1× `atempo` sidecar reporting, zero-privacy `build-info.json`,
+  per-hop ASR timeouts with depth-2 bisection and local fallback, Douyin
+  autoplay/identity guards, and `allow_partial_asr: true`.
 
 ## Why StudyDesk
 
@@ -70,7 +74,7 @@ history.
 - **Fast mistake practice** — quick multiple-choice drills, flexible tags, a
   fullscreen questioning flow, and a blackboard for reviewing batches of
   mistakes side by side.
-- **52-tool local MCP server** — connect Claude, Codex, or another external
+- **56-tool local MCP server** — connect Claude, Codex, or another external
   agent directly; the server needs no host Node.js when using a packaged build
   and never puts a token in your client configuration.
 
@@ -127,14 +131,16 @@ tags for mistakes, a fullscreen questioning state that keeps you in flow, and a
 blackboard where batches of mistakes can be compared and worked through side by
 side. Every attempt keeps an evidence chain back to the captured material.
 
-### 52-tool local MCP server
+### 56-tool local MCP server
 
-StudyDesk exposes 52 core tools over a zero-token local stdio server:
+StudyDesk exposes 56 core tools over a zero-token local stdio server:
 
-- 14 VPM-compatible material-pack tools;
-- 6 single-video distillation and app-status tools (start, poll, retry, cancel,
-  read a finished note, capability diagnostics);
-- 7 note writeback and task tools;
+- 14 VPM-compatible material-pack tools (including paginated `list_scenes(offset, limit)`);
+- 10 single-video distillation, foreground player-control, and management tools
+  (status, start with `pre_sample` / `local_video` / `max_frames:0`, poll with
+  preview frames, control including `continue_capture`, retry, cancel, read
+  note, `control_study_player`, guarded `remove_task`, managed `manage_vault`);
+- 7 note writeback and task tools (including `list_notes(include_folders)`);
 - `search_knowledge_base`;
 - 4 learning tools for task coverage, flashcard summaries, due cards, and Anki
   export;
@@ -144,7 +150,7 @@ StudyDesk exposes 52 core tools over a zero-token local stdio server:
 
 When **Settings → Local useful-frame sample library → Collect useful-frame
 samples** is enabled, two additional tools (`mark_frame_feedback` and
-`get_frame_feedback`) appear, bringing the surface to 54 tools. When the
+`get_frame_feedback`) appear, bringing the surface to 58 tools. When the
 setting is off, those tools are hidden from `tools/list`.
 
 The launcher reads the receiver URL and pairing token from local
@@ -196,7 +202,7 @@ npm run package:win
 ## MCP quick start
 
 ```bash
-npm run mcp        # start the 52-core-tool MCP stdio server
+npm run mcp        # start the 56-core-tool MCP stdio server
 npm run mcp:check  # live self-check without printing secrets
 ```
 

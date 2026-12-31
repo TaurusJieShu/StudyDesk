@@ -75,6 +75,12 @@ export interface WebAutoCaptureState {
   pageUrl?: string | null;
   awaitingMediaOwner?: boolean;
   pendingMediaSwitchKey?: string | null;
+  /** True while the session is suspended because the user switched to another lesson. */
+  suspendedForLessonSwitch?: boolean;
+  /** True while media identity conflict / ambiguous boundary quarantines audio accumulation (P1-02). */
+  audioQuarantined?: boolean;
+  /** Monotonic quarantine epoch incremented each time audio quarantine starts (P1-02). */
+  audioQuarantineEpoch?: number;
   /** Strategy snapshot locked when this capture session started. */
   autoFinalizeOnLessonSwitch?: boolean;
 }
@@ -120,9 +126,18 @@ export type WebOpCommand =
   | { op: 'forward' }
   | { op: 'reload' }
   | { op: 'toggle-play' }
-  | { op: 'set-rate'; rate: number }
+  | { op: 'ensure-playing'; expectedMediaKey?: string }
+  | { op: 'ensure-paused'; expectedMediaKey?: string }
+  | { op: 'set-rate'; rate: number; expectedMediaKey?: string }
   | { op: 'step-rate'; delta: number }
   | { op: 'seek-delta'; deltaSeconds: number }
+  | {
+      op: 'seek-absolute';
+      seconds: number;
+      expectedMediaKey?: string;
+      pauseFirst?: boolean;
+      toleranceSeconds?: number;
+    }
   | { op: 'set-output-muted'; muted: boolean }
   | { op: 'toggle-output-mute' }
   | { op: 'highlight-selection'; color?: AnnotationColor }
@@ -136,10 +151,15 @@ export type WebOpCommand =
 
 export interface WebOpResult {
   ok: boolean;
+  code?: string;
   message?: string;
   text?: string;
   annotation?: WebAnnotation;
   error?: string;
+  actualTime?: number;
+  duration?: number | null;
+  paused?: boolean;
+  mediaKey?: string | null;
 }
 
 export const EMPTY_BROWSER_NAV: BrowserNavState = {

@@ -32,6 +32,7 @@ import {
   SplitPaneIcon
 } from './Icons';
 import type { ResizablePaneHandleProps } from './useResizablePane';
+import { clampMenuToSafeRect, toSafeAreaRect } from '../features/studyDesk/nativeViewSafeArea';
 
 interface SidebarNavProps {
   activeModule: ModuleId;
@@ -40,6 +41,7 @@ interface SidebarNavProps {
   distillActive: boolean;
   hiddenModules?: readonly OptionalModuleId[];
   plugins: PluginHealth[];
+  clampToSidebar?: boolean;
   onSelectModule: (id: ModuleId) => void;
   onToggleCollapse: () => void;
   onOpenSearch?: () => void;
@@ -100,6 +102,7 @@ export function SidebarNav({
   distillActive,
   hiddenModules = [],
   plugins,
+  clampToSidebar = false,
   onSelectModule,
   onToggleCollapse,
   onOpenSearch,
@@ -111,14 +114,37 @@ export function SidebarNav({
   ).length;
   const shortcuts = useMemo(() => desktopShortcutLabels(), []);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const asideRef = useRef<HTMLElement>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const menu = contextMenuRef.current;
     if (!menu || !contextMenu) return;
     const rect = menu.getBoundingClientRect();
+    const sidebarRect = clampToSidebar && asideRef.current
+      ? toSafeAreaRect(asideRef.current.getBoundingClientRect())
+      : null;
+    if (sidebarRect) {
+      const clamped = clampMenuToSafeRect({
+        anchorX: contextMenu.x,
+        anchorY: contextMenu.y,
+        menuWidth: rect.width || 180,
+        menuHeight: rect.height || 38,
+        safeRect: sidebarRect,
+        padding: 6
+      });
+      menu.style.maxWidth = `${clamped.maxWidth}px`;
+      menu.style.maxHeight = `${clamped.maxHeight}px`;
+      menu.style.minWidth = '0';
+      menu.style.left = `${clamped.left}px`;
+      menu.style.top = `${clamped.top}px`;
+      return;
+    }
+    menu.style.maxWidth = '';
+    menu.style.maxHeight = '';
+    menu.style.minWidth = '';
     menu.style.left = `${Math.max(0, Math.min(contextMenu.x, window.innerWidth - rect.width))}px`;
     menu.style.top = `${Math.max(0, Math.min(contextMenu.y, window.innerHeight - rect.height))}px`;
-  }, [contextMenu]);
+  }, [clampToSidebar, contextMenu]);
   const primaryModules = CORE_MODULES.filter(
     (item) =>
       item.available &&
@@ -160,6 +186,7 @@ export function SidebarNav({
 
   const sidebar = (
     <aside
+      ref={asideRef}
       className={`snav${collapsed ? ' is-collapsed' : ''}`}
       aria-label="StudyDesk 模块导航"
       aria-hidden={collapsed || undefined}

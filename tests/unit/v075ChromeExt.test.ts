@@ -141,7 +141,7 @@ describe('v0.7.5 Chrome 扩展 manifest 权限红线与 commands', () => {
       suggested_key: { default: 'Alt+Shift+D' },
       description: '开启/停止自动截屏蒸馏'
     });
-    expect(manifest.version).toBe('0.7.10');
+    expect(manifest.version).toBe('0.7.11');
   });
 });
 
@@ -2551,12 +2551,12 @@ function makeLessonPageInfo(overrides: Record<string, unknown> = {}): Record<str
 }
 
 describe('v0.7.5 P2-1 manifest 版本对齐', () => {
-  it('ships extension/manifest.json version 0.7.10 on MV3', () => {
+  it('ships extension/manifest.json version 0.7.11 on MV3', () => {
     const manifest = JSON.parse(read('extension/manifest.json')) as {
       version: string;
       manifest_version: number;
     };
-    expect(manifest.version).toBe('0.7.10');
+    expect(manifest.version).toBe('0.7.11');
     expect(manifest.manifest_version).toBe(3);
   });
 });

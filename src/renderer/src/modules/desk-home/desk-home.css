@@ -1811,13 +1811,42 @@
   transform: translateX(-50%);
   z-index: 30;
   display: flex;
-  gap: 12px;
+  gap: 10px;
   align-items: center;
-  padding: 10px 14px;
+  max-width: calc(100vw - 32px);
+  padding: 9px 14px;
   background: #fbf9f4;
   border: 1px solid #e8e2d8;
-  border-radius: 8px;
+  border-radius: 10px;
   box-shadow: 0 6px 25px #4038201a;
+  white-space: nowrap;
+}
+
+.sdh-selection-count {
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: #3a342c;
+}
+
+.sdh-bulk-prepare-btn {
+  min-width: 112px;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.sdh-fixed-label {
+  display: inline-grid;
+  place-items: center;
+}
+
+.sdh-fixed-label > span {
+  grid-area: 1 / 1;
+}
+
+.sdh-fixed-label > span.is-hidden {
+  visibility: hidden;
 }
 
 .sdh-intake-picks {

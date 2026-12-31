@@ -2,12 +2,14 @@ import type http from 'node:http';
 import type { HttpRouteMatch, PluginKernelContext } from '../../core/contracts';
 import type { VideoDistillServiceApi } from '../../core/contracts';
 import { NotesVault } from '../../entities/notes/notesVault';
+import { parseAdditionalSourcesFromRecord } from '../../entities/notes/distillNote';
 import {
   normalizeGapRange,
   type GapBackfillStartResult,
   type TaskCoverageReport
 } from '../../shared/backfill';
 import {
+  appendPartialAsrDistilledCoverageNote,
   type DistillTask,
   type DistillTaskKind,
   type DistillTaskStatus,
@@ -16,8 +18,12 @@ import {
   type SubmitLocalVideoInput,
   type UpdateDistillTaskInput
 } from '../../shared/tasks';
+import { taskAudioChunkStoreOf } from '../../core/taskStore';
 import { defaultDraftsDir } from './aiDraft';
-import { verifyVaultCompletionForTask } from './vaultPublishJournal';
+import {
+  verifySharedBatchCompletion,
+  verifyVaultCompletionForTask
+} from './vaultPublishJournal';
 import type { PromoteManualSessionInputV07 } from './service';
 import { guardTaskMutationWhileLeased } from './taskOperationLease';
 
@@ -102,7 +108,8 @@ interface GapBackfillRouteApi {
 class HttpError extends Error {
   constructor(
     readonly status: number,
-    message: string
+    message: string,
+    readonly hint?: string
   ) {
     super(message);
     this.name = 'HttpError';
@@ -335,7 +342,8 @@ export function createVideoDistillRoutes(
     id: string,
     patch: Omit<UpdateDistillTaskInput, 'id'>,
     expectedPackId: unknown,
-    notePath?: unknown
+    notePath?: unknown,
+    allowPartialAsr = false
   ): { task: DistillTask; warnings: string[] } | null => {
     const existing = ctx.tasks.getTask(id);
     if (!existing) return null;
@@ -354,18 +362,21 @@ export function createVideoDistillRoutes(
     const materialService = service as VideoDistillServiceApi & {
       getDraftMaterialVersion?: (task: DistillTask) => string | null;
     };
+    const chunkStore = taskAudioChunkStoreOf(ctx.tasks);
     const verification = verifyVaultCompletionForTask({
       vault,
       draftsDir: defaultDraftsDir(ctx.store.root),
       task: existing,
       expectedPackId,
       ...(typeof notePath === 'string' && notePath.trim() ? { notePath } : {}),
+      allowPartialAsr,
+      ...(chunkStore ? { getTaskAudioChunks: (tid: string) => chunkStore.listAudioChunks(tid) } : {}),
       getMaterialVersion: (t) =>
         typeof materialService.getDraftMaterialVersion === 'function'
           ? materialService.getDraftMaterialVersion(t)
           : null
     });
-    if (verification.error) throw new HttpError(409, verification.error);
+    if (verification.error) throw new HttpError(409, verification.error, verification.hint);
     if (existing.status === 'distilled') {
       return { task: existing, warnings: verification.warnings };
     }
@@ -373,8 +384,21 @@ export function createVideoDistillRoutes(
       id,
       status: 'distilled',
       progress: 100,
-      progressLabel: patch.progressLabel || '已蒸馏并写回成品笔记'
+      progressLabel: patch.progressLabel || '已蒸馏并写回成品笔记',
+      ...(verification.partialAsrRescued
+        ? {
+            error: null,
+            coverageNote: appendPartialAsrDistilledCoverageNote(existing.coverageNote)
+          }
+        : {})
     });
+    if (updated && verification.relPath) {
+      ctx.tasks.recordPublishedDistillNote?.({
+        taskId: id,
+        noteRelPath: verification.relPath,
+        packId: existing.packId ?? null
+      });
+    }
     return updated ? { task: updated, warnings: verification.warnings } : null;
   };
   return async (req, res, url) => {
@@ -610,7 +634,169 @@ export function createVideoDistillRoutes(
           return true;
         }
         const id = resolved.taskId;
-        const patched = patchTask(id, patch, body.expectedPackId, body.notePath ?? body.note_path);
+        const notePathArg = body.notePath ?? body.note_path;
+        const allowPartialAsr =
+          body.allow_partial_asr === true || body.allowPartialAsr === true;
+        const routeChunkStore = taskAudioChunkStoreOf(ctx.tasks);
+        const parsedAdditional = parseAdditionalSourcesFromRecord(body, id, body.expectedPackId as string | null | undefined);
+        if (!parsedAdditional.ok) {
+          throw new HttpError(400, parsedAdditional.error);
+        }
+        const additionalSources = parsedAdditional.sources ?? [];
+        if (patch.status === 'distilled' && additionalSources.length > 0) {
+          const targets: Array<{ taskId: string; expectedPackId: unknown }> = [
+            { taskId: id, expectedPackId: body.expectedPackId },
+            ...additionalSources.map((src) => ({
+              taskId: src.taskId,
+              expectedPackId: src.packId
+            }))
+          ];
+          const batchTargets: Array<{ task: DistillTask; expectedPackId: unknown }> = [];
+          const leasedChecked = new Set<string>();
+          for (const target of targets) {
+            const existing = ctx.tasks.getTask(target.taskId);
+            if (!existing) {
+              throw new HttpError(404, `任务不存在：${target.taskId}`);
+            }
+            if (!leasedChecked.has(target.taskId)) {
+              leasedChecked.add(target.taskId);
+              const leaseBlock = guardTaskMutationWhileLeased({
+                taskId: target.taskId,
+                action: 'update',
+                patch: { ...patch } as Record<string, unknown>
+              });
+              if (leaseBlock) throw new HttpError(409, leaseBlock);
+            }
+            batchTargets.push({ task: existing, expectedPackId: target.expectedPackId });
+          }
+          const vault = new NotesVault(ctx.vaultRoot);
+          const materialService = service as VideoDistillServiceApi & {
+            getDraftMaterialVersion?: (task: DistillTask) => string | null;
+          };
+          const verifiedBatch = verifySharedBatchCompletion({
+            vault,
+            draftsDir: defaultDraftsDir(ctx.store.root),
+            targets: batchTargets,
+            ...(typeof notePathArg === 'string' && notePathArg.trim()
+              ? { notePath: notePathArg }
+              : {}),
+            allowPartialAsr,
+            ...(routeChunkStore
+              ? { getTaskAudioChunks: (tid: string) => routeChunkStore.listAudioChunks(tid) }
+              : {}),
+            getMaterialVersion: (t) =>
+              typeof materialService.getDraftMaterialVersion === 'function'
+                ? materialService.getDraftMaterialVersion(t)
+                : null
+          });
+          if (!verifiedBatch.ok) {
+            throw new HttpError(409, verifiedBatch.error, verifiedBatch.hint);
+          }
+          const progressLabel = patch.progressLabel || '已蒸馏并写回成品笔记';
+          const planWarningsById = new Map(
+            verifiedBatch.plans.map((plan) => [plan.task.id, plan.warnings])
+          );
+          let updatedTasks: DistillTask[] = [];
+          let results: Array<{
+            taskId: string;
+            packId: string | null;
+            ok: true;
+            status: DistillTaskStatus;
+            alreadyDistilled: boolean;
+            notePath: string;
+            warnings: string[];
+          }> = [];
+          if (typeof ctx.tasks.completeDistillTasksBatch === 'function') {
+            const committed = ctx.tasks.completeDistillTasksBatch({
+              items: verifiedBatch.plans.map((plan) => ({
+                taskId: plan.task.id,
+                expectedPackId: plan.task.packId ?? null,
+                noteRelPath: plan.relPath,
+                ...(plan.partialAsrRescued
+                  ? {
+                      partialAsrRescued: true,
+                      coverageNote: appendPartialAsrDistilledCoverageNote(plan.task.coverageNote)
+                    }
+                  : {})
+              })),
+              progressLabel
+            });
+            if (!committed.ok) {
+              throw new HttpError(500, `批量结单事务失败，已全部回滚：${committed.error}`);
+            }
+            updatedTasks = committed.tasks;
+            results = committed.results.map((entry) => ({
+              taskId: entry.taskId,
+              packId: entry.packId,
+              ok: true,
+              status: entry.status,
+              alreadyDistilled: entry.alreadyDistilled,
+              notePath: entry.notePath,
+              warnings: planWarningsById.get(entry.taskId) ?? []
+            }));
+          } else {
+            if (verifiedBatch.plans.length > 1) {
+              throw new HttpError(
+                501,
+                '当前任务存储不支持原子批量结单事务（completeDistillTasksBatch），已拒绝本次批量操作且未写入任何任务'
+              );
+            }
+            for (const plan of verifiedBatch.plans) {
+              const alreadyDistilled = plan.task.status === 'distilled';
+              const nextTask = alreadyDistilled
+                ? plan.task
+                : ctx.tasks.updateTask({
+                    id: plan.task.id,
+                    status: 'distilled',
+                    progress: 100,
+                    progressLabel,
+                    ...(plan.partialAsrRescued
+                      ? {
+                          error: null,
+                          coverageNote: appendPartialAsrDistilledCoverageNote(plan.task.coverageNote)
+                        }
+                      : {})
+                  });
+              if (!nextTask) {
+                throw new HttpError(500, `更新任务 ${plan.task.id} 状态失败`);
+              }
+              if (ctx.tasks.recordPublishedDistillNote) {
+                const recorded = ctx.tasks.recordPublishedDistillNote({
+                  taskId: plan.task.id,
+                  noteRelPath: plan.relPath,
+                  packId: plan.task.packId ?? null
+                });
+                if (!recorded) {
+                  throw new HttpError(500, `写入任务 ${plan.task.id} 案头凭据失败`);
+                }
+              }
+              updatedTasks.push(nextTask);
+              results.push({
+                taskId: plan.task.id,
+                packId: plan.task.packId ?? null,
+                ok: true,
+                status: nextTask.status,
+                alreadyDistilled,
+                notePath: plan.relPath,
+                warnings: plan.warnings
+              });
+            }
+          }
+          // Emit change events only after the database transaction commits.
+          for (const updated of updatedTasks) {
+            ctx.events.emit('tasks:changed', { taskId: updated.id });
+          }
+          const allWarnings = verifiedBatch.plans.flatMap((plan) => plan.warnings);
+          sendJson(res, 200, {
+            ok: true,
+            task: updatedTasks[0]!,
+            tasks: updatedTasks,
+            results,
+            ...(allWarnings.length > 0 ? { warnings: allWarnings } : {})
+          });
+          return true;
+        }
+        const patched = patchTask(id, patch, body.expectedPackId, notePathArg, allowPartialAsr);
         if (!patched) {
           sendJson(res, 404, { ok: false, error: `任务不存在：${id}` });
           return true;
@@ -659,7 +845,11 @@ export function createVideoDistillRoutes(
             message: redactRouteSensitiveText(error.message)
           });
         }
-        sendJson(res, error.status, { ok: false, error: error.message });
+        sendJson(res, error.status, {
+          ok: false,
+          error: error.message,
+          ...(error.hint ? { hint: error.hint } : {})
+        });
         return true;
       }
       const message = error instanceof Error ? error.message : String(error);

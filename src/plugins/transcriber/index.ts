@@ -10,7 +10,14 @@ import {
   wavDurationSeconds
 } from './audioConvert';
 import type { AudioConvertErrorKind } from './audioConvert';
-import { sanitizeAsrDiagnostic, type AsrErrorKind, type AsrFailure } from './diagnostics';
+import {
+  sanitizeAsrDiagnostic,
+  type AsrAttemptDiagnostic,
+  type AsrErrorKind,
+  type AsrFailure
+} from './diagnostics';
+
+export type { AsrAttemptDiagnostic, AsrErrorKind, AsrFailure } from './diagnostics';
 
 export {
   AUDIO_CONVERT_TIMEOUT_MS,
@@ -53,6 +60,8 @@ export interface TranscribeAudioFileOutcome {
   /** The original uploaded audio is always kept intact so the user can retry without re-recording. */
   keptRawAudio: boolean;
   errorKind: AudioConvertErrorKind | AsrErrorKind | null;
+  attempts?: AsrAttemptDiagnostic[];
+  chunkDurationSeconds?: number;
   exitCode?: number;
   signal?: NodeJS.Signals;
   stderr?: string;
@@ -124,6 +133,22 @@ export function createTranscriberPlugin(options: TranscriberPluginOptions): Tran
     input: TranscribeAudioFileInput
   ): Promise<TranscribeAudioFileOutcome> => {
     const extension = normalizeAudioExtension(input.extension);
+    if (input.context?.abortSignal?.aborted) {
+      return {
+        ok: false,
+        converted: false,
+        wavPath: null,
+        audioPathUsed: input.audioPath,
+        segments: EMPTY_SEGMENTS,
+        durationSeconds: null,
+        engine: options.transcriber.name,
+        detail: options.transcriber.detail,
+        error: '转写已取消',
+        timedOut: false,
+        keptRawAudio: true,
+        errorKind: 'cancelled'
+      };
+    }
     let wavPath: string | null = null;
     let audioPathUsed: string | null = input.audioPath;
     let converted = false;
@@ -189,6 +214,10 @@ export function createTranscriberPlugin(options: TranscriberPluginOptions): Tran
           error,
           timedOut: result.timedOut ?? false,
           errorKind: result.errorKind ?? null,
+          ...(result.attempts ? { attempts: result.attempts } : {}),
+          ...(result.chunkDurationSeconds !== undefined
+            ? { chunkDurationSeconds: result.chunkDurationSeconds }
+            : {}),
           ...(result.exitCode === undefined ? {} : { exitCode: result.exitCode }),
           ...(result.signal ? { signal: result.signal } : {}),
           ...(stderr ? { stderr } : {})

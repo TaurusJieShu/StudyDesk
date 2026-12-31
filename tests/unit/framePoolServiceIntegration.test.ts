@@ -176,6 +176,7 @@ function startInput(overrides: Partial<StartWebDistillInput> = {}): StartWebDist
     captureAudio: false,
     mediaKey: 'synthetic:item284',
     durationSeconds: 180,
+    maxFrames: 24,
     ...overrides
   };
 }

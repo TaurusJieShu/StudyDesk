@@ -1005,7 +1005,9 @@ describe('Item #242 / #249: NotesPanel structure, stability and no inline top in
     expect(modalRule).toContain('position: fixed');
     expect(modalRule).toContain('inset: 0');
     const noticeRule = /\.notes-floating-notice\s*\{[^}]*\}/.exec(liveCss)?.[0] ?? '';
-    expect(noticeRule).toContain('position: fixed');
+    expect(noticeRule).toContain('position: absolute');
+    expect(noticeRule).toContain('left: 12px');
+    expect(noticeRule).toContain('right: 12px');
     expect(liveCss).toContain('note-lock-status-sizer');
     expect(liveCss).toContain('grid-template-areas');
   });

@@ -147,6 +147,14 @@ export interface StudyDeskApi {
   onDistillAudioFlush?(
     listener: (payload: { taskId: string; reason?: string }) => void
   ): () => void;
+  onDistillManualStop?(
+    listener: (payload: {
+      url: string;
+      mediaKey?: string | null;
+      videoId?: string | null;
+      stopped: boolean;
+    }) => void
+  ): () => void;
   promoteManualSession(input: PromoteManualSessionInput): Promise<DistillTaskActionResult>;
   updateTask(input: UpdateDistillTaskInput): Promise<DistillTaskActionResult>;
   deleteTask(taskId: string): Promise<{ ok: boolean; error?: string }>;

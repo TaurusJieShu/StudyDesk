@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'none'; script-src 'unsafe-inline' blob:; worker-src blob:; connect-src blob:;"
+  />
+  <title>StudyDesk Background Recorder</title>
+</head>
+<body>
+<script>
+(() => {
+  'use strict';
+
+  const WORKLET_CODE = `
+class SdBgTapProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.buf = new Float32Array(2048);
+    this.len = 0;
+    this.callbackCount = 0;
+    this.flushing = false;
+    this.port.onmessage = (ev) => {
+      const msg = ev && ev.data;
+      if (msg && msg.type === 'flush') {
+        this.flushing = true;
+        if (this.len > 0) {
+          this.port.postMessage({ type: 'pcm', samples: this.buf.slice(0, this.len), cb: this.callbackCount, flushed: true });
+          this.len = 0;
+        }
+        this.port.postMessage({ type: 'flushed', cb: this.callbackCount });
+      }
+    };
+  }
+  process(inputs) {
+    if (this.flushing) return false;
+    this.callbackCount += 1;
+    const ch = inputs[0] && inputs[0][0];
+    if (ch && ch.length) {
+      for (let i = 0; i < ch.length; i += 1) {
+        this.buf[this.len++] = ch[i];
+        if (this.len === this.buf.length) {
+          this.port.postMessage({ type: 'pcm', samples: this.buf.slice(0, this.len), cb: this.callbackCount });
+          this.len = 0;
+        }
+      }
+    } else if (this.callbackCount === 1 || this.callbackCount % 50 === 0) {
+      this.port.postMessage({ type: 'hb', cb: this.callbackCount });
+    }
+    return true;
+  }
+}
+registerProcessor('sd-bg-tap', SdBgTapProcessor);
+`;
+
+  let active = null;
+
+  function teardownNodesAndClose(state) {
+    if (!state || state.closed) return;
+    state.closed = true;
+    state.stopped = true;
+    state.recording = false;
+    try {
+      if (state.tap && state.tap.port) state.tap.port.onmessage = null;
+    } catch { /* ignore */ }
+    try {
+      if (state.scriptNode) state.scriptNode.onaudioprocess = null;
+    } catch { /* ignore */ }
+    try { state.source && state.source.disconnect(); } catch { /* ignore */ }
+    try { state.tap && state.tap.disconnect(); } catch { /* ignore */ }
+    try { state.scriptNode && state.scriptNode.disconnect(); } catch { /* ignore */ }
+    try { state.silentGain && state.silentGain.disconnect(); } catch { /* ignore */ }
+    try {
+      if (state.stream) {
+        for (const track of state.stream.getTracks()) {
+          try { track.stop(); } catch { /* ignore */ }
+        }
+      }
+    } catch { /* ignore */ }
+    try {
+      if (state.ctx && state.ctx.state !== 'closed') {
+        void state.ctx.close().catch(() => undefined);
+      }
+    } catch { /* ignore */ }
+  }
+
+  async function stopCapture(sessionId, silent) {
+    if (!active) return null;
+    if (sessionId && active.sessionId !== sessionId && silent !== true) {
+      return null;
+    }
+    const st = active;
+    active = null;
+    // Flush any remaining <2048 buffered worklet samples before tearing down
+    // on a normal stop (never flush after track-ended).
+    if (!silent && st.trackEndedAt === null && st.audioTrack && st.audioTrack.readyState === 'live' && st.tap && st.tap.port && !st.closed) {
+      await new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (st.flushDone === finish) st.flushDone = null;
+          resolve();
+        };
+        st.flushDone = finish;
+        const timer = setTimeout(finish, 300);
+        try {
+          st.tap.port.postMessage({ type: 'flush' });
+        } catch {
+          finish();
+        }
+      });
+    }
+    const stats = {
+      sessionId: st.sessionId,
+      sampleRate: st.sampleRate,
+      samplesSent: st.samplesSent,
+      durationSec: st.sampleRate > 0 ? st.samplesSent / st.sampleRate : 0,
+      callbacks: st.callbacks,
+      captureMode: st.captureMode,
+      trackReadyStateBeforeStop: st.audioTrack ? st.audioTrack.readyState : 'ended',
+      trackEndedBeforeStop: st.trackEndedAt !== null
+    };
+    st.stopped = true;
+    st.recording = false;
+    try {
+      if (st.tap && st.tap.port) st.tap.port.onmessage = null;
+    } catch { /* ignore */ }
+    try {
+      if (st.scriptNode) st.scriptNode.onaudioprocess = null;
+    } catch { /* ignore */ }
+    try { st.source && st.source.disconnect(); } catch { /* ignore */ }
+    try { st.tap && st.tap.disconnect(); } catch { /* ignore */ }
+    try { st.scriptNode && st.scriptNode.disconnect(); } catch { /* ignore */ }
+    try { st.silentGain && st.silentGain.disconnect(); } catch { /* ignore */ }
+    try {
+      for (const track of st.stream.getTracks()) {
+        try { track.stop(); } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
+    try {
+      if (st.ctx.state !== 'closed') await st.ctx.close();
+    } catch { /* ignore */ }
+    st.closed = true;
+    stats.trackReadyStateAfterStop = st.audioTrack ? st.audioTrack.readyState : 'ended';
+    stats.contextStateAfterStop = st.ctx.state;
+    if (!silent) {
+      window.sdBgRecorder.sendEvent(st.sessionId, 'stopped', stats);
+    }
+    return stats;
+  }
+
+  async function startCapture(sessionId, options) {
+    await stopCapture(null, true);
+    const startedAt = performance.now();
+    // A0 verified: explicitly disable WebRTC APM so steady lecture audio is never attenuated 10-27 dB.
+    const audioConstraint =
+      options && options.audioConstraints !== undefined
+        ? options.audioConstraints
+        : { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+
+    const stream = await navigator.mediaDevices.getDisplayMedia({
+      video: true,
+      audio: audioConstraint
+    });
+
+    // Immediately stop video tracks; background prepare only keeps the audio loopback track.
+    const videoTracks = stream.getVideoTracks();
+    for (const vt of videoTracks) {
+      try { vt.stop(); } catch { /* ignore */ }
+    }
+    const audioTracks = stream.getAudioTracks();
+    if (audioTracks.length === 0) {
+      for (const t of stream.getTracks()) {
+        try { t.stop(); } catch { /* ignore */ }
+      }
+      throw new Error('getDisplayMedia returned no audio track');
+    }
+
+    const audioTrack = audioTracks[0];
+    const ctx = new AudioContext();
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
+    const source = ctx.createMediaStreamSource(new MediaStream([audioTrack]));
+    const silentGain = ctx.createGain();
+    silentGain.gain.value = 0;
+
+    const state = {
+      sessionId,
+      stream,
+      audioTrack,
+      ctx,
+      source,
+      tap: null,
+      scriptNode: null,
+      silentGain,
+      captureMode: 'worklet',
+      sampleRate: ctx.sampleRate,
+      samplesSent: 0,
+      callbacks: 0,
+      trackEndedAt: null,
+      flushDone: null,
+      stopped: false,
+      closed: false,
+      recording: true
+    };
+    active = state;
+
+    // A0 pitfall #2: AudioWorklet continues emitting trailing silence after track-ended.
+    // Disconnect and close AudioContext IMMEDIATELY on track-ended.
+    audioTrack.addEventListener('ended', () => {
+      if (state.trackEndedAt !== null) return;
+      state.trackEndedAt = performance.now();
+      const samplesSent = state.samplesSent;
+      const readyState = audioTrack.readyState;
+      const done = state.flushDone;
+      state.flushDone = null;
+      teardownNodesAndClose(state);
+      if (active === state) active = null;
+      if (typeof done === 'function') done();
+      window.sdBgRecorder.sendEvent(sessionId, 'track-ended', {
+        at: state.trackEndedAt,
+        samplesSent,
+        readyState,
+        contextClosedImmediately: true
+      });
+    });
+
+    let workletReady = false;
+    const canUseWorklet =
+      Boolean(ctx.audioWorklet && typeof ctx.audioWorklet.addModule === 'function') &&
+      typeof AudioWorkletNode === 'function';
+
+    if (canUseWorklet) {
+      const blobUrl = URL.createObjectURL(
+        new Blob([WORKLET_CODE], { type: 'application/javascript' })
+      );
+      try {
+        await ctx.audioWorklet.addModule(blobUrl);
+      } finally {
+        URL.revokeObjectURL(blobUrl);
+      }
+      const tap = new AudioWorkletNode(ctx, 'sd-bg-tap');
+      state.tap = tap;
+      source.connect(tap);
+      tap.connect(silentGain);
+      silentGain.connect(ctx.destination);
+
+      let readyResolve = null;
+      const readyPromise = new Promise((resolve) => {
+        readyResolve = resolve;
+      });
+      const readyTimer = setTimeout(() => {
+        if (readyResolve) {
+          const fn = readyResolve;
+          readyResolve = null;
+          fn(false);
+        }
+      }, 2500);
+
+      tap.port.onmessage = (ev) => {
+        if (state.stopped || state.closed || audioTrack.readyState === 'ended') return;
+        const msg = ev.data;
+        if (!msg) return;
+        state.callbacks = msg.cb || state.callbacks + 1;
+        if (readyResolve) {
+          const fn = readyResolve;
+          readyResolve = null;
+          clearTimeout(readyTimer);
+          fn(true);
+        }
+        if (msg.type === 'pcm' && state.recording && msg.samples && msg.samples.length > 0) {
+          const arr = msg.samples instanceof Float32Array ? msg.samples : new Float32Array(msg.samples);
+          state.samplesSent += arr.length;
+          window.sdBgRecorder.sendChunk(sessionId, state.sampleRate, arr);
+        } else if (msg.type === 'flushed' && typeof state.flushDone === 'function') {
+          const done = state.flushDone;
+          state.flushDone = null;
+          done();
+        }
+      };
+
+      workletReady = await readyPromise;
+    } else if (typeof ctx.createScriptProcessor === 'function') {
+      // Fallback strictly when AudioWorklet is unavailable.
+      state.captureMode = 'script-processor';
+      const scriptNode = ctx.createScriptProcessor(2048, 1, 1);
+      state.scriptNode = scriptNode;
+      let readyResolve = null;
+      const readyPromise = new Promise((resolve) => {
+        readyResolve = resolve;
+      });
+      const readyTimer = setTimeout(() => {
+        if (readyResolve) {
+          const fn = readyResolve;
+          readyResolve = null;
+          fn(false);
+        }
+      }, 2500);
+      scriptNode.onaudioprocess = (ev) => {
+        if (state.stopped || state.closed || audioTrack.readyState === 'ended') return;
+        state.callbacks += 1;
+        if (readyResolve) {
+          const fn = readyResolve;
+          readyResolve = null;
+          clearTimeout(readyTimer);
+          fn(true);
+        }
+        if (!state.recording) return;
+        const input = ev.inputBuffer.getChannelData(0);
+        if (input && input.length > 0) {
+          const copy = new Float32Array(input.length);
+          copy.set(input);
+          state.samplesSent += copy.length;
+          window.sdBgRecorder.sendChunk(sessionId, state.sampleRate, copy);
+        }
+      };
+      source.connect(scriptNode);
+      scriptNode.connect(silentGain);
+      silentGain.connect(ctx.destination);
+      workletReady = await readyPromise;
+    } else {
+      teardownNodesAndClose(state);
+      if (active === state) active = null;
+      throw new Error('AudioWorklet and ScriptProcessor are both unavailable');
+    }
+
+    const endedDuringInit = state.stopped || state.closed || audioTrack.readyState === 'ended';
+    if (!workletReady || endedDuringInit) {
+      teardownNodesAndClose(state);
+      if (active === state) active = null;
+      if (endedDuringInit) {
+        throw new Error('Audio capture ended while initializing');
+      }
+    }
+
+    return {
+      sessionId,
+      sampleRate: ctx.sampleRate,
+      contextState: ctx.state,
+      trackReadyState: audioTrack.readyState,
+      trackSettings: typeof audioTrack.getSettings === 'function' ? audioTrack.getSettings() : null,
+      audioTrackCount: audioTracks.length,
+      videoTrackCount: videoTracks.length,
+      captureMode: state.captureMode,
+      workletReady,
+      attachLatencyMs: performance.now() - startedAt
+    };
+  }
+
+  window.sdBgRecorder.onCommand(async (cmd) => {
+    try {
+      if (!cmd || typeof cmd !== 'object') return;
+      if (cmd.op === 'start') {
+        const res = await startCapture(cmd.sessionId, cmd.options);
+        window.sdBgRecorder.reply(cmd.reqId, { ok: true, data: res });
+      } else if (cmd.op === 'stop') {
+        const res = await stopCapture(cmd.sessionId, false);
+        window.sdBgRecorder.reply(cmd.reqId, { ok: true, data: res });
+      } else {
+        window.sdBgRecorder.reply(cmd.reqId, { ok: false, error: 'Unknown op: ' + String(cmd.op) });
+      }
+    } catch (err) {
+      const msg = err && (err.name || err.message)
+        ? String(err.name || 'Error') + ': ' + String(err.message || '')
+        : String(err);
+      window.sdBgRecorder.reply(cmd.reqId, { ok: false, error: msg });
+    }
+  });
+})();
+</script>
+</body>
+</html>

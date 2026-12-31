@@ -90,7 +90,7 @@ test('gallery and lightbox soft marks preserve files and support undo', async ({
     await expect(grid.locator('.material-frame-card')).toHaveCount(3);
     await expect(grid.locator('.frame-mark-label.useful')).toHaveText('有用');
     await expect(grid.locator('.frame-mark-label.unnecessary')).toHaveText('废');
-    await expect(grid.locator('.is-unnecessary img')).toHaveCSS('opacity', '0.68');
+    await expect(grid.locator('.is-unnecessary img')).toHaveCSS('opacity', '0.45');
     await expect(grid.locator('button[title="从素材中删除这张画面"]')).toHaveCount(3);
     await grid.locator('.material-frame-card').nth(0).locator('.material-frame-select-btn').click();
     await grid.locator('.material-frame-card').nth(2).locator('input[type=checkbox]').check();

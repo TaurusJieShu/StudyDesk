@@ -7,7 +7,10 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   clampDistillIntervalSeconds,
+  clampDistillMaxFrames,
+  clampOpenAiAsrTimeoutSeconds,
   DEFAULT_STUDYDESK_SETTINGS,
+  isValidOpenAiAsrTimeoutSeconds,
   maskApiKey,
   type AsrMode,
   type AsrProvider,
@@ -23,6 +26,7 @@ import {
   type TestEndpointResult,
   type UpdateSettingsInput
 } from '../shared/settings';
+import { readAppBuildInfo } from './buildInfo';
 import { sanitizeHiddenModules } from '../shared/modules';
 import type {
   LocalVideoHostingMode,
@@ -179,6 +183,12 @@ function mergeEndpoint(defaults: OpenAiEndpointConfig, raw: unknown): OpenAiEndp
       : typeof record.language === 'string'
         ? record.language.trim() || undefined
         : undefined;
+  const requestTimeoutSeconds =
+    record.requestTimeoutSeconds === undefined
+      ? defaults.requestTimeoutSeconds
+      : isValidOpenAiAsrTimeoutSeconds(record.requestTimeoutSeconds)
+        ? record.requestTimeoutSeconds
+        : undefined;
   return {
     enabled: booleanValue(record.enabled, defaults.enabled),
     baseUrl:
@@ -199,7 +209,8 @@ function mergeEndpoint(defaults: OpenAiEndpointConfig, raw: unknown): OpenAiEndp
         : record.model === undefined
           ? defaults.model
           : defaults.model,
-    ...(language ? { language } : {})
+    ...(language ? { language } : {}),
+    ...(requestTimeoutSeconds !== undefined ? { requestTimeoutSeconds } : {})
   };
 }
 
@@ -208,7 +219,8 @@ const ENDPOINT_DEFAULT_KEYS: ReadonlySet<string> = new Set([
   'baseUrl',
   'apiKey',
   'model',
-  'language'
+  'language',
+  'requestTimeoutSeconds'
 ]);
 const EMBEDDING_DEFAULT_KEYS: ReadonlySet<string> = new Set([
   ...ENDPOINT_DEFAULT_KEYS,
@@ -237,12 +249,13 @@ function endpointSubtreeIsWellTyped(raw: unknown, includesDimensions = false): b
   if (!Object.keys(raw).every((key) => knownKeys.has(key))) {
     if ('baseUrl' in raw || 'apiKey' in raw || 'enabled' in raw) return false;
   }
-  const { enabled, baseUrl, apiKey, model, language, dimensions } = raw as {
+  const { enabled, baseUrl, apiKey, model, language, requestTimeoutSeconds, dimensions } = raw as {
     enabled?: unknown;
     baseUrl?: unknown;
     apiKey?: unknown;
     model?: unknown;
     language?: unknown;
+    requestTimeoutSeconds?: unknown;
     dimensions?: unknown;
   };
   if (enabled !== undefined && typeof enabled !== 'boolean') return false;
@@ -251,6 +264,12 @@ function endpointSubtreeIsWellTyped(raw: unknown, includesDimensions = false): b
   if (apiKey !== undefined && typeof apiKey !== 'string') return false;
   if (model !== undefined && (typeof model !== 'string' || !model.trim())) return false;
   if (language !== undefined && typeof language !== 'string') return false;
+  if (
+    requestTimeoutSeconds !== undefined &&
+    !isValidOpenAiAsrTimeoutSeconds(requestTimeoutSeconds)
+  ) {
+    return false;
+  }
   if (
     includesDimensions &&
     dimensions !== undefined &&
@@ -290,6 +309,7 @@ function formatEndpointDamage(path: SettingsEndpointPath, damage: SettingsEndpoi
 
 function cloneDefaults(): StudyDeskSettings {
   return {
+    agent: { ...DEFAULT_STUDYDESK_SETTINGS.agent },
     vaultDir: null,
     frameFeedbackEnabled: DEFAULT_STUDYDESK_SETTINGS.frameFeedbackEnabled,
     frameFeedbackMaxMb: DEFAULT_STUDYDESK_SETTINGS.frameFeedbackMaxMb,
@@ -318,6 +338,7 @@ const BRAND_LOGOS: readonly BrandLogoId[] = ['owl', 'fox', 'bear', 'cat'];
 export function sanitizeSettings(raw: unknown): StudyDeskSettings {
   const record = isRecord(raw) ? raw : {};
   const defaults = cloneDefaults();
+  const agent = isRecord(record.agent) ? record.agent : {};
   const asr = isRecord(record.asr) ? record.asr : {};
   const distill = isRecord(record.distill) ? record.distill : {};
   const appearance = isRecord(record.appearance) ? record.appearance : {};
@@ -350,6 +371,10 @@ export function sanitizeSettings(raw: unknown): StudyDeskSettings {
       }
     : damagedEndpointPlaceholder(defaults.embedding);
   return {
+    agent: {
+      mutableWindowHours: typeof agent.mutableWindowHours === 'number' && Number.isInteger(agent.mutableWindowHours) && agent.mutableWindowHours >= 0 && agent.mutableWindowHours <= 8760 ? agent.mutableWindowHours : defaults.agent.mutableWindowHours,
+      vaultOrganizeEnabled: typeof agent.vaultOrganizeEnabled === 'boolean' ? agent.vaultOrganizeEnabled : defaults.agent.vaultOrganizeEnabled
+    },
     vaultDir:
       typeof record.vaultDir === 'string' && record.vaultDir.trim() ? record.vaultDir.trim() : null,
     frameFeedbackEnabled: record.frameFeedbackEnabled === true,
@@ -379,6 +404,9 @@ export function sanitizeSettings(raw: unknown): StudyDeskSettings {
         numberValue(distill.defaultIntervalSeconds, defaults.distill.defaultIntervalSeconds),
         defaults.distill.defaultIntervalSeconds
       ),
+      ...(typeof distill.defaultMaxFrames === 'number' && Number.isFinite(distill.defaultMaxFrames)
+        ? { defaultMaxFrames: clampDistillMaxFrames(distill.defaultMaxFrames) }
+        : {}),
       captureAudio: booleanValue(distill.captureAudio, defaults.distill.captureAudio),
       autoStartOnPlay: booleanValue(distill.autoStartOnPlay, false),
       autoFinalizeOnLessonSwitch: booleanValue(
@@ -757,6 +785,12 @@ function invalidEndpointField(raw: unknown, includesDimensions: boolean): string
     return 'model';
   if (raw.language !== undefined && typeof raw.language !== 'string') return 'language';
   if (
+    raw.requestTimeoutSeconds !== undefined &&
+    !isValidOpenAiAsrTimeoutSeconds(raw.requestTimeoutSeconds)
+  ) {
+    return 'requestTimeoutSeconds';
+  }
+  if (
     includesDimensions &&
     raw.dimensions !== undefined &&
     (typeof raw.dimensions !== 'number' || !Number.isFinite(raw.dimensions) || raw.dimensions <= 0)
@@ -789,6 +823,14 @@ function applyEndpointUpdate(
     if (language) target.language = language;
     else delete target.language;
   }
+  if (patch.requestTimeoutSeconds === null) {
+    delete target.requestTimeoutSeconds;
+  } else if (
+    typeof patch.requestTimeoutSeconds === 'number' &&
+    Number.isFinite(patch.requestTimeoutSeconds)
+  ) {
+    target.requestTimeoutSeconds = clampOpenAiAsrTimeoutSeconds(patch.requestTimeoutSeconds);
+  }
   if (patch.apiKey !== undefined) {
     if (patch.apiKey === '') target.apiKey = '';
     else if (patch.apiKey.trim()) target.apiKey = patch.apiKey.trim();
@@ -800,6 +842,7 @@ function applySettingsPatch(
   patch: UpdateSettingsInput
 ): StudyDeskSettings {
   const next: StudyDeskSettings = {
+    agent: { ...base.agent },
     vaultDir: patch.vaultDir === undefined ? base.vaultDir : patch.vaultDir,
     frameFeedbackEnabled:
       typeof patch.frameFeedbackEnabled === 'boolean'
@@ -820,6 +863,11 @@ function applySettingsPatch(
     plugins: { hiddenModules: [...base.plugins.hiddenModules] },
     shortcuts: { ...base.shortcuts }
   };
+  if (patch.agent) {
+    const hours = patch.agent.mutableWindowHours;
+    if (typeof hours === 'number' && Number.isInteger(hours) && hours >= 0 && hours <= 8760) next.agent.mutableWindowHours = hours;
+    if (typeof patch.agent.vaultOrganizeEnabled === 'boolean') next.agent.vaultOrganizeEnabled = patch.agent.vaultOrganizeEnabled;
+  }
   if (patch.asr) {
     if (patch.asr.mode !== undefined) next.asr.mode = patch.asr.mode;
     if (patch.asr.provider !== undefined) next.asr.provider = patch.asr.provider;
@@ -847,6 +895,9 @@ function applySettingsPatch(
         patch.distill.defaultIntervalSeconds,
         next.distill.defaultIntervalSeconds
       );
+    }
+    if (patch.distill.defaultMaxFrames !== undefined) {
+      next.distill.defaultMaxFrames = clampDistillMaxFrames(patch.distill.defaultMaxFrames);
     }
     if (patch.distill.captureAudio !== undefined) {
       next.distill.captureAudio = patch.distill.captureAudio;
@@ -1079,6 +1130,7 @@ function publicEndpoint(config: OpenAiEndpointConfig): {
   apiKeyPreview: string;
   model: string;
   language?: string;
+  requestTimeoutSeconds?: number;
 } {
   const language = config.language?.trim();
   const baseUrl =
@@ -1089,7 +1141,10 @@ function publicEndpoint(config: OpenAiEndpointConfig): {
     hasApiKey: Boolean(config.apiKey.trim()),
     apiKeyPreview: maskApiKey(config.apiKey),
     model: config.model,
-    ...(language ? { language } : {})
+    ...(language ? { language } : {}),
+    ...(config.requestTimeoutSeconds !== undefined
+      ? { requestTimeoutSeconds: config.requestTimeoutSeconds }
+      : {})
   };
 }
 
@@ -1104,7 +1159,9 @@ export function toPublicSettings(
   const courseSessionDir =
     options.courseSessionDir ??
     (options.userDataDir ? courseSessionDirFor(options.userDataDir) : undefined);
+  const displayVersion = readAppBuildInfo()?.displayVersion;
   return {
+    agent: { ...settings.agent },
     asr: {
       mode: settings.asr.mode,
       provider: settings.asr.provider,
@@ -1129,6 +1186,7 @@ export function toPublicSettings(
       settings.vaultDir && path.resolve(settings.vaultDir) !== path.resolve(vaultPath)
         ? settings.vaultDir
         : null,
+    ...(displayVersion ? { displayVersion } : {}),
     configPath,
     courseSessionDir
   };
@@ -1146,6 +1204,9 @@ export function toSettingsSummary(
     defaultDetectionMode: settings.distill.defaultDetectionMode,
     defaultSensitivity: settings.distill.defaultSensitivity,
     defaultIntervalSeconds: settings.distill.defaultIntervalSeconds,
+    ...(settings.distill.defaultMaxFrames !== undefined
+      ? { defaultMaxFrames: settings.distill.defaultMaxFrames }
+      : {}),
     captureAudio: settings.distill.captureAudio,
     autoStartOnPlay: Boolean(settings.distill.autoStartOnPlay),
     autoFinalizeOnLessonSwitch: settings.distill.autoFinalizeOnLessonSwitch,

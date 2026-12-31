@@ -64,7 +64,18 @@ import {
   type DistillQueueStatusFilter,
   type DistillQueueViewMode
 } from '../../../shared/distillQueueGrouping';
-import type { LocalVideoHostingMode } from '../../../shared/tasks';
+import type {
+  LocalVideoHostingMode,
+  SceneSensitivity,
+  WebDistillDetectionMode
+} from '../../../shared/tasks';
+import {
+  formatPrepareEnqueueToast,
+  type PrepareBatchItemRecord,
+  type PrepareBatchView,
+  type PrepareQueueBridgeApi
+} from '../../../shared/types';
+import { PrepareBatchSummary } from '../ui/PrepareBatchSummary';
 import { isSameLessonUrl } from '../../../shared/url';
 import {
   isDistillContentPresetId,
@@ -91,6 +102,7 @@ import {
   TrashIcon
 } from '../ui/Icons';
 import { renderPaperMarkdown } from '../ui/MarkdownRenderer';
+import { nextFrameMarkOpSeq } from '../ui/frameMarkDisplay';
 import {
   TaskMaterialDrawer,
   FixedLabelButtonContent as FixedButtonLabels,
@@ -109,6 +121,76 @@ import { PipelineModal } from '../ui/PipelineModal';
 import { pipelineBridge } from '../ui/pipelineBridge';
 import { buildQuickTaskSummary, cleanTaskDisplayTitle } from '../ui/taskHumanSummary';
 import '../styles/distill-subview.css';
+
+export interface TaskInspectorRequestOptions {
+  keepScroll?: boolean;
+  silent?: boolean;
+}
+
+export interface TaskInspectorRequestCoordinator<TSnap, TCov> {
+  nextSeq: () => number;
+  getSeq: () => number;
+  getActiveTaskId: () => string | null;
+  setActiveTaskId: (taskId: string) => void;
+  getSnapshotTaskId: () => string | null;
+  nextSnapshotFetchSeq: () => number;
+  inspectTask: (taskId: string) => Promise<TSnap>;
+  getTaskCoverage?: (taskId: string) => Promise<TCov | null>;
+  onStartNonSilent: (params: { taskId: string; switchingTask: boolean }) => void;
+  onSuccess: (params: {
+    taskId: string;
+    snapshot: TSnap;
+    coverage: TCov | null;
+    snapshotFetchSeq: number;
+  }) => void;
+  onError: (params: {
+    taskId: string;
+    message: string;
+    silent: boolean;
+    hasRenderedSnapshot: boolean;
+  }) => void;
+  onFinallyLatest: (taskId: string) => void;
+}
+
+/**
+ * Shared inspector request coordinator: whichever request holds the latest sequence
+ * for the active task always clears `loading` in `finally` (even when `silent: true`
+ * superseded an earlier manual/initial load), and errors with no rendered snapshot
+ * surface an inline retry state instead of leaving the drawer stuck loading.
+ */
+export async function runTaskInspectorRequest<TSnap, TCov>(
+  taskId: string,
+  options: TaskInspectorRequestOptions | undefined,
+  coordinator: TaskInspectorRequestCoordinator<TSnap, TCov>
+): Promise<void> {
+  const seq = coordinator.nextSeq();
+  const silent = options?.silent === true;
+  const switchingTask = coordinator.getActiveTaskId() !== taskId && !options?.keepScroll;
+  coordinator.setActiveTaskId(taskId);
+  if (!silent) {
+    coordinator.onStartNonSilent({ taskId, switchingTask });
+  }
+  const snapshotFetchSeq = coordinator.nextSnapshotFetchSeq();
+  try {
+    const [snapshot, coverage] = await Promise.all([
+      coordinator.inspectTask(taskId),
+      coordinator.getTaskCoverage
+        ? coordinator.getTaskCoverage(taskId).catch(() => null)
+        : Promise.resolve(null)
+    ]);
+    if (coordinator.getSeq() !== seq || coordinator.getActiveTaskId() !== taskId) return;
+    coordinator.onSuccess({ taskId, snapshot, coverage, snapshotFetchSeq });
+  } catch (error) {
+    if (coordinator.getSeq() !== seq || coordinator.getActiveTaskId() !== taskId) return;
+    const message = error instanceof Error ? error.message : String(error);
+    const hasRenderedSnapshot = coordinator.getSnapshotTaskId() === taskId;
+    coordinator.onError({ taskId, message, silent, hasRenderedSnapshot });
+  } finally {
+    if (coordinator.getSeq() === seq && coordinator.getActiveTaskId() === taskId) {
+      coordinator.onFinallyLatest(taskId);
+    }
+  }
+}
 
 interface DistillQueueModuleProps {
   state: AppState | null;
@@ -168,6 +250,12 @@ interface DistillQueueModuleProps {
   }) => Promise<TaskOpenWebSourceResult>;
   /** Append `media/videos/` to the Vault `.gitignore`. */
   onEnsureVideoGitignore?: () => Promise<EnsureVideoGitignoreResult>;
+  /** Injectable prepare queue batches (SSR tests/previews). */
+  prepareBatches?: PrepareBatchView[];
+  /** Default expanded batch ids (SSR tests/previews). */
+  defaultExpandedBatchIds?: readonly string[];
+  /** Injectable prepare queue bridge (defaults to `window.studyDesk?.prepareQueue`). */
+  prepareQueueClient?: PrepareQueueBridgeApi;
   sessionCache?: { queue?: QueueSessionState };
 }
 
@@ -321,22 +409,209 @@ export function localPresetFormFor(profile: DistillContentPresetId | undefined):
 }
 
 /**
- * Only explicit user tweaks (or a missing preset) may override the preset's
- * detection mode/interval; otherwise the service owns preset defaults.
+ * Only explicit user tweaks (or global advanced mode / missing preset) may
+ * override preset defaults. Whenever a user touches a control on a preset,
+ * `contentUseAdvanced: true` is sent explicitly while untouched fields inherit
+ * global advanced settings (when enabled) or stay omitted so the preset owns them.
  */
 export function localFormSubmissionOverrides(input: {
   profile?: DistillContentPresetId;
+  settingsUseAdvanced?: boolean;
+  defaultDetectionMode?: WebDistillDetectionMode;
+  defaultSensitivity?: SceneSensitivity;
+  defaultIntervalSeconds?: number;
   frameModeTouched: boolean;
   intervalTouched: boolean;
   frameMode: 'hybrid' | 'scene' | 'interval';
   intervalSeconds: number;
-}): { frameMode?: 'hybrid' | 'scene' | 'interval'; intervalSeconds?: number } {
+}): {
+  contentUseAdvanced?: boolean;
+  frameMode?: 'hybrid' | 'scene' | 'interval';
+  detectionMode?: 'hybrid' | 'scene' | 'interval';
+  sensitivity?: SceneSensitivity;
+  intervalSeconds?: number;
+} {
   const hasPreset = isDistillContentPresetId(input.profile);
-  const includeFrameMode = input.frameModeTouched || !hasPreset;
-  const includeInterval = input.intervalTouched || !hasPreset;
+  const settingsAdvanced = input.settingsUseAdvanced === true;
+  const anyTouched = input.frameModeTouched || input.intervalTouched;
+  if (!hasPreset) {
+    return {
+      ...(input.settingsUseAdvanced !== undefined ? { contentUseAdvanced: settingsAdvanced } : {}),
+      frameMode: input.frameMode,
+      detectionMode: input.frameMode,
+      ...(input.defaultSensitivity ? { sensitivity: input.defaultSensitivity } : {}),
+      intervalSeconds: input.intervalSeconds
+    };
+  }
+  if (!settingsAdvanced && !anyTouched) {
+    return input.settingsUseAdvanced !== undefined ? { contentUseAdvanced: false } : {};
+  }
+  const mode = input.frameModeTouched
+    ? input.frameMode
+    : settingsAdvanced
+      ? input.defaultDetectionMode
+      : undefined;
+  const sensitivity = settingsAdvanced ? input.defaultSensitivity : undefined;
+  const interval = input.intervalTouched
+    ? input.intervalSeconds
+    : settingsAdvanced
+      ? input.defaultIntervalSeconds
+      : undefined;
   return {
-    ...(includeFrameMode ? { frameMode: input.frameMode } : {}),
-    ...(includeInterval ? { intervalSeconds: input.intervalSeconds } : {})
+    contentUseAdvanced: true,
+    ...(mode ? { frameMode: mode, detectionMode: mode } : {}),
+    ...(sensitivity ? { sensitivity } : {}),
+    ...(interval !== undefined ? { intervalSeconds: interval } : {})
+  };
+}
+
+export interface WebPresetForm {
+  detectionMode: WebDistillDetectionMode;
+  sensitivity: SceneSensitivity;
+  intervalSeconds: number;
+}
+
+export function webFormDefaultsFor(input: {
+  profile?: DistillContentPresetId;
+  settingsUseAdvanced?: boolean;
+  defaultDetectionMode?: WebDistillDetectionMode;
+  defaultSensitivity?: SceneSensitivity;
+  defaultIntervalSeconds?: number;
+}): WebPresetForm {
+  if (input.settingsUseAdvanced === true || !isDistillContentPresetId(input.profile)) {
+    return {
+      detectionMode: input.defaultDetectionMode ?? 'scene',
+      sensitivity: input.defaultSensitivity ?? 'medium',
+      intervalSeconds: input.defaultIntervalSeconds ?? DEFAULT_DISTILL_INTERVAL_SECONDS
+    };
+  }
+  const preset = resolveDistillPresetParams(input.profile);
+  return {
+    detectionMode:
+      preset.detectionMode === 'audio_only'
+        ? (input.defaultDetectionMode ?? 'hybrid')
+        : preset.detectionMode,
+    sensitivity: preset.sensitivity,
+    intervalSeconds: preset.intervalSeconds
+  };
+}
+
+export function webFormSubmissionOverrides(input: {
+  profile?: DistillContentPresetId;
+  settingsUseAdvanced?: boolean;
+  defaultDetectionMode?: WebDistillDetectionMode;
+  defaultSensitivity?: SceneSensitivity;
+  defaultIntervalSeconds?: number;
+  detectionModeTouched: boolean;
+  sensitivityTouched: boolean;
+  intervalTouched: boolean;
+  detectionMode: WebDistillDetectionMode;
+  sensitivity: SceneSensitivity;
+  intervalSeconds: number;
+}): {
+  contentUseAdvanced?: boolean;
+  frameMode?: WebDistillDetectionMode;
+  detectionMode?: WebDistillDetectionMode;
+  sensitivity?: SceneSensitivity;
+  intervalSeconds?: number;
+} {
+  const hasPreset = isDistillContentPresetId(input.profile);
+  const settingsAdvanced = input.settingsUseAdvanced === true;
+  const anyTouched =
+    input.detectionModeTouched || input.sensitivityTouched || input.intervalTouched;
+  if (!hasPreset) {
+    return {
+      ...(input.settingsUseAdvanced !== undefined ? { contentUseAdvanced: settingsAdvanced } : {}),
+      frameMode: input.detectionMode,
+      detectionMode: input.detectionMode,
+      sensitivity: input.sensitivity,
+      intervalSeconds: clampDistillIntervalSeconds(input.intervalSeconds)
+    };
+  }
+  if (!settingsAdvanced && !anyTouched) {
+    return { contentUseAdvanced: false };
+  }
+  const mode = input.detectionModeTouched
+    ? input.detectionMode
+    : settingsAdvanced
+      ? input.defaultDetectionMode
+      : undefined;
+  const sensitivity = input.sensitivityTouched
+    ? input.sensitivity
+    : settingsAdvanced
+      ? input.defaultSensitivity
+      : undefined;
+  const interval = input.intervalTouched
+    ? clampDistillIntervalSeconds(input.intervalSeconds)
+    : settingsAdvanced && input.defaultIntervalSeconds !== undefined
+      ? clampDistillIntervalSeconds(input.defaultIntervalSeconds)
+      : undefined;
+  return {
+    contentUseAdvanced: true,
+    ...(mode ? { frameMode: mode, detectionMode: mode } : {}),
+    ...(sensitivity ? { sensitivity } : {}),
+    ...(interval !== undefined ? { intervalSeconds: interval } : {})
+  };
+}
+
+/**
+ * Restores a failed task's persisted strategy snapshot when retrying, falling
+ * back to current settings seamlessly for legacy tasks with no snapshot.
+ */
+export function buildRetryDownloadInput(
+  task: Pick<
+    DistillTask,
+    | 'sourceUrl'
+    | 'title'
+    | 'contentProfile'
+    | 'contentUseAdvanced'
+    | 'detectionMode'
+    | 'sensitivity'
+    | 'intervalSeconds'
+    | 'asrMode'
+  >,
+  settingsSummary?: {
+    contentProfile?: DistillContentPresetId;
+    contentUseAdvanced?: boolean;
+    defaultDetectionMode?: WebDistillDetectionMode;
+    defaultSensitivity?: SceneSensitivity;
+    defaultIntervalSeconds?: number;
+  }
+): StartWebDistillInput {
+  const hasSnapshot =
+    task.contentUseAdvanced !== undefined ||
+    task.detectionMode !== undefined ||
+    task.sensitivity !== undefined ||
+    task.intervalSeconds !== undefined;
+  const contentProfile = task.contentProfile ?? settingsSummary?.contentProfile;
+  const contentUseAdvanced = hasSnapshot
+    ? task.contentUseAdvanced
+    : settingsSummary?.contentUseAdvanced;
+  const detectionMode = hasSnapshot
+    ? task.detectionMode
+    : settingsSummary?.contentUseAdvanced
+      ? settingsSummary.defaultDetectionMode
+      : undefined;
+  const sensitivity = hasSnapshot
+    ? task.sensitivity
+    : settingsSummary?.contentUseAdvanced
+      ? settingsSummary.defaultSensitivity
+      : undefined;
+  const intervalSeconds = hasSnapshot
+    ? task.intervalSeconds
+    : settingsSummary?.contentUseAdvanced
+      ? settingsSummary.defaultIntervalSeconds
+      : undefined;
+  return {
+    mode: 'download_url',
+    url: task.sourceUrl,
+    title: task.title,
+    ...(contentProfile ? { contentProfile } : {}),
+    ...(contentUseAdvanced !== undefined ? { contentUseAdvanced } : {}),
+    ...(detectionMode ? { frameMode: detectionMode, detectionMode } : {}),
+    ...(sensitivity ? { sensitivity } : {}),
+    ...(intervalSeconds !== undefined ? { intervalSeconds } : {}),
+    asrMode: task.asrMode
   };
 }
 
@@ -641,6 +916,9 @@ export function DistillQueueModule({
   onRelinkTaskLocalVideo,
   onOpenTaskWebSource,
   onEnsureVideoGitignore,
+  prepareBatches: injectedPrepareBatches,
+  defaultExpandedBatchIds,
+  prepareQueueClient: injectedPrepareQueueClient,
   sessionCache
 }: DistillQueueModuleProps): ReactElement {
   const initialQueueCacheRef = useRef<QueueSessionState | undefined>(sessionCache?.queue);
@@ -672,8 +950,25 @@ export function DistillQueueModule({
   const [assignNewProjectName, setAssignNewProjectName] = useState('');
   const [assignBusy, setAssignBusy] = useState(false);
   const [archivingBusy, setArchivingBusy] = useState(false);
+  const [preparingBatch, setPreparingBatch] = useState(false);
+  const [livePrepareBatches, setLivePrepareBatches] = useState<PrepareBatchView[]>([]);
+  const [busyPrepareBatchId, setBusyPrepareBatchId] = useState<string | null>(null);
+  const [busyPrepareItemId, setBusyPrepareItemId] = useState<string | null>(null);
   const assignTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const resolvedPrepareQueueClient = useMemo(
+    () =>
+      injectedPrepareQueueClient ??
+      (typeof window !== 'undefined'
+        ? (window.studyDesk?.prepareQueue ?? window.studydesk?.prepareQueue)
+        : undefined),
+    [injectedPrepareQueueClient]
+  );
+  const prepareBatches = injectedPrepareBatches ?? livePrepareBatches;
   const selectedContentProfile = state?.settingsSummary?.contentProfile;
+  const settingsUseAdvanced = state?.settingsSummary?.contentUseAdvanced;
+  const settingsDefaultDetectionMode = state?.settingsSummary?.defaultDetectionMode;
+  const settingsDefaultSensitivity = state?.settingsSummary?.defaultSensitivity;
+  const settingsDefaultIntervalSeconds = state?.settingsSummary?.defaultIntervalSeconds;
 
   // Local video submit form
   const [localVideoPaths, setLocalVideoPaths] = useState<string[]>([]);
@@ -681,12 +976,18 @@ export function DistillQueueModule({
   const [manualPooledCards, setManualPooledCards] = useState<CardDto[]>([]);
   const [localTitle, setLocalTitle] = useState('');
   const [localSubject, setLocalSubject] = useState('');
-  const [localFrameMode, setLocalFrameMode] = useState<'hybrid' | 'scene' | 'interval'>(
-    () => localPresetFormFor(selectedContentProfile).frameMode
-  );
-  const [localInterval, setLocalInterval] = useState(
-    () => localPresetFormFor(selectedContentProfile).intervalSeconds
-  );
+  const [localFrameMode, setLocalFrameMode] = useState<'hybrid' | 'scene' | 'interval'>(() => {
+    if (settingsUseAdvanced === true && settingsDefaultDetectionMode) {
+      return settingsDefaultDetectionMode;
+    }
+    return localPresetFormFor(selectedContentProfile).frameMode;
+  });
+  const [localInterval, setLocalInterval] = useState(() => {
+    if (settingsUseAdvanced === true && settingsDefaultIntervalSeconds !== undefined) {
+      return settingsDefaultIntervalSeconds;
+    }
+    return localPresetFormFor(selectedContentProfile).intervalSeconds;
+  });
   const [localRunAsr, setLocalRunAsr] = useState(true);
   const [localHostingMode, setLocalHostingMode] = useState<LocalVideoHostingMode>(
     defaultLocalVideoHostingMode
@@ -707,17 +1008,38 @@ export function DistillQueueModule({
   const [webUrl, setWebUrl] = useState('');
   const [webSubject, setWebSubject] = useState('');
   const [webDetectMode, setWebDetectMode] = useState<'scene' | 'hybrid' | 'interval'>(
-    state?.settingsSummary?.defaultDetectionMode ?? 'scene'
+    () =>
+      webFormDefaultsFor({
+        profile: selectedContentProfile,
+        settingsUseAdvanced,
+        defaultDetectionMode: settingsDefaultDetectionMode,
+        defaultSensitivity: settingsDefaultSensitivity,
+        defaultIntervalSeconds: settingsDefaultIntervalSeconds
+      }).detectionMode
   );
   const [webSensitivity, setWebSensitivity] = useState<'low' | 'medium' | 'high'>(
-    state?.settingsSummary?.defaultSensitivity ?? 'medium'
+    () =>
+      webFormDefaultsFor({
+        profile: selectedContentProfile,
+        settingsUseAdvanced,
+        defaultDetectionMode: settingsDefaultDetectionMode,
+        defaultSensitivity: settingsDefaultSensitivity,
+        defaultIntervalSeconds: settingsDefaultIntervalSeconds
+      }).sensitivity
   );
   const [webCaptureAudio, setWebCaptureAudio] = useState(true);
   const [webAsrMode, setWebAsrMode] = useState<'realtime' | 'offline'>(
     state?.settingsSummary?.asrMode ?? 'realtime'
   );
   const [webInterval, setWebInterval] = useState(
-    state?.settingsSummary?.defaultIntervalSeconds ?? DEFAULT_DISTILL_INTERVAL_SECONDS
+    () =>
+      webFormDefaultsFor({
+        profile: selectedContentProfile,
+        settingsUseAdvanced,
+        defaultDetectionMode: settingsDefaultDetectionMode,
+        defaultSensitivity: settingsDefaultSensitivity,
+        defaultIntervalSeconds: settingsDefaultIntervalSeconds
+      }).intervalSeconds
   );
   const [submittingWeb, setSubmittingWeb] = useState(false);
   const [promotingManual, setPromotingManual] = useState(false);
@@ -743,6 +1065,9 @@ export function DistillQueueModule({
   const submittingWebRef = useRef(false);
   const localFrameTouchedRef = useRef(false);
   const localIntervalTouchedRef = useRef(false);
+  const webDetectModeTouchedRef = useRef(false);
+  const webSensitivityTouchedRef = useRef(false);
+  const webIntervalTouchedRef = useRef(false);
   drawerRef.current = drawer;
   const [openingDraftTaskId, setOpeningDraftTaskId] = useState<string | null>(null);
   const [reviewDraft, setReviewDraft] = useState<{
@@ -768,9 +1093,14 @@ export function DistillQueueModule({
     queueCache?.inspectingTaskId ?? null
   );
   const [inspectLoading, setInspectLoading] = useState(false);
+  const [inspectError, setInspectError] = useState<string | null>(null);
   const [inspectSnapshot, setInspectSnapshot] = useState<TaskMaterialSnapshot | null>(null);
+  const [inspectSnapshotFetchSeq, setInspectSnapshotFetchSeq] = useState<number | undefined>(
+    undefined
+  );
   const [inspectCoverage, setInspectCoverage] = useState<TaskCoverageReport | null>(null);
   const inspectSeqRef = useRef(0);
+  const inspectSnapshotRef = useRef<TaskMaterialSnapshot | null>(null);
   const inspectingTaskIdRef = useRef<string | null>(queueCache?.inspectingTaskId ?? null);
   const queueSectionRef = useRef<HTMLElement | null>(null);
   const queueScrollTopRef = useRef<number>(queueCache?.scrollTop ?? 0);
@@ -1131,11 +1461,43 @@ export function DistillQueueModule({
 
   const resetLocalFormFromProfile = useCallback((): void => {
     const next = localPresetFormFor(selectedContentProfile);
-    setLocalFrameMode(next.frameMode);
-    setLocalInterval(next.intervalSeconds);
+    if (settingsUseAdvanced === true) {
+      setLocalFrameMode(settingsDefaultDetectionMode ?? next.frameMode);
+      setLocalInterval(settingsDefaultIntervalSeconds ?? next.intervalSeconds);
+    } else {
+      setLocalFrameMode(next.frameMode);
+      setLocalInterval(next.intervalSeconds);
+    }
     localFrameTouchedRef.current = false;
     localIntervalTouchedRef.current = false;
-  }, [selectedContentProfile]);
+  }, [
+    selectedContentProfile,
+    settingsUseAdvanced,
+    settingsDefaultDetectionMode,
+    settingsDefaultIntervalSeconds
+  ]);
+
+  const resetWebFormFromSettings = useCallback((): void => {
+    const next = webFormDefaultsFor({
+      profile: selectedContentProfile,
+      settingsUseAdvanced,
+      defaultDetectionMode: settingsDefaultDetectionMode,
+      defaultSensitivity: settingsDefaultSensitivity,
+      defaultIntervalSeconds: settingsDefaultIntervalSeconds
+    });
+    setWebDetectMode(next.detectionMode);
+    setWebSensitivity(next.sensitivity);
+    setWebInterval(next.intervalSeconds);
+    webDetectModeTouchedRef.current = false;
+    webSensitivityTouchedRef.current = false;
+    webIntervalTouchedRef.current = false;
+  }, [
+    selectedContentProfile,
+    settingsUseAdvanced,
+    settingsDefaultDetectionMode,
+    settingsDefaultSensitivity,
+    settingsDefaultIntervalSeconds
+  ]);
 
   useEffect(() => {
     localVideoPathsRef.current = localVideoPaths;
@@ -1149,14 +1511,21 @@ export function DistillQueueModule({
     resetLocalFormFromProfile();
   }, [resetLocalFormFromProfile]);
 
+  useEffect(() => {
+    resetWebFormFromSettings();
+  }, [resetWebFormFromSettings]);
+
   const closeTaskInspector = useCallback((): void => {
     const closingId = inspectingTaskIdRef.current;
     returnFocusTaskIdRef.current = closingId;
     inspectSeqRef.current += 1;
     inspectingTaskIdRef.current = null;
+    inspectSnapshotRef.current = null;
     setInspectingTaskId(null);
     setInspectLoading(false);
+    setInspectError(null);
     setInspectSnapshot(null);
+    setInspectSnapshotFetchSeq(undefined);
     setInspectCoverage(null);
     setView('queue');
   }, []);
@@ -1214,39 +1583,52 @@ export function DistillQueueModule({
   }, [sessionCache]);
 
   const openTaskInspectorImpl = useCallback(
-    async (taskId: string, options?: { keepScroll?: boolean }): Promise<void> => {
+    async (taskId: string, options?: TaskInspectorRequestOptions): Promise<void> => {
       if (!onInspectTask) return;
-      const seq = ++inspectSeqRef.current;
-      const switchingTask = inspectingTaskIdRef.current !== taskId && !options?.keepScroll;
-      returnFocusTaskIdRef.current = taskId;
-      inspectingTaskIdRef.current = taskId;
-      closeDrawer();
-      setView('inspector');
-      setInspectingTaskId(taskId);
-      setInspectLoading(true);
-      if (switchingTask) {
-        setInspectSnapshot(null);
-        setInspectCoverage(null);
-      }
-      try {
-        const [snap, cov] = await Promise.all([
-          onInspectTask(taskId),
-          onGetTaskCoverage ? onGetTaskCoverage(taskId).catch(() => null) : Promise.resolve(null)
-        ]);
-        if (inspectSeqRef.current !== seq || inspectingTaskIdRef.current !== taskId) return;
-        setInspectSnapshot(snap);
-        setInspectCoverage(cov);
-      } catch (error) {
-        if (inspectSeqRef.current !== seq || inspectingTaskIdRef.current !== taskId) return;
-        onToast(
-          'error',
-          `读取任务素材失败：${error instanceof Error ? error.message : String(error)}`
-        );
-      } finally {
-        if (inspectSeqRef.current === seq && inspectingTaskIdRef.current === taskId) {
+      await runTaskInspectorRequest(taskId, options, {
+        nextSeq: () => ++inspectSeqRef.current,
+        getSeq: () => inspectSeqRef.current,
+        getActiveTaskId: () => inspectingTaskIdRef.current,
+        setActiveTaskId: (nextTaskId) => {
+          returnFocusTaskIdRef.current = nextTaskId;
+          inspectingTaskIdRef.current = nextTaskId;
+        },
+        getSnapshotTaskId: () => inspectSnapshotRef.current?.taskId ?? null,
+        nextSnapshotFetchSeq: () => nextFrameMarkOpSeq(),
+        inspectTask: onInspectTask,
+        getTaskCoverage: onGetTaskCoverage,
+        onStartNonSilent: ({ taskId: nextTaskId, switchingTask }) => {
+          closeDrawer();
+          setView('inspector');
+          setInspectingTaskId(nextTaskId);
+          setInspectLoading(true);
+          setInspectError(null);
+          if (switchingTask) {
+            inspectSnapshotRef.current = null;
+            setInspectSnapshot(null);
+            setInspectSnapshotFetchSeq(undefined);
+            setInspectCoverage(null);
+          }
+        },
+        onSuccess: ({ snapshot, coverage, snapshotFetchSeq }) => {
+          inspectSnapshotRef.current = snapshot;
+          setInspectError(null);
+          setInspectSnapshot(snapshot);
+          setInspectSnapshotFetchSeq(snapshotFetchSeq);
+          setInspectCoverage(coverage);
+        },
+        onError: ({ message, silent, hasRenderedSnapshot }) => {
+          if (!hasRenderedSnapshot) {
+            setInspectError(message);
+          }
+          if (!silent || !hasRenderedSnapshot) {
+            onToast('error', `读取任务素材失败：${message}`);
+          }
+        },
+        onFinallyLatest: () => {
           setInspectLoading(false);
         }
-      }
+      });
     },
     [onInspectTask, onGetTaskCoverage, onToast, closeDrawer]
   );
@@ -1256,6 +1638,26 @@ export function DistillQueueModule({
   );
   const openTaskInspectorRef = useRef(openTaskInspectorImpl);
   openTaskInspectorRef.current = openTaskInspectorImpl;
+  const viewRef = useRef<ModuleSubview>(view);
+  viewRef.current = view;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const desk = window.studyDesk?.desk ?? window.studydesk?.desk;
+    if (typeof desk?.onChanged !== 'function') return undefined;
+    return desk.onChanged((event) => {
+      const payload = event as { reason?: unknown; taskIds?: unknown } | undefined;
+      if (payload?.reason !== 'frame-feedback') return;
+      if (viewRef.current !== 'inspector') return;
+      const activeTaskId = inspectingTaskIdRef.current;
+      if (!activeTaskId) return;
+      const taskIds = Array.isArray(payload.taskIds)
+        ? payload.taskIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+        : [];
+      if (taskIds.length > 0 && !taskIds.includes(activeTaskId)) return;
+      void openTaskInspectorRef.current(activeTaskId, { keepScroll: true, silent: true });
+    });
+  }, []);
 
   const handleDeleteFrameInInspector = useCallback(
     async (taskId: string, cardId: string): Promise<boolean> => {
@@ -1405,9 +1807,152 @@ export function DistillQueueModule({
     () => tasks.filter((task) => selectedTaskIds.has(task.id)),
     [tasks, selectedTaskIds]
   );
+  const selectedPreparableTasks = useMemo(
+    () => selectedTasks.filter((task) => task.status !== 'distilled' && !task.archivedAt),
+    [selectedTasks]
+  );
   const selectedAllArchived =
     selectedTasks.length > 0 && selectedTasks.every((task) => Boolean(task.archivedAt));
   const archiveActionIsRestore = filterStatus === 'archived' || selectedAllArchived;
+
+  const refreshPrepareBatches = useCallback(async (): Promise<void> => {
+    if (injectedPrepareBatches) return;
+    if (!resolvedPrepareQueueClient?.list) return;
+    try {
+      const listed = await resolvedPrepareQueueClient.list();
+      if (Array.isArray(listed)) setLivePrepareBatches(listed);
+    } catch {
+      // Keep previous view if bridge is temporarily unavailable.
+    }
+  }, [injectedPrepareBatches, resolvedPrepareQueueClient]);
+
+  useEffect(() => {
+    if (injectedPrepareBatches || !resolvedPrepareQueueClient) return undefined;
+    void refreshPrepareBatches();
+    if (typeof resolvedPrepareQueueClient.onChanged !== 'function') return undefined;
+    return resolvedPrepareQueueClient.onChanged(() => {
+      void refreshPrepareBatches();
+    });
+  }, [injectedPrepareBatches, resolvedPrepareQueueClient, refreshPrepareBatches]);
+
+  const runBatchPrepareEnqueue = async (): Promise<void> => {
+    if (selectedPreparableTasks.length === 0 || preparingBatch) return;
+    if (!resolvedPrepareQueueClient?.enqueue) {
+      onToast('error', '后台备料队列尚未就绪');
+      return;
+    }
+    setPreparingBatch(true);
+    try {
+      const result = await resolvedPrepareQueueClient.enqueue({
+        source: 'tasks',
+        itemIds: selectedTasks.filter((task) => !task.archivedAt).map((task) => task.id)
+      });
+      if (!result.ok) {
+        onToast('error', result.error);
+        return;
+      }
+      setSelectedTaskIds(new Set());
+      setSelectionMode(false);
+      onToast('success', formatPrepareEnqueueToast(result));
+      void refreshPrepareBatches();
+    } catch (error) {
+      onToast(
+        'error',
+        `加入后台备料队列失败：${error instanceof Error ? error.message : String(error)}`
+      );
+    } finally {
+      setPreparingBatch(false);
+    }
+  };
+
+  const handlePausePrepareBatch = (batchId: string): void => {
+    if (!resolvedPrepareQueueClient?.pause || busyPrepareBatchId) return;
+    setBusyPrepareBatchId(batchId);
+    void resolvedPrepareQueueClient
+      .pause(batchId)
+      .then((res) => {
+        if (!res.ok) onToast('error', res.error);
+        void refreshPrepareBatches();
+      })
+      .finally(() => setBusyPrepareBatchId(null));
+  };
+
+  const handleResumePrepareBatch = (batchId: string): void => {
+    if (!resolvedPrepareQueueClient?.resume || busyPrepareBatchId) return;
+    setBusyPrepareBatchId(batchId);
+    void resolvedPrepareQueueClient
+      .resume(batchId)
+      .then((res) => {
+        if (!res.ok) onToast('error', res.error);
+        void refreshPrepareBatches();
+      })
+      .finally(() => setBusyPrepareBatchId(null));
+  };
+
+  const handleCancelPrepareBatch = (batchId: string): void => {
+    if (!resolvedPrepareQueueClient?.cancel || busyPrepareBatchId) return;
+    setBusyPrepareBatchId(batchId);
+    void resolvedPrepareQueueClient
+      .cancel(batchId)
+      .then((res) => {
+        if (!res.ok) onToast('error', res.error);
+        else onToast('info', '已取消待执行备料项，已存素材已保留');
+        void refreshPrepareBatches();
+      })
+      .finally(() => setBusyPrepareBatchId(null));
+  };
+
+  const handleDismissPrepareBatch = (batchId: string): void => {
+    if (!resolvedPrepareQueueClient?.dismissBatch || busyPrepareBatchId) return;
+    setBusyPrepareBatchId(batchId);
+    void resolvedPrepareQueueClient
+      .dismissBatch(batchId)
+      .then((res) => {
+        if (!res.ok) onToast('error', res.error);
+        void refreshPrepareBatches();
+      })
+      .finally(() => setBusyPrepareBatchId(null));
+  };
+
+  const handleRetryPrepareItem = (itemId: string): void => {
+    if (!resolvedPrepareQueueClient?.retryItem || busyPrepareItemId) return;
+    setBusyPrepareItemId(itemId);
+    void resolvedPrepareQueueClient
+      .retryItem(itemId)
+      .then((res) => {
+        if (!res.ok) onToast('error', res.error);
+        void refreshPrepareBatches();
+      })
+      .finally(() => setBusyPrepareItemId(null));
+  };
+
+  const handleOpenPrepareItemSource = (item: PrepareBatchItemRecord): void => {
+    if (item.taskId && onOpenTaskWebSource) {
+      void onOpenTaskWebSource({ taskId: item.taskId }).then((res) => {
+        if (!res.ok && item.sourceUrl && onOpenCourse) {
+          void onOpenCourse(item.sourceUrl);
+        }
+      });
+      return;
+    }
+    const deskBridge =
+      typeof window !== 'undefined'
+        ? (window.studyDesk?.desk ?? window.studydesk?.desk)
+        : undefined;
+    if (item.deskItemId && deskBridge?.openSource) {
+      void deskBridge.openSource(item.deskItemId).then((res) => {
+        if (!res.ok && item.sourceUrl && onOpenCourse) {
+          void onOpenCourse(item.sourceUrl);
+        }
+      });
+      return;
+    }
+    if (item.sourceUrl && onOpenCourse) {
+      void onOpenCourse(item.sourceUrl);
+    } else {
+      onToast('info', '请在研习案头打开该来源');
+    }
+  };
 
   const enterSelectionMode = (): void => {
     setSelectionMode(true);
@@ -1539,11 +2084,9 @@ export function DistillQueueModule({
       resetLocalFormFromProfile();
     }
     if (next === 'web' && state?.settingsSummary) {
-      setWebDetectMode(state.settingsSummary.defaultDetectionMode);
-      setWebSensitivity(state.settingsSummary.defaultSensitivity);
+      resetWebFormFromSettings();
       setWebCaptureAudio(state.settingsSummary.captureAudio);
       setWebAsrMode(state.settingsSummary.asrMode);
-      setWebInterval(state.settingsSummary.defaultIntervalSeconds);
     }
   };
 
@@ -1586,6 +2129,10 @@ export function DistillQueueModule({
     try {
       const overrides = localFormSubmissionOverrides({
         profile: selectedContentProfile,
+        settingsUseAdvanced,
+        defaultDetectionMode: settingsDefaultDetectionMode,
+        defaultSensitivity: settingsDefaultSensitivity,
+        defaultIntervalSeconds: settingsDefaultIntervalSeconds,
         frameModeTouched: localFrameTouchedRef.current,
         intervalTouched: localIntervalTouchedRef.current,
         frameMode: localFrameMode,
@@ -1608,11 +2155,16 @@ export function DistillQueueModule({
           return onSubmitLocalVideo({
             filePath,
             contentProfile: selectedContentProfile,
+            ...(overrides.contentUseAdvanced !== undefined
+              ? { contentUseAdvanced: overrides.contentUseAdvanced }
+              : {}),
             title,
             subject: localSubject.trim() || undefined,
             course: title,
             lesson: title,
             ...(overrides.frameMode ? { frameMode: overrides.frameMode } : {}),
+            ...(overrides.detectionMode ? { detectionMode: overrides.detectionMode } : {}),
+            ...(overrides.sensitivity ? { sensitivity: overrides.sensitivity } : {}),
             ...(overrides.intervalSeconds !== undefined
               ? { intervalSeconds: overrides.intervalSeconds }
               : {}),
@@ -1688,6 +2240,19 @@ export function DistillQueueModule({
     const drawerGenerationAtStart = localDrawerGenerationRef.current;
     setSubmittingWeb(true);
     try {
+      const overrides = webFormSubmissionOverrides({
+        profile: selectedContentProfile,
+        settingsUseAdvanced,
+        defaultDetectionMode: settingsDefaultDetectionMode,
+        defaultSensitivity: settingsDefaultSensitivity,
+        defaultIntervalSeconds: settingsDefaultIntervalSeconds,
+        detectionModeTouched: webDetectModeTouchedRef.current,
+        sensitivityTouched: webSensitivityTouchedRef.current,
+        intervalTouched: webIntervalTouchedRef.current,
+        detectionMode: webDetectMode,
+        sensitivity: webSensitivity,
+        intervalSeconds: webInterval
+      });
       const result = await submitWebUrlBatch({
         targets,
         readCurrentInput: () => webUrlRef.current,
@@ -1697,16 +2262,20 @@ export function DistillQueueModule({
             mode: 'download_url',
             url,
             contentProfile: selectedContentProfile,
-            contentUseAdvanced: state?.settingsSummary?.contentUseAdvanced,
+            ...(overrides.contentUseAdvanced !== undefined
+              ? { contentUseAdvanced: overrides.contentUseAdvanced }
+              : {}),
             subject: webSubject.trim() || undefined,
             title:
               state?.course.url && isSameLessonUrl(url, state.course.url)
                 ? state.course.title || undefined
                 : undefined,
-            frameMode: webDetectMode,
-            detectionMode: webDetectMode,
-            sensitivity: webSensitivity,
-            intervalSeconds: clampDistillIntervalSeconds(webInterval),
+            ...(overrides.frameMode ? { frameMode: overrides.frameMode } : {}),
+            ...(overrides.detectionMode ? { detectionMode: overrides.detectionMode } : {}),
+            ...(overrides.sensitivity ? { sensitivity: overrides.sensitivity } : {}),
+            ...(overrides.intervalSeconds !== undefined
+              ? { intervalSeconds: overrides.intervalSeconds }
+              : {}),
             captureAudio: webCaptureAudio,
             asrMode: webCaptureAudio ? webAsrMode : 'offline'
           }),
@@ -2236,7 +2805,9 @@ export function DistillQueueModule({
         <TaskMaterialDrawer
           open
           loading={inspectLoading}
+          error={inspectError}
           snapshot={inspectSnapshot}
+          snapshotFetchSeq={inspectSnapshotFetchSeq}
           coverage={inspectCoverage}
           runningAsr={
             runningOfflineIds.has(inspectingTaskId) || runningPipelineTaskIds.has(inspectingTaskId)
@@ -2789,13 +3360,7 @@ export function DistillQueueModule({
             className="task-overflow-item"
             onClick={() => {
               setMenuOpenTaskId(null);
-              void onStartWebDistill({
-                mode: 'download_url',
-                url: task.sourceUrl,
-                title: task.title,
-                contentProfile: task.contentProfile,
-                asrMode: task.asrMode
-              })
+              void onStartWebDistill(buildRetryDownloadInput(task, state?.settingsSummary))
                 .then((result) =>
                   onToast(
                     result.ok ? 'success' : 'error',
@@ -3254,6 +3819,22 @@ export function DistillQueueModule({
           </div>
         </div>
 
+        <PrepareBatchSummary
+          batches={prepareBatches}
+          defaultExpandedIds={defaultExpandedBatchIds}
+          busyBatchId={busyPrepareBatchId}
+          busyItemId={busyPrepareItemId}
+          onPause={handlePausePrepareBatch}
+          onResume={handleResumePrepareBatch}
+          onCancel={handleCancelPrepareBatch}
+          onRetryItem={handleRetryPrepareItem}
+          onDismissBatch={handleDismissPrepareBatch}
+          onOpenTask={(taskId) => {
+            void openTaskInspector(taskId);
+          }}
+          onOpenItemSource={handleOpenPrepareItemSource}
+        />
+
         {visibleTaskCount === 0 ? (
           <div className="queue-empty">
             {tasks.length === 0 ? (
@@ -3412,6 +3993,31 @@ export function DistillQueueModule({
               <span className="distill-bulk-count" data-testid="bulk-selected-count">
                 已选 {selectedTaskIds.size} 条
               </span>
+              <span className="distill-bulk-divider" aria-hidden="true" />
+              <button
+                type="button"
+                className="distill-bulk-action distill-bulk-prepare"
+                disabled={selectedPreparableTasks.length === 0 || preparingBatch}
+                onClick={() => void runBatchPrepareEnqueue()}
+                title={
+                  selectedPreparableTasks.length === 0
+                    ? '所选任务中没有可备料项（已排除已完成/已归档）'
+                    : `将 ${selectedPreparableTasks.length} 项加入后台备料队列`
+                }
+                data-testid="bulk-prepare-queue"
+              >
+                <span className="distill-bulk-fixed-label">
+                  <span className={preparingBatch ? 'is-hidden' : undefined}>
+                    后台备料 ({selectedPreparableTasks.length})
+                  </span>
+                  <span
+                    className={preparingBatch ? undefined : 'is-hidden'}
+                    aria-hidden={!preparingBatch}
+                  >
+                    入队中…
+                  </span>
+                </span>
+              </button>
               <span className="distill-bulk-divider" aria-hidden="true" />
               <button
                 type="button"
@@ -3918,9 +4524,10 @@ export function DistillQueueModule({
                   className="paper-select"
                   value={webDetectMode}
                   disabled={submittingWeb}
-                  onChange={(e) =>
-                    setWebDetectMode(e.target.value as 'scene' | 'hybrid' | 'interval')
-                  }
+                  onChange={(e) => {
+                    setWebDetectMode(e.target.value as 'scene' | 'hybrid' | 'interval');
+                    webDetectModeTouchedRef.current = true;
+                  }}
                 >
                   <option value="scene">智能帧跳</option>
                   <option value="hybrid">混合（帧跳+45s）</option>
@@ -3934,7 +4541,10 @@ export function DistillQueueModule({
                     className="paper-select"
                     value={webSensitivity}
                     disabled={submittingWeb}
-                    onChange={(e) => setWebSensitivity(e.target.value as 'low' | 'medium' | 'high')}
+                    onChange={(e) => {
+                      setWebSensitivity(e.target.value as 'low' | 'medium' | 'high');
+                      webSensitivityTouchedRef.current = true;
+                    }}
                   >
                     <option value="medium">标准</option>
                     <option value="high">高</option>
@@ -3947,14 +4557,20 @@ export function DistillQueueModule({
                 <input
                   className="paper-input narrow mono"
                   type="number"
-                  min={3}
+                  min={1}
                   max={120}
+                  step="any"
                   value={webInterval}
                   disabled={submittingWeb}
-                  onChange={(e) =>
-                    setWebInterval(Number(e.target.value) || DEFAULT_DISTILL_INTERVAL_SECONDS)
-                  }
-                  onBlur={() => setWebInterval((value) => clampDistillIntervalSeconds(value))}
+                  onChange={(e) => {
+                    setWebInterval(Number(e.target.value) || DEFAULT_DISTILL_INTERVAL_SECONDS);
+                    webIntervalTouchedRef.current = true;
+                  }}
+                  onBlur={() => {
+                    if (webIntervalTouchedRef.current) {
+                      setWebInterval((value) => clampDistillIntervalSeconds(value));
+                    }
+                  }}
                   data-testid="web-distill-interval"
                 />
               </label>
@@ -4015,12 +4631,29 @@ export function DistillQueueModule({
                     resumeRequestRef.current = null;
                     void onStopWebDistill();
                   } else {
+                    const overrides = webFormSubmissionOverrides({
+                      profile: state?.settingsSummary?.contentProfile,
+                      settingsUseAdvanced,
+                      defaultDetectionMode: settingsDefaultDetectionMode,
+                      defaultSensitivity: settingsDefaultSensitivity,
+                      defaultIntervalSeconds: settingsDefaultIntervalSeconds,
+                      detectionModeTouched: webDetectModeTouchedRef.current,
+                      sensitivityTouched: webSensitivityTouchedRef.current,
+                      intervalTouched: webIntervalTouchedRef.current,
+                      detectionMode: webDetectMode,
+                      sensitivity: webSensitivity,
+                      intervalSeconds: webInterval
+                    });
                     void onStartWebDistill({
                       mode: 'auto_capture',
                       contentProfile: state?.settingsSummary?.contentProfile,
-                      contentUseAdvanced: state?.settingsSummary?.contentUseAdvanced,
-                      detectionMode: webDetectMode,
-                      sensitivity: webSensitivity,
+                      ...(overrides.contentUseAdvanced !== undefined
+                        ? { contentUseAdvanced: overrides.contentUseAdvanced }
+                        : {}),
+                      ...(overrides.detectionMode
+                        ? { detectionMode: overrides.detectionMode }
+                        : {}),
+                      ...(overrides.sensitivity ? { sensitivity: overrides.sensitivity } : {}),
                       captureAudio: webCaptureAudio,
                       asrMode: webAsrMode,
                       url: state?.course.url || '',
@@ -4044,7 +4677,9 @@ export function DistillQueueModule({
                       durationSeconds: state?.playback?.duration ?? undefined,
                       pageUrl: state?.course.url,
                       subject: webSubject.trim() || undefined,
-                      intervalSeconds: clampDistillIntervalSeconds(webInterval)
+                      ...(overrides.intervalSeconds !== undefined
+                        ? { intervalSeconds: overrides.intervalSeconds }
+                        : {})
                     });
                   }
                 }}

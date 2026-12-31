@@ -623,11 +623,11 @@ describe('main-process wiring for P1-02 / P1-03', () => {
 
   it('separates default/course permissions and gates display media on reported intent', () => {
     expect(main).toContain('evaluatePermissionRequest({');
-    expect(main).toContain("const sessionKind: 'course' | 'default' = label === 'course'");
-    expect(main).toContain('evaluateDisplayMediaRequest(');
+    expect(main).toContain("const sessionKind: 'course' | 'default' | 'bg-recorder' =");
+    expect(main).toContain('routeDisplayMediaRequest({');
     expect(main).toContain('electronWebContents.fromFrame');
-    expect(main).toContain('reported,');
-    expect(main).toContain('autoSession,');
+    expect(main).toContain('foregroundIntent: reported,');
+    expect(main).toContain('foregroundAutoSession: autoSession,');
     expect(main).toContain("appendLog('display-media-denied'");
     // Course pages never receive display-capture grants.
     expect(main).not.toContain("'display-capture',\n  'clipboard-sanitized-write'");

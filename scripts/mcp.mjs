@@ -7,6 +7,7 @@ import readline from 'node:readline';
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { readBuildInfo } from './build-info.mjs';
 import { DESK_MCP_TOOL_NAMES } from './desk-mcp-tools.mjs';
 import {
   STUDYDESK_CORE_TOOL_NAMES,
@@ -15,6 +16,7 @@ import {
   STUDYDESK_TOOL_NAMES,
   TOOL_ANNOTATIONS
 } from './mcp-guide.mjs';
+import { classifyMcpTransportError } from './mcp-transport-error.mjs';
 import { readFrameFeedbackEnabled } from './notes-mcp-server.mjs';
 import { FRAME_FEEDBACK_TOOL_NAMES } from './vpm-pack-tools.mjs';
 import { VIDEO_DISTILL_TOOL_NAMES } from './video-mcp-tools.mjs';
@@ -90,6 +92,10 @@ export const EXPECTED_MCP_TOOLS = [
   'retry_task',
   'cancel_task',
   'read_note',
+  'control_video_distill',
+  'control_study_player',
+  'remove_task',
+  'manage_vault',
   'practice_overview',
   'practice_upload_image',
   'practice_save_questions',
@@ -420,11 +426,20 @@ async function readLocalArtifact(id, expectedSha256) {
   ) {
     throw new LaunchError('--read-artifact 仅连接本机回环地址上的 StudyDesk 接收端');
   }
-  const response = await fetch(new URL(`/api/artifacts/${id}`, base.origin), {
-    headers: { 'x-studydesk-token': target.token },
-    redirect: 'error',
-    signal: AbortSignal.timeout(30_000)
-  });
+  let response;
+  try {
+    response = await fetch(new URL(`/api/artifacts/${id}`, base.origin), {
+      headers: { 'x-studydesk-token': target.token },
+      redirect: 'error',
+      signal: AbortSignal.timeout(30_000)
+    });
+  } catch (error) {
+    const transport = classifyMcpTransportError(error);
+    if (transport) {
+      throw new LaunchError(`${transport.error}（${transport.code}）：${transport.hint}`);
+    }
+    throw new LaunchError(`取图失败：${error instanceof Error ? error.message : String(error)}`);
+  }
   const mime = response.headers.get('content-type');
   if (!response.ok || !response.body || !['image/jpeg', 'image/png'].includes(mime)) {
     await response.body?.cancel();
@@ -433,10 +448,19 @@ async function readLocalArtifact(id, expectedSha256) {
 
   const chunks = [];
   let size = 0;
-  for await (const chunk of response.body) {
-    size += chunk.length;
-    if (size > 64 * 1024 * 1024) throw new LaunchError('图片超过 64 MiB，请缩小请求尺寸或裁切');
-    chunks.push(chunk);
+  try {
+    for await (const chunk of response.body) {
+      size += chunk.length;
+      if (size > 64 * 1024 * 1024) throw new LaunchError('图片超过 64 MiB，请缩小请求尺寸或裁切');
+      chunks.push(chunk);
+    }
+  } catch (error) {
+    if (error instanceof LaunchError) throw error;
+    const transport = classifyMcpTransportError(error);
+    if (transport) {
+      throw new LaunchError(`${transport.error}（${transport.code}）：${transport.hint}`);
+    }
+    throw new LaunchError(`读取图片失败：${error instanceof Error ? error.message : String(error)}`);
   }
   const buffer = Buffer.concat(chunks, size);
   if (!buffer.length || sha256Hex(buffer) !== expectedSha256) {
@@ -666,15 +690,19 @@ async function runMcpCheck({ apiUrl, token, demoNotice = '', demo = false }) {
     }
     const packsResult = toolResultData(await client.callTool('list_packs', {}));
     const packs = Array.isArray(packsResult.packs) ? packsResult.packs : [];
+    const localBuildInfo = readBuildInfo(repoRoot);
     const lines = [];
     lines.push('StudyDesk MCP 自检');
+    if (localBuildInfo) {
+      lines.push(`构建版本：${localBuildInfo.displayVersion}（${localBuildInfo.buildId}）`);
+    }
     lines.push(
       demo
         ? `模式：离线演示模式（独立 demo store；${demoNotice || '2 帧 / 6 秒音频 / 时长 10 秒，覆盖不完整'}）`
         : '模式：本机 StudyDesk 应用（配置自动读取，不显示 token）'
     );
     if (demo) {
-      lines.push('说明：离线演示模式仅验证工具注册（52 工具），未连接桌面端');
+      lines.push(`说明：离线演示模式仅验证工具注册（${toolNames.length} 工具），未连接桌面端`);
     }
     lines.push(`接收端：${apiUrl} ✓`);
     lines.push('本地令牌：已配置（不显示）');
@@ -683,7 +711,7 @@ async function runMcpCheck({ apiUrl, token, demoNotice = '', demo = false }) {
     );
     if (demo) {
       lines.push(
-        '单视频工具：get_app_status, start_video_distill, get_task, retry_task, cancel_task, read_note（6 个 Issue #23 工具已注册；离线演示模式未连接桌面端，未验证后端闭环）'
+        `单视频工具：${VIDEO_DISTILL_TOOL_NAMES.join(', ')}（${VIDEO_DISTILL_TOOL_NAMES.length} 个单视频/控播/管理工具已注册；离线演示模式未连接桌面端，未验证后端闭环）`
       );
     } else {
       const appStatus = toolResultData(await client.callTool('get_app_status', {}));
@@ -692,8 +720,14 @@ async function runMcpCheck({ apiUrl, token, demoNotice = '', demo = false }) {
         ? appStatus.missing_capabilities
         : [];
       const compatible = appStatus.compatible === true;
+      const buildMatchLabel =
+        appStatus.build_match === true
+          ? 'true'
+          : appStatus.build_match === false
+            ? 'false'
+            : 'null';
       lines.push(
-        `单视频后端：compatible=${String(compatible)} · video_api=${String(appStatus.video_api)} · capabilities=${capabilities.length} 个 · missing=${missing.length > 0 ? missing.join(', ') : '无'}`
+        `单视频后端：compatible=${String(compatible)} · video_api=${String(appStatus.video_api)} · build_match=${buildMatchLabel} · capabilities=${capabilities.length} 个 · missing=${missing.length > 0 ? missing.join(', ') : '无'}`
       );
       if (!compatible) {
         throw new Error(
@@ -701,7 +735,7 @@ async function runMcpCheck({ apiUrl, token, demoNotice = '', demo = false }) {
         );
       }
       lines.push(
-        `单视频闭环工具：get_app_status, start_video_distill, get_task, retry_task, cancel_task, read_note ✓（6 个 Issue #23 工具契约齐备）`
+        `单视频闭环工具：${VIDEO_DISTILL_TOOL_NAMES.join(', ')} ✓（${VIDEO_DISTILL_TOOL_NAMES.length} 个单视频/控播/管理工具契约齐备）`
       );
     }
     lines.push(
@@ -993,7 +1027,7 @@ function usage() {
 
 用法：
   node scripts/mcp.mjs                 连接正在运行的 StudyDesk（自动读取本机 config.json 的 receiverUrl / receiverToken）
-  node scripts/mcp.mjs --check         自检：校验 52 个核心工具（开启样本收集后 54 个）全集、无缺失/多余/重名且全部带 ToolAnnotations、读 studydesk://guide、取 pack、全量分页读转录、get_frame_at 拿真图（不打印 token）
+  node scripts/mcp.mjs --check         自检：校验 56 个核心工具（开启样本收集后 58 个）全集、无缺失/多余/重名且全部带 ToolAnnotations、读 studydesk://guide、取 pack、全量分页读转录、get_frame_at 拿真图（不打印 token）
   node scripts/mcp.mjs --demo          使用独立演示 store（首次运行自动把内置合成样本复制到用户可写目录），不需要启动 StudyDesk 应用
   node scripts/mcp.mjs --demo --check  演示模式自检
   node scripts/mcp.mjs --read-artifact <artifact.id> <artifact.sha256>

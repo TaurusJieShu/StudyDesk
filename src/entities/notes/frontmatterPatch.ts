@@ -63,7 +63,14 @@ interface Edit {
 type Expectation =
   { kind: 'present'; value: string | number | boolean | null | string[] } | { kind: 'deleted' };
 
-const SYSTEM_KEYS = new Set(['studydesk', 'distill_task_id', 'distill_pack_id']);
+const SYSTEM_KEYS = new Set([
+  'studydesk',
+  'distill_task_id',
+  'distill_pack_id',
+  'distill_task_ids',
+  'distill_pack_ids',
+  'distill_source_urls'
+]);
 const COURSE_MOC = 'course_moc';
 const NEW_KEY_PATTERN = /^[\p{L}\p{N}_][\p{L}\p{N}_.-]*$/u;
 const UNSAFE_RESULT_CODES = new Set(['set_scalar', 'set_list', 'add_property', 'delete_property']);
@@ -566,9 +573,7 @@ function systemBindingFingerprints(raw: string | null): string {
     .parseFrontmatterProperties(raw)
     .filter(
       (p) =>
-        p.key === 'studydesk' ||
-        p.key === 'distill_task_id' ||
-        p.key === 'distill_pack_id' ||
+        SYSTEM_KEYS.has(p.key.trim().toLowerCase()) ||
         (p.key === 'type' && p.displayValue === 'course_moc')
     )
     .map((p) => [p.key, p.valueType, p.displayValue]);

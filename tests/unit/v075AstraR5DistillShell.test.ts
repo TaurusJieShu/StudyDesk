@@ -1349,9 +1349,9 @@ describe('P0-2 cross-window active editor citation guard', () => {
 // ---------------------------------------------------------------------------
 
 describe('P2-1 package metadata', () => {
-  it('package.json version is 0.7.10', () => {
+  it('package.json version is 0.7.11', () => {
     const pkgPath = path.resolve(__dirname, '..', '..', 'package.json');
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
-    expect(pkg.version).toBe('0.7.10');
+    expect(pkg.version).toBe('0.7.11');
   });
 });

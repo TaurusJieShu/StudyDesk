@@ -31,7 +31,7 @@ export interface NoteWriteInput {
   markdown?: string;
   organizedBy?: string;
   sourceMaterial?: string;
-  extraFrontmatter?: Record<string, string>;
+  extraFrontmatter?: Record<string, string | string[] | boolean>;
   overwrite?: boolean;
   /** Protect task-bound notes from a taskless external write. */
   preserveDistillBinding?: boolean;
@@ -83,6 +83,7 @@ export interface NoteWriteResult {
   archivedDraftPath?: string;
   warnings?: string[];
   code?: string;
+  hint?: string;
 }
 
 export interface NoteAssetInput {
@@ -113,6 +114,7 @@ export interface NoteSummary {
   title: string;
   bytes: number;
   updatedAt: string;
+  distillSourceUrls?: string[];
 }
 
 export const NOTE_READ_MAX_BYTES = 2 * 1024 * 1024;
@@ -325,24 +327,419 @@ export function hasNoteContent(markdown: string): boolean {
   );
 }
 
-export function parseFrontmatterFields(markdown: string): Record<string, string> {
-  const match = FRONTMATTER_RE.exec(markdown);
-  if (match?.index !== 0) return {};
-  const data: Record<string, string> = {};
-  for (const line of (match[1] ?? '').split(/\r?\n/)) {
-    const field = /^([A-Za-z0-9_]+)\s*:\s*(.*)$/.exec(line);
-    if (!field?.[1] || field[2] === undefined) continue;
-    let value = field[2].trim();
-    if (value.startsWith('"') && value.endsWith('"')) {
-      try {
-        value = String(JSON.parse(value));
-      } catch {
-        value = value.slice(1, -1);
-      }
+export interface DistillNoteBindings {
+  isStudyDeskNote: boolean;
+  taskId: string | null;
+  packId: string | null;
+  taskIds: string[];
+  packIds: string[];
+  sourceUrls: string[];
+  /** Present and true when duplicate keys, mismatched list lengths, or scalar/list contradictions exist. */
+  hasConflict?: boolean;
+  conflictReason?: string;
+}
+
+function unquoteYamlScalar(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      return String(JSON.parse(trimmed));
+    } catch {
+      return trimmed.slice(1, -1);
     }
-    data[field[1]] = value;
   }
-  return data;
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replace(/''/g, "'");
+  }
+  return trimmed;
+}
+
+function stripInlineYamlComment(raw: string): string {
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (quote === '"') {
+      if (ch === '\\') i += 1;
+      else if (ch === '"') quote = null;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") {
+        if (raw[i + 1] === "'") i += 1;
+        else quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '#' && (i === 0 || /\s/.test(raw[i - 1]!))) {
+      return raw.slice(0, i).trim();
+    }
+  }
+  return raw.trim();
+}
+
+function parseFlowYamlList(raw: string): string[] | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) return null;
+  const inner = trimmed.slice(1, -1).trim();
+  if (!inner) return [];
+  const parts: string[] = [];
+  let start = 0;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]!;
+    if (quote === '"') {
+      if (ch === '\\') i += 1;
+      else if (ch === '"') quote = null;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") {
+        if (inner[i + 1] === "'") i += 1;
+        else quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === ',') {
+      parts.push(inner.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (quote !== null) return null;
+  parts.push(inner.slice(start));
+  const items: string[] = [];
+  for (const part of parts) {
+    const withoutComment = stripInlineYamlComment(part).trim();
+    if (!withoutComment) continue;
+    items.push(unquoteYamlScalar(withoutComment));
+  }
+  return items;
+}
+
+function dedupeStrings(values: ReadonlyArray<string>): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const value of values) {
+    const trimmed = value.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export function normalizeFrontmatterKey(rawKey: string): string {
+  const trimmed = rawKey.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return unquoteYamlScalar(trimmed).trim().toLowerCase();
+  }
+  return trimmed.toLowerCase();
+}
+
+const SYSTEM_BINDING_SCALAR_KEYS = ['studydesk', 'distill_task_id', 'distill_pack_id'] as const;
+const SYSTEM_BINDING_LIST_KEYS = [
+  'distill_task_ids',
+  'distill_pack_ids',
+  'distill_source_urls'
+] as const;
+
+export interface ParsedFrontmatterFieldsDetailed {
+  fields: Record<string, string>;
+  valuesByNormalizedKey: Map<string, string[]>;
+  conflicts: Set<string>;
+}
+
+export function parseFrontmatterFieldsDetailed(markdown: string): ParsedFrontmatterFieldsDetailed {
+  const match = FRONTMATTER_RE.exec(markdown);
+  const fields: Record<string, string> = {};
+  const valuesByNormalizedKey = new Map<string, string[]>();
+  const conflicts = new Set<string>();
+  if (match?.index !== 0) return { fields, valuesByNormalizedKey, conflicts };
+  for (const line of (match[1] ?? '').split(/\r?\n/)) {
+    const field = /^("[^"]+"|'[^']+'|[A-Za-z0-9_]+)\s*:\s*(.*)$/.exec(line);
+    if (!field?.[1] || field[2] === undefined) continue;
+    const rawKey = field[1].trim();
+    const normalizedKey = normalizeFrontmatterKey(rawKey);
+    const cleaned = stripInlineYamlComment(field[2]);
+    const value = unquoteYamlScalar(cleaned);
+    const seen = valuesByNormalizedKey.get(normalizedKey) ?? [];
+    seen.push(value);
+    valuesByNormalizedKey.set(normalizedKey, seen);
+    if (seen.length > 1) {
+      conflicts.add(normalizedKey);
+    } else {
+      fields[rawKey] = value;
+      if (normalizedKey !== rawKey) fields[normalizedKey] = value;
+    }
+  }
+  return { fields, valuesByNormalizedKey, conflicts };
+}
+
+export function parseFrontmatterFields(markdown: string): Record<string, string> {
+  return parseFrontmatterFieldsDetailed(markdown).fields;
+}
+
+export interface ParsedFrontmatterListsDetailed {
+  lists: Record<string, string[]>;
+  conflicts: Set<string>;
+  presentKeys: Set<string>;
+}
+
+/**
+ * Parses YAML list properties from frontmatter, supporting both inline flow
+ * sequences (`[a, b]`) and indented block lists (`- item`), skipping blank and
+ * `#` comment lines while preserving positional order and quoted empty items.
+ */
+export function parseFrontmatterListsDetailed(markdown: string): ParsedFrontmatterListsDetailed {
+  const match = FRONTMATTER_RE.exec(markdown);
+  const lists: Record<string, string[]> = {};
+  const conflicts = new Set<string>();
+  const presentKeys = new Set<string>();
+  if (match?.index !== 0) return { lists, conflicts, presentKeys };
+  const lines = (match[1] ?? '').split(/\r?\n/);
+  const systemListSet = new Set<string>(SYSTEM_BINDING_LIST_KEYS);
+  for (let i = 0; i < lines.length; i += 1) {
+    const field = /^("[^"]+"|'[^']+'|[A-Za-z0-9_]+)\s*:\s*(.*)$/.exec(lines[i] ?? '');
+    if (!field?.[1]) continue;
+    const key = normalizeFrontmatterKey(field[1]);
+    const rawInline = (field[2] ?? '').trim();
+    const inlineValue = stripInlineYamlComment(rawInline);
+    if (presentKeys.has(key) && systemListSet.has(key)) {
+      conflicts.add(key);
+      continue;
+    }
+    if (inlineValue) {
+      const parsedFlow = parseFlowYamlList(inlineValue);
+      if (parsedFlow !== null) {
+        presentKeys.add(key);
+        lists[key] = parsedFlow;
+      } else if (systemListSet.has(key)) {
+        presentKeys.add(key);
+        conflicts.add(key);
+      }
+      continue;
+    }
+    const items: string[] = [];
+    let malformedBlock = false;
+    let j = i + 1;
+    let indent: string | null = null;
+    while (j < lines.length) {
+      const next = lines[j] ?? '';
+      if (!next.trim() || /^[ \t]*#/.test(next)) {
+        j += 1;
+        continue;
+      }
+      const itemMatch = /^([ \t]+)-[ \t]*(.*)$/.exec(next);
+      if (!itemMatch) {
+        if (/^[ \t]+/.test(next)) {
+          malformedBlock = true;
+          j += 1;
+          continue;
+        }
+        break;
+      }
+      if (indent === null) indent = itemMatch[1]!;
+      if (itemMatch[1] !== indent) {
+        malformedBlock = true;
+        j += 1;
+        continue;
+      }
+      const withoutComment = stripInlineYamlComment(itemMatch[2] ?? '').trim();
+      if (!withoutComment) {
+        if (systemListSet.has(key)) {
+          malformedBlock = true;
+        }
+        items.push('');
+        j += 1;
+        continue;
+      }
+      items.push(unquoteYamlScalar(withoutComment));
+      j += 1;
+    }
+    if (malformedBlock) {
+      if (systemListSet.has(key)) {
+        presentKeys.add(key);
+        conflicts.add(key);
+      }
+      i = j - 1;
+      continue;
+    }
+    if (items.length > 0) {
+      presentKeys.add(key);
+      lists[key] = items;
+      i = j - 1;
+    }
+  }
+  return { lists, conflicts, presentKeys };
+}
+
+export function parseFrontmatterLists(markdown: string): Record<string, string[]> {
+  return parseFrontmatterListsDetailed(markdown).lists;
+}
+
+/**
+ * Validates positional `(taskId, packId)` bindings shared by `NotesVault` and
+ * `sourceIdentity`. Rejects duplicate keys, mismatched list lengths, duplicate
+ * task IDs inside `distill_task_ids`, and scalar vs index-0 contradictions.
+ */
+export function resolveAlignedDistillPairs(input: {
+  scalarTaskId: string | null;
+  scalarPackId: string | null;
+  hasTaskList: boolean;
+  hasPackList: boolean;
+  listTaskIds: ReadonlyArray<string>;
+  listPackIds: ReadonlyArray<string>;
+}):
+  | {
+      ok: true;
+      taskId: string | null;
+      packId: string | null;
+      taskIds: string[];
+      packIds: string[];
+    }
+  | { ok: false; reason: string } {
+  const scalarTaskId = input.scalarTaskId?.trim() || null;
+  const scalarPackId = input.scalarPackId?.trim() || null;
+  if (!input.hasTaskList && !input.hasPackList) {
+    return {
+      ok: true,
+      taskId: scalarTaskId,
+      packId: scalarPackId,
+      taskIds: scalarTaskId ? [scalarTaskId] : [],
+      packIds: scalarPackId !== null ? [scalarPackId] : []
+    };
+  }
+  if (!input.hasTaskList && input.hasPackList) {
+    return { ok: false, reason: '存在 distill_pack_ids 但缺少 distill_task_ids' };
+  }
+  const rawTaskIds = input.listTaskIds.map((id) => id.trim());
+  const rawPackIds = input.listPackIds.map((id) => id.trim());
+  if (rawTaskIds.some((id) => !id)) {
+    return { ok: false, reason: 'distill_task_ids 包含空任务 ID' };
+  }
+  if (new Set(rawTaskIds).size !== rawTaskIds.length) {
+    return { ok: false, reason: 'distill_task_ids 包含重复任务 ID' };
+  }
+  if (input.hasPackList) {
+    if (rawTaskIds.length !== rawPackIds.length) {
+      return { ok: false, reason: 'distill_task_ids 与 distill_pack_ids 长度不一致' };
+    }
+  } else if (scalarPackId !== null) {
+    return { ok: false, reason: '存在 distill_task_ids 与 distill_pack_id 但缺少 distill_pack_ids' };
+  }
+  const alignedPackIds = input.hasPackList ? rawPackIds : rawTaskIds.map(() => '');
+  if (rawTaskIds.length === 0 && (scalarTaskId !== null || scalarPackId !== null)) {
+    return { ok: false, reason: 'distill_task_ids 为空但标量绑定非空' };
+  }
+  if (rawTaskIds.length > 0 && scalarTaskId !== null && scalarTaskId !== rawTaskIds[0]) {
+    return { ok: false, reason: 'distill_task_id 与 distill_task_ids[0] 不一致' };
+  }
+  if (rawTaskIds.length > 0 && (scalarPackId ?? '') !== (alignedPackIds[0] ?? '')) {
+    return { ok: false, reason: 'distill_pack_id 与 distill_pack_ids[0] 不一致' };
+  }
+  const primaryTaskId = scalarTaskId ?? rawTaskIds[0] ?? null;
+  const primaryPackId = scalarPackId ?? (alignedPackIds[0] ? alignedPackIds[0]! : null);
+  return {
+    ok: true,
+    taskId: primaryTaskId,
+    packId: primaryPackId,
+    taskIds: rawTaskIds,
+    packIds: alignedPackIds
+  };
+}
+
+/**
+ * Extracts single- and multi-source distill bindings from a note's frontmatter.
+ * Remains 100% compatible with legacy scalar-only `distill_task_id` /
+ * `distill_pack_id` notes while strictly preserving positional `(taskId, packId)`
+ * pairing and surfacing duplicate/malformed conflicts via `hasConflict`.
+ */
+export function parseDistillNoteBindings(markdown: string): DistillNoteBindings {
+  const fieldsDetailed = parseFrontmatterFieldsDetailed(markdown);
+  const listsDetailed = parseFrontmatterListsDetailed(markdown);
+  const { fields, valuesByNormalizedKey } = fieldsDetailed;
+  const conflictKeys = [
+    ...SYSTEM_BINDING_SCALAR_KEYS.filter((key) => fieldsDetailed.conflicts.has(key)),
+    ...SYSTEM_BINDING_LIST_KEYS.filter((key) => listsDetailed.conflicts.has(key))
+  ];
+  const seenStudyDeskValues = valuesByNormalizedKey.get('studydesk') ?? [];
+  const isStudyDeskNote = seenStudyDeskValues.some((value) => value.toLowerCase() === 'note');
+  const sourceUrls = dedupeStrings(listsDetailed.lists.distill_source_urls ?? []);
+
+  if (conflictKeys.length > 0) {
+    const allSeenTaskIds = dedupeStrings([
+      ...(valuesByNormalizedKey.get('distill_task_id') ?? []),
+      ...(listsDetailed.lists.distill_task_ids ?? [])
+    ]);
+    const allSeenPackIds = (listsDetailed.lists.distill_pack_ids ?? []).map((v) => v.trim());
+    return {
+      isStudyDeskNote,
+      taskId: fields.distill_task_id?.trim() || null,
+      packId: fields.distill_pack_id?.trim() || null,
+      taskIds: allSeenTaskIds,
+      packIds: allSeenPackIds,
+      sourceUrls: [],
+      hasConflict: true,
+      conflictReason: `系统绑定字段冲突或格式非法：${conflictKeys.join(', ')}`
+    };
+  }
+
+  const aligned = resolveAlignedDistillPairs({
+    scalarTaskId: fields.distill_task_id?.trim() || null,
+    scalarPackId: fields.distill_pack_id?.trim() || null,
+    hasTaskList: listsDetailed.presentKeys.has('distill_task_ids'),
+    hasPackList: listsDetailed.presentKeys.has('distill_pack_ids'),
+    listTaskIds: listsDetailed.lists.distill_task_ids ?? [],
+    listPackIds: listsDetailed.lists.distill_pack_ids ?? []
+  });
+  if (!aligned.ok) {
+    const allSeenTaskIds = dedupeStrings([
+      ...(valuesByNormalizedKey.get('distill_task_id') ?? []),
+      ...(listsDetailed.lists.distill_task_ids ?? [])
+    ]);
+    return {
+      isStudyDeskNote,
+      taskId: fields.distill_task_id?.trim() || null,
+      packId: fields.distill_pack_id?.trim() || null,
+      taskIds: allSeenTaskIds,
+      packIds: (listsDetailed.lists.distill_pack_ids ?? []).map((v) => v.trim()),
+      sourceUrls: [],
+      hasConflict: true,
+      conflictReason: aligned.reason
+    };
+  }
+
+  return {
+    isStudyDeskNote,
+    taskId: aligned.taskId,
+    packId: aligned.packId,
+    taskIds: aligned.taskIds,
+    packIds: aligned.packIds,
+    sourceUrls
+  };
+}
+
+/** Strict positional `(taskId, packId)` match used across verification and recovery. */
+export function bindingMatchesTaskPack(
+  bindings: DistillNoteBindings,
+  taskId: string,
+  expectedPack: string
+): boolean {
+  if (!bindings.isStudyDeskNote || bindings.hasConflict) return false;
+  const idx = bindings.taskIds.indexOf(taskId);
+  if (idx < 0) return false;
+  return (bindings.packIds[idx] ?? '') === expectedPack;
 }
 
 /** True only for notes explicitly marked as an AI-generated draft placeholder. */
@@ -1004,6 +1401,18 @@ export class NotesVault {
             'exists（目标路径不是 AI 预整理草稿 organized_by=ai-draft，拒绝覆盖用户手工成品笔记）'
         };
       }
+      const originalBindings = parseDistillNoteBindings(originalContent);
+      if (originalBindings.hasConflict) {
+        return {
+          ok: false,
+          conflict: true,
+          path: relPath,
+          existingPath: relPath,
+          existingRelPath: relPath,
+          existingHash: originalHash,
+          error: `exists（目标草稿系统绑定存在冲突，拒绝替换：${originalBindings.conflictReason ?? '绑定不一致'}）`
+        };
+      }
       options.archive?.({ relPath, fileHash: originalHash, content: originalContent });
       const markdown = this.composeMarkdown(input);
       const data = Buffer.from(markdown, 'utf8');
@@ -1093,7 +1502,13 @@ export class NotesVault {
       `organized_by: ${yaml(input.organizedBy ?? 'agent')}`,
       `organized_at: ${yaml(formatLocalIso(now))}`,
       `source_material: ${yaml(input.sourceMaterial ?? 'StudyDesk 素材包')}`,
-      ...Object.entries(extra).map(([key, value]) => `${key}: ${yaml(value)}`),
+      ...Object.entries(extra).map(([key, value]) =>
+        Array.isArray(value)
+          ? `${key}: [${value.map((item) => yaml(item)).join(', ')}]`
+          : typeof value === 'boolean'
+            ? `${key}: ${value ? 'true' : 'false'}`
+            : `${key}: ${yaml(value)}`
+      ),
       '---',
       ''
     ];
@@ -1127,17 +1542,21 @@ export class NotesVault {
         try {
           const existing = fs.readFileSync(absPath);
           existingHash = sha256Hex(existing);
-          if (
-            input.preserveDistillBinding &&
-            parseFrontmatterFields(existing.toString('utf8')).distill_task_id
-          ) {
+          if (input.preserveDistillBinding) {
+            const existingBindings = parseDistillNoteBindings(existing.toString('utf8'));
+            const conflictMessage = existingBindings.hasConflict
+              ? `exists（目标笔记系统绑定存在冲突，请在 Vault 中核对：${existingBindings.conflictReason ?? '绑定不一致'}）`
+              : existingBindings.taskIds.length > 0
+                ? 'exists（任务已有蒸馏笔记，请在 Vault 中编辑）'
+                : 'exists（已有完整笔记默认不覆盖；外部无任务写入不会覆盖已有文件）';
             return {
               ok: false,
               path: relPath,
               conflict: true,
+              existingPath: relPath,
               existingRelPath: relPath,
               existingHash,
-              error: 'exists（任务已有蒸馏笔记，请在 Vault 中编辑）'
+              error: conflictMessage
             };
           }
         } catch (error) {
@@ -1305,6 +1724,9 @@ export class NotesVault {
   findDistillNotes(taskId: string): Array<{
     relPath: string;
     packId: string;
+    packIds: string[];
+    taskIds: string[];
+    sourceUrls: string[];
     content: string;
     bytes: number;
     organizedBy: string;
@@ -1313,6 +1735,9 @@ export class NotesVault {
     const results: Array<{
       relPath: string;
       packId: string;
+      packIds: string[];
+      taskIds: string[];
+      sourceUrls: string[];
       content: string;
       bytes: number;
       organizedBy: string;
@@ -1320,10 +1745,14 @@ export class NotesVault {
     }> = [];
     for (const { relPath, content, stat } of this.noteFiles()) {
       const meta = parseFrontmatterFields(content);
-      if (meta.studydesk === 'note' && meta.distill_task_id === taskId) {
+      const bindings = parseDistillNoteBindings(content);
+      if (bindings.isStudyDeskNote && bindings.taskIds.includes(taskId)) {
         results.push({
           relPath,
-          packId: meta.distill_pack_id ?? '',
+          packId: bindings.packId ?? bindings.packIds[0] ?? '',
+          packIds: bindings.packIds,
+          taskIds: bindings.taskIds,
+          sourceUrls: bindings.sourceUrls,
           content,
           bytes: stat.size,
           organizedBy: meta.organized_by ?? '',
@@ -1370,6 +1799,7 @@ export class NotesVault {
         }
       }
       const meta = parseFrontmatterFields(content);
+      const bindings = parseDistillNoteBindings(content);
       if (meta.kind === NOTE_KIND_LABEL.other) kind = 'other';
       else if (meta.kind && NOTE_KIND_BY_LABEL[meta.kind]) kind = NOTE_KIND_BY_LABEL[meta.kind]!;
       const heading = /^#\s+(.+)$/m.exec(content)?.[1]?.trim();
@@ -1381,7 +1811,8 @@ export class NotesVault {
         lesson: meta.lesson || lesson,
         title: heading || lesson,
         bytes: stat.size,
-        updatedAt: stat.mtime.toISOString()
+        updatedAt: stat.mtime.toISOString(),
+        ...(bindings.sourceUrls.length > 0 ? { distillSourceUrls: bindings.sourceUrls } : {})
       });
     }
     results.sort((a, b) => a.relPath.localeCompare(b.relPath));

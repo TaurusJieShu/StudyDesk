@@ -3,14 +3,24 @@ import { withWindowsRetrySync } from '../../shared/winPathCompat';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  bindingMatchesTaskPack,
   hashVaultContent,
   matchesExclusiveNoteIdentity,
   noteBody,
+  parseDistillNoteBindings,
   type ExclusiveNoteProof,
   type NotesVault
 } from '../../entities/notes/notesVault';
-import { resolveVerifiedDistillNote } from '../../entities/notes/distillNote';
-import { checkDistillCompletion, type DistillTask } from '../../shared/tasks';
+import {
+  listVerifiedDistillNotes,
+  resolveVerifiedDistillNote
+} from '../../entities/notes/distillNote';
+import {
+  checkDistillCompletion,
+  evaluatePartialAsrRescue,
+  formatPartialAsrRescueHint,
+  type DistillTask
+} from '../../shared/tasks';
 import { draftHashForMarkdown, readPrivateDraftPointer } from './aiDraft';
 import { StudyStore } from '../../entities/store/studyStore';
 import { TaskStore } from '../../core/taskStore';
@@ -651,26 +661,6 @@ export function createVaultPublishRecoveryHooks(input: {
   };
 }
 
-function parseFrontmatterFields(content: string): Record<string, string> {
-  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content);
-  const out: Record<string, string> = {};
-  if (!match) return out;
-  for (const line of match[1]!.split(/\r?\n/)) {
-    const field = /^([A-Za-z0-9_]+)\s*:\s*(.*)$/.exec(line);
-    if (!field?.[1] || field[2] === undefined) continue;
-    let value = field[2].trim();
-    if (value.startsWith('"') && value.endsWith('"')) {
-      try {
-        value = String(JSON.parse(value));
-      } catch {
-        value = value.slice(1, -1);
-      }
-    }
-    out[field[1]] = value;
-  }
-  return out;
-}
-
 export type VaultPublishRecoveryInspection =
   | { state: 'none' }
   | {
@@ -921,8 +911,16 @@ export function inspectVaultPublishRecovery(input: {
     };
   }
 
-  const meta = parseFrontmatterFields(content);
-  if (meta.studydesk !== 'note' || meta.distill_task_id !== taskId) {
+  const bindings = parseDistillNoteBindings(content);
+  if (bindings.hasConflict) {
+    return {
+      state: 'conflict',
+      relPath: intent.relPath,
+      reason: `Vault 笔记系统绑定存在冲突（pack_mismatch / 格式非法）：${bindings.conflictReason ?? '绑定不一致'}`,
+      intent
+    };
+  }
+  if (!bindings.isStudyDeskNote || !bindings.taskIds.includes(taskId)) {
     return {
       state: 'conflict',
       relPath: intent.relPath,
@@ -930,12 +928,12 @@ export function inspectVaultPublishRecovery(input: {
       intent
     };
   }
-  const expectedPackMeta = intent.packId ?? '';
-  if ((meta.distill_pack_id ?? '') !== expectedPackMeta) {
+  const expectedPackMeta = (intent.packId ?? '').trim();
+  if (!bindingMatchesTaskPack(bindings, taskId, expectedPackMeta)) {
     return {
       state: 'conflict',
       relPath: intent.relPath,
-      reason: 'Vault 笔记的素材包归属与提交意图不一致，已保留原文件不覆盖',
+      reason: 'pack_mismatch：Vault 笔记的素材包归属与提交意图不配对，已保留原文件不覆盖',
       intent
     };
   }
@@ -1121,16 +1119,42 @@ export function verifyVaultCompletionForTask(input: {
   expectedPackId?: unknown;
   getMaterialVersion?: (task: DistillTask) => string | null;
   notePath?: string | null;
-}): VaultCompletionVerification {
-  const conflict = checkDistillCompletion(input.task, input.expectedPackId);
-  if (conflict) return { error: conflict, warnings: [] };
-  if (input.task.status === 'distilled') return { error: null, warnings: [] };
+  /** When true (batch N:1 completion), verify note pairing even if task is already distilled. */
+  requireNoteEvenIfDistilled?: boolean;
+  /** Explicit consent to close a `failed` task with partial usable material (Issue #35). */
+  allowPartialAsr?: boolean;
+  getTaskAudioChunks?: (
+    taskId: string
+  ) => ReadonlyArray<{ status: string; segments?: ReadonlyArray<unknown> }>;
+}): VaultCompletionVerification & { hint?: string; partialAsrRescued?: boolean } {
+  const chunks = input.getTaskAudioChunks?.(input.task.id);
+  const conflict = checkDistillCompletion(input.task, input.expectedPackId, {
+    allowPartialAsr: input.allowPartialAsr,
+    chunks
+  });
+  if (conflict) {
+    const rescue =
+      input.task.status === 'failed'
+        ? evaluatePartialAsrRescue(input.task, chunks)
+        : null;
+    const hint =
+      rescue?.rescuable && input.allowPartialAsr !== true
+        ? formatPartialAsrRescueHint(input.task.id, rescue.summary, 'mark')
+        : undefined;
+    return { error: conflict, warnings: [], ...(hint ? { hint } : {}) };
+  }
+  const partialAsrRescued = input.task.status === 'failed' && input.allowPartialAsr === true;
+  if (input.task.status === 'distilled' && !input.requireNoteEvenIfDistilled) {
+    return { error: null, warnings: [] };
+  }
 
-  const verified = resolveVerifiedDistillNote(input.vault, input.task, input.notePath);
+  const verified = resolveVerifiedDistillNote(input.vault, input.task, input.notePath, {
+    nonDraftOnly: true
+  });
   if (!verified.ok) return { error: verified.error, warnings: [] };
   const note = verified.note;
   const warnings: string[] = [];
-  if (input.draftsDir) {
+  if (input.draftsDir && input.task.status !== 'distilled') {
     const inspection = inspectVaultPublishRecovery({
       vault: input.vault,
       draftsDir: input.draftsDir,
@@ -1162,7 +1186,139 @@ export function verifyVaultCompletionForTask(input: {
       );
     }
   }
-  return { error: null, warnings, relPath: note.relPath };
+  return {
+    error: null,
+    warnings,
+    relPath: note.relPath,
+    ...(partialAsrRescued ? { partialAsrRescued: true } : {})
+  };
+}
+
+export type SharedBatchCompletionResult =
+  | {
+      ok: true;
+      sharedNotePath: string;
+      plans: Array<{
+        task: DistillTask;
+        relPath: string;
+        warnings: string[];
+        partialAsrRescued?: boolean;
+      }>;
+    }
+  | { ok: false; error: string; hint?: string };
+
+/**
+ * Shared pre-verification for multi-source (`additional_sources`) batch
+ * `mark_task_distilled`. Resolves ONE unique shared finished note and verifies
+ * every participating task (including already-distilled ones) against that
+ * exact path and its positional `(taskId, packId)` pair.
+ */
+export function verifySharedBatchCompletion(input: {
+  vault: NotesVault;
+  draftsDir?: string | null;
+  targets: ReadonlyArray<{ task: DistillTask; expectedPackId: unknown }>;
+  notePath?: string | null;
+  getMaterialVersion?: (task: DistillTask) => string | null;
+  allowPartialAsr?: boolean;
+  getTaskAudioChunks?: (
+    taskId: string
+  ) => ReadonlyArray<{ status: string; segments?: ReadonlyArray<unknown> }>;
+}): SharedBatchCompletionResult {
+  if (input.targets.length === 0) {
+    return { ok: false, error: '批量结单缺少目标任务' };
+  }
+  for (const target of input.targets) {
+    const chunks = input.getTaskAudioChunks?.(target.task.id);
+    const conflict = checkDistillCompletion(target.task, target.expectedPackId, {
+      allowPartialAsr: input.allowPartialAsr,
+      chunks
+    });
+    if (conflict) {
+      const rescue =
+        target.task.status === 'failed'
+          ? evaluatePartialAsrRescue(target.task, chunks)
+          : null;
+      const hint =
+        rescue?.rescuable && input.allowPartialAsr !== true
+          ? formatPartialAsrRescueHint(target.task.id, rescue.summary, 'mark')
+          : undefined;
+      return {
+        ok: false,
+        error: `任务 ${target.task.id} 核验失败：${conflict}`,
+        ...(hint ? { hint } : {})
+      };
+    }
+  }
+  const uniqueTargets: Array<{ task: DistillTask; expectedPackId: unknown }> = [];
+  const seenIds = new Set<string>();
+  for (const target of input.targets) {
+    if (seenIds.has(target.task.id)) continue;
+    seenIds.add(target.task.id);
+    uniqueTargets.push(target);
+  }
+
+  let sharedNotePath =
+    typeof input.notePath === 'string' && input.notePath.trim() ? input.notePath.trim() : '';
+  if (!sharedNotePath) {
+    for (const target of uniqueTargets) {
+      const candidates = listVerifiedDistillNotes(input.vault, target.task, { nonDraftOnly: true });
+      if (candidates.length === 0) {
+        return {
+          ok: false,
+          error: `任务 ${target.task.id} 尚未写回已核验的非草稿成品笔记，无法批量结单`
+        };
+      }
+      if (candidates.length > 1) {
+        return {
+          ok: false,
+          error: `任务 ${target.task.id} 命中多份非草稿成品笔记（${candidates.map((c) => c.relPath).join('、')}），存在歧义，请显式指定 note_path`
+        };
+      }
+      const resolvedPath = candidates[0]!.relPath;
+      if (!sharedNotePath) {
+        sharedNotePath = resolvedPath;
+      } else if (sharedNotePath !== resolvedPath) {
+        return {
+          ok: false,
+          error: `多源批量结单失败：任务 ${target.task.id} 指向 ${resolvedPath}，与共享目标 ${sharedNotePath} 不一致`
+        };
+      }
+    }
+  }
+
+  const plans: Array<{
+    task: DistillTask;
+    relPath: string;
+    warnings: string[];
+    partialAsrRescued?: boolean;
+  }> = [];
+  for (const target of uniqueTargets) {
+    const verification = verifyVaultCompletionForTask({
+      vault: input.vault,
+      draftsDir: input.draftsDir,
+      task: target.task,
+      expectedPackId: target.expectedPackId,
+      notePath: sharedNotePath,
+      requireNoteEvenIfDistilled: true,
+      getMaterialVersion: input.getMaterialVersion,
+      allowPartialAsr: input.allowPartialAsr,
+      getTaskAudioChunks: input.getTaskAudioChunks
+    });
+    if (verification.error || !verification.relPath) {
+      return {
+        ok: false,
+        error: `任务 ${target.task.id} 核验失败：${verification.error ?? '缺少已核验笔记路径'}`,
+        ...(verification.hint ? { hint: verification.hint } : {})
+      };
+    }
+    plans.push({
+      task: target.task,
+      relPath: verification.relPath,
+      warnings: verification.warnings,
+      ...(verification.partialAsrRescued ? { partialAsrRescued: true } : {})
+    });
+  }
+  return { ok: true, sharedNotePath, plans };
 }
 
 function safeResolveRel(vault: NotesVault, relPath: string): string | null {

@@ -5,10 +5,12 @@ import type { NoteSummary } from '../../../entities/notes/notesVault';
 import { formatLessonLabel } from '../../../shared/url';
 import type { StudyDeskSnapshot } from '../../../shared/studyDeskHomeContract';
 import {
+  buildPartUrlMap,
   buildSeekTarget,
   collectBoundOtherDeskNotePaths,
   lessonKeyForNotes,
   noteDisplayTitle,
+  parseFrontmatterSourceUrls,
   relativeNoteTitle,
   resolveDefaultNotesTab,
   resolveVaultNoteImageSrc,
@@ -559,18 +561,19 @@ export function DistilledNoteReaderPane({
   const markdown = contentState?.relPath === chosenRelPath ? contentState.content : '';
   const characterCount = useMemo(() => countNoteCharacters(markdown), [markdown]);
   const resolvedCards = useResolvedStudyDeskCards(markdown, cardsById);
-  const seekSeconds = useCallback(
-    (seconds: number) => {
-      onSeek(buildSeekTarget(seconds, courseUrl));
-    },
-    [courseUrl, onSeek]
+  const partUrlMap = useMemo(
+    () => buildPartUrlMap(parseFrontmatterSourceUrls(markdown), courseUrl),
+    [courseUrl, markdown]
   );
   const seekViaRenderer = useCallback(
-    (target: { seconds: number; anchorLabel?: string }) => {
+    (target: { seconds: number; courseUrl?: string; cardId?: string; anchorLabel?: string }) => {
       const seconds = imageAnchorSnapshot(target.anchorLabel ?? '') ?? target.seconds;
-      seekSeconds(seconds);
+      onSeek({
+        ...buildSeekTarget(seconds, target.courseUrl || courseUrl),
+        ...(target.cardId ? { cardId: target.cardId } : {})
+      });
     },
-    [seekSeconds]
+    [courseUrl, onSeek]
   );
   const selectedNoteSummary = useMemo(() => {
     if (!chosenRelPath) return null;
@@ -600,13 +603,14 @@ export function DistilledNoteReaderPane({
         ? renderPaperMarkdown(markdown, {
             cardsById: resolvedCards,
             currentCourseUrl: courseUrl,
+            partUrlMap: partUrlMap.size >= 2 ? partUrlMap : undefined,
             onSeek: (target) => seekViaRenderer(target),
             onPreviewImage: openLightbox,
             resolveImageSrc: (rawSrc) => resolveVaultNoteImageSrc(imageDir, rawSrc),
             stripYamlFrontmatter: true
           })
         : [],
-    [courseUrl, imageDir, markdown, openLightbox, resolvedCards, seekViaRenderer]
+    [courseUrl, imageDir, markdown, openLightbox, partUrlMap, resolvedCards, seekViaRenderer]
   );
   const selectedTitle = useMemo(() => {
     if (!chosenRelPath) return '尚无本课成品笔记';

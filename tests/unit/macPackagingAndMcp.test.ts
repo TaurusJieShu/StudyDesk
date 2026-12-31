@@ -191,7 +191,8 @@ describe('no-host-Node MCP runtime and macOS runtime gates', () => {
       'get_task',
       'retry_task',
       'cancel_task',
-      'read_note'
+      'read_note',
+      'control_video_distill'
     ]) {
       expect(payload).toContain(name);
     }
@@ -295,7 +296,7 @@ describe('no-host-Node MCP runtime and macOS runtime gates', () => {
       }
     );
     expect(result.status, `stderr:\n${result.stderr}\nstdout:\n${result.stdout}`).toBe(0);
-    expect(result.stdout).toContain('52 个');
+    expect(result.stdout).toContain('56 个');
     expect(result.stdout).toContain('结论：可连接 ✓');
   }, 35_000);
 });

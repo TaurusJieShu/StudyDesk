@@ -45,6 +45,12 @@ import {
 } from '../features/studyDesk/useStudyDesk';
 import { hasVisibleModalOverlay } from '../features/studyDesk/modalOverlayPresence';
 import type { CourseBoundsEnvelope } from '../features/studyDesk/courseBoundsDeduper';
+import {
+  computeNativeViewSafeArea,
+  sameSafeAreaRect,
+  toSafeAreaRect,
+  type SafeAreaRect
+} from '../features/studyDesk/nativeViewSafeArea';
 import { createRafLatestConsumer } from '../features/studyDesk/rafThrottler';
 import {
   createWorkbenchModuleSessionCache,
@@ -133,6 +139,14 @@ export function WorkbenchPage(): ReactElement {
   const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
   const [strategyModalOpen, setStrategyModalOpen] = useState(false);
   const [domOverlayOpen, setDomOverlayOpen] = useState(false);
+  const [courseSlotRect, setCourseSlotRect] = useState<SafeAreaRect | null>(null);
+  const [notesPaneRect, setNotesPaneRect] = useState<SafeAreaRect | null>(null);
+  const [sidebarRect, setSidebarRect] = useState<SafeAreaRect | null>(null);
+  const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>(() =>
+    typeof window !== 'undefined'
+      ? { width: window.innerWidth, height: window.innerHeight }
+      : { width: 1280, height: 800 }
+  );
   const [vaultOpenRequest, setVaultOpenRequest] = useState<{
     relPath: string;
     nonce: number;
@@ -293,6 +307,12 @@ export function WorkbenchPage(): ReactElement {
     const host = window as unknown as {
       __studyDeskFlushVault?: () => Promise<boolean>;
       __studyDeskReleaseVault?: () => void;
+      __studyDeskEnsureWorkbench?: () => Promise<{
+        ok: boolean;
+        activeModule: string;
+        reason?: string;
+        error?: string;
+      }>;
     };
     const release = () => {
       document.documentElement.inert = false;
@@ -312,14 +332,67 @@ export function WorkbenchPage(): ReactElement {
         return false;
       }
     };
+    const ensureWorkbench = async () => {
+      if (standaloneModule) {
+        return {
+          ok: false,
+          activeModule: activeModuleRef.current,
+          reason: 'standalone_window',
+          error: '当前窗口为独立模块窗口，无法切换到学习台'
+        };
+      }
+      const current = activeModuleRef.current;
+      if (current === 'vault') {
+        const ok = await vaultHostRef.current.flushAll();
+        if (!ok) {
+          pushToastRef.current('error', VAULT_SWITCH_BLOCK_MESSAGE);
+          return {
+            ok: false,
+            activeModule: current,
+            reason: 'vault_flush_blocked',
+            error: VAULT_SWITCH_BLOCK_MESSAGE
+          };
+        }
+      } else if (current === 'practice' && practiceFlushRef.current) {
+        const ok = await practiceFlushRef.current.flush();
+        if (!ok) {
+          const message = '错题草稿尚未保存，已留在当前页面，请重试';
+          pushToastRef.current('error', message);
+          return {
+            ok: false,
+            activeModule: current,
+            reason: 'practice_flush_blocked',
+            error: message
+          };
+        }
+      }
+      if (!isModuleVisible('workbench', hiddenModulesRef.current, pluginsRef.current)) {
+        return {
+          ok: false,
+          activeModule: current,
+          reason: 'workbench_hidden',
+          error: '学习台模块当前不可见，无法启动前台采集'
+        };
+      }
+      setPaletteOpen(false);
+      setShortcutHelpOpen(false);
+      setStrategyModalOpen(false);
+      activeModuleRef.current = 'workbench';
+      setActiveModuleState('workbench');
+      return { ok: true, activeModule: 'workbench' };
+    };
     host.__studyDeskFlushVault = flush;
     host.__studyDeskReleaseVault = release;
+    host.__studyDeskEnsureWorkbench = ensureWorkbench;
     return () => {
       if (host.__studyDeskFlushVault === flush) delete host.__studyDeskFlushVault;
       if (host.__studyDeskReleaseVault === release) delete host.__studyDeskReleaseVault;
+      if (host.__studyDeskEnsureWorkbench === ensureWorkbench) {
+        delete host.__studyDeskEnsureWorkbench;
+      }
       release();
     };
-  }, []);
+  }, [standaloneModule]);
 
   useEffect(() => {
     const flushDrafts = () => {
@@ -425,6 +498,43 @@ export function WorkbenchPage(): ReactElement {
   // `autoStartOnPlay` never fights a manual stop on the same lesson.
   const manualStoppedLessonRef = useRef<string | null>(null);
   const autoStartedLessonRef = useRef<string | null>(null);
+  const deskCourseRef = useRef<{ url: string; media: NonNullable<typeof desk.state>['playback']['media'] }>({
+    url: desk.state?.course.url ?? '',
+    media: desk.state?.playback?.media ?? null
+  });
+  deskCourseRef.current = {
+    url: desk.state?.course.url ?? '',
+    media: desk.state?.playback?.media ?? null
+  };
+
+  useEffect(() => {
+    if (standaloneModule) return undefined;
+    const unsubscribe = window.studydesk?.onDistillManualStop?.((payload) => {
+      const mediaHint =
+        payload.mediaKey || payload.videoId
+          ? {
+              ...(payload.mediaKey ? { mediaKey: payload.mediaKey } : {}),
+              videoId: payload.videoId ?? null
+            }
+          : null;
+      const key = resolveLessonDedupeKey(payload.url, mediaHint);
+      const liveUrl = deskCourseRef.current.url;
+      const liveKey = liveUrl
+        ? resolveLessonDedupeKey(liveUrl, deskCourseRef.current.media ?? null)
+        : null;
+      if (payload.stopped) {
+        const chosen =
+          key ?? (liveUrl && isSameLessonUrl(liveUrl, payload.url) ? liveKey : null);
+        if (chosen) manualStoppedLessonRef.current = chosen;
+      } else if (
+        (key && manualStoppedLessonRef.current === key) ||
+        (liveUrl && isSameLessonUrl(liveUrl, payload.url) && liveKey && manualStoppedLessonRef.current === liveKey)
+      ) {
+        manualStoppedLessonRef.current = null;
+      }
+    });
+    return unsubscribe;
+  }, [standaloneModule]);
 
   const handleStopWebDistill = useCallback(async () => {
     const key = resolveLessonDedupeKey(
@@ -1071,6 +1181,15 @@ export function WorkbenchPage(): ReactElement {
 
   const handleWorkbenchSetBounds = useCallback(
     (bounds: ViewportBounds) => {
+      const nextRect = bounds.visible
+        ? toSafeAreaRect({
+            left: bounds.x,
+            top: bounds.y,
+            width: bounds.width,
+            height: bounds.height
+          })
+        : null;
+      setCourseSlotRect((prev) => (sameSafeAreaRect(prev, nextRect) ? prev : nextRect));
       if (!bounds.visible) {
         boundsRafConsumerRef.current?.cancel();
         sendWorkbenchBoundsNow(bounds);
@@ -1079,6 +1198,85 @@ export function WorkbenchPage(): ReactElement {
       boundsRafConsumerRef.current?.schedule(bounds);
     },
     [sendWorkbenchBoundsNow]
+  );
+
+  // Measure DOM safe-area panes (notes panel, sidebar, viewport) without ever hiding the native view.
+  useLayoutEffect(() => {
+    if (standaloneModule || typeof window === 'undefined') return undefined;
+    let raf = 0;
+    const measure = (): void => {
+      raf = 0;
+      const root = appRootRef.current;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      setViewportSize((prev) =>
+        prev.width === vw && prev.height === vh ? prev : { width: vw, height: vh }
+      );
+      if (!nativeViewVisible || !root || typeof root.querySelector !== 'function') {
+        setNotesPaneRect((prev) => (prev === null ? prev : null));
+        setSidebarRect((prev) => (prev === null ? prev : null));
+        return;
+      }
+      const notesEl = root.querySelector('.split-workbench .notes-panel');
+      const nextNotes = notesEl ? toSafeAreaRect(notesEl.getBoundingClientRect()) : null;
+      const snavEl = root.querySelector('aside.snav:not(.is-collapsed)');
+      const nextSidebar = snavEl ? toSafeAreaRect(snavEl.getBoundingClientRect()) : null;
+      setNotesPaneRect((prev) => (sameSafeAreaRect(prev, nextNotes) ? prev : nextNotes));
+      setSidebarRect((prev) => (sameSafeAreaRect(prev, nextSidebar) ? prev : nextSidebar));
+    };
+    const schedule = (): void => {
+      if (raf) return;
+      raf = window.requestAnimationFrame(measure);
+    };
+    measure();
+    const root = appRootRef.current;
+    const observer =
+      typeof ResizeObserver !== 'undefined' && root ? new ResizeObserver(schedule) : null;
+    if (observer && root && typeof root.querySelector === 'function') {
+      observer.observe(root);
+      const notesEl = root.querySelector('.split-workbench .notes-panel');
+      const snavEl = root.querySelector('aside.snav');
+      if (notesEl) observer.observe(notesEl);
+      if (snavEl) observer.observe(snavEl);
+    }
+    window.addEventListener('resize', schedule);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', schedule);
+      if (raf) window.cancelAnimationFrame(raf);
+    };
+  }, [
+    activeModule,
+    mainSidebar.width,
+    nativeViewVisible,
+    sidebarCollapsed,
+    splitMode,
+    splitRatio,
+    standaloneModule,
+    uiZoomFactor,
+    verticalRatio
+  ]);
+
+  const safeArea = useMemo(
+    () =>
+      computeNativeViewSafeArea({
+        nativeViewVisible,
+        activeModule,
+        splitMode,
+        courseRect: courseSlotRect,
+        notesPaneRect,
+        sidebarRect,
+        viewport: viewportSize
+      }),
+    [
+      activeModule,
+      courseSlotRect,
+      nativeViewVisible,
+      notesPaneRect,
+      sidebarRect,
+      splitMode,
+      viewportSize
+    ]
   );
 
   const boundsRafConsumerRef = useRef<ReturnType<
@@ -1440,8 +1638,8 @@ export function WorkbenchPage(): ReactElement {
   return (
     <div
       ref={appRootRef}
-      className={`app${sidebarCollapsed ? ' is-sidebar-collapsed' : ''}`}
-      style={{ '--sidebar-width': `${mainSidebar.width}px` } as CSSProperties}
+      className={`app${sidebarCollapsed ? ' is-sidebar-collapsed' : ''}${safeArea.active ? ' has-native-view' : ''}`}
+      style={{ '--sidebar-width': `${mainSidebar.width}px`, ...safeArea.cssVars } as CSSProperties}
     >
       <SidebarNav
         activeModule={activeModule}
@@ -1450,6 +1648,7 @@ export function WorkbenchPage(): ReactElement {
         distillActive={Boolean(desk.state?.autoCapture?.active)}
         hiddenModules={hiddenModules}
         plugins={plugins}
+        clampToSidebar={safeArea.active}
         onSelectModule={setActiveModule}
         onToggleCollapse={() => setSidebarManual(!sidebarCollapsed)}
         onOpenSearch={() => setPaletteOpen(true)}
@@ -1613,6 +1812,7 @@ export function WorkbenchPage(): ReactElement {
                   onOpenCourse={desk.openCourse}
                   onNavigateTasks={() => setActiveModule('tasks')}
                   onRetryCardTranscribe={desk.retryCardTranscribe}
+                  onFlushVault={() => vaultHostRef.current.flushAll()}
                 />
               </ModuleErrorBoundary>
             </div>
@@ -1846,8 +2046,12 @@ export function WorkbenchPage(): ReactElement {
         onUpdateSettings={desk.updateSettings}
         onToast={desk.pushToast}
       />
-      <ZoomHud factor={uiZoomFactor} onReset={handleResetUiZoom} />
-      <ToastStack toasts={desk.toasts} />
+      <ZoomHud
+        factor={uiZoomFactor}
+        safePlacement={safeArea.zoomHud}
+        onReset={handleResetUiZoom}
+      />
+      <ToastStack toasts={desk.toasts} safePlacement={safeArea.toast} />
     </div>
   );
 }

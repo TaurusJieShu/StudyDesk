@@ -2756,11 +2756,22 @@ describe('macOS app replacement, smoke assertions, and Windows workflow static c
     );
   });
 
-  it('derives expected MCP tools from the shared catalog and passes both 46/48 and #23 52/54', () => {
+  it('derives expected MCP tools from the shared catalog and passes both 46/48 and 56/58', () => {
     const catalog = releaseLib.loadMcpToolCatalog({ repoRoot: REPO_ROOT });
-    expect(catalog.core.length).toBe(52);
+    expect(catalog.core.length).toBe(56);
     expect(catalog.optional).toEqual(['mark_frame_feedback', 'get_frame_feedback']);
-    const videoTools = ['get_app_status', 'start_video_distill', 'get_task', 'retry_task', 'cancel_task', 'read_note'];
+    const videoTools = [
+      'get_app_status',
+      'start_video_distill',
+      'get_task',
+      'retry_task',
+      'cancel_task',
+      'read_note',
+      'control_video_distill',
+      'control_study_player',
+      'remove_task',
+      'manage_vault'
+    ];
     const legacyCore = catalog.core.filter((name: string) => !videoTools.includes(name));
     const legacyCatalog = { core: legacyCore, optional: catalog.optional, all: [...legacyCore, ...catalog.optional] };
     const makeOutput = (tools: string[]) =>
@@ -2781,8 +2792,8 @@ describe('macOS app replacement, smoke assertions, and Windows workflow static c
       feedbackOutput: makeOutput([...mergedCatalog.core, ...mergedCatalog.optional]),
       catalog: mergedCatalog
     });
-    expect(merged.appMcp.toolCount).toBe(52);
-    expect(merged.feedbackMcp.toolCount).toBe(54);
+    expect(merged.appMcp.toolCount).toBe(56);
+    expect(merged.feedbackMcp.toolCount).toBe(58);
     expect(() =>
       releaseLib.verifyMcpSmokeOutputs({
         defaultOutput: makeOutput(mergedCatalog.core),
@@ -2794,7 +2805,7 @@ describe('macOS app replacement, smoke assertions, and Windows workflow static c
         ]),
         catalog: mergedCatalog
       })
-    ).toThrow(/恰好 54/);
+    ).toThrow(/恰好 58/);
     expect(() => releaseLib.requireSmokeBudget(2_500, 'MCP --check')).toThrow(/不再启动/);
     expect(releaseLib.requireSmokeBudget(3_001, 'MCP --check')).toBe(3_001);
   });

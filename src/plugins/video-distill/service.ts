@@ -11,13 +11,21 @@ import {
   resolveEffectiveMaxFrames,
   resolveEffectiveDistillParams,
   resolveFrameBudgetAllowance,
+  resolveFramePolicy,
   resolveSlidingWindowFrameLimit,
-  type DistillContentPresetId
+  type DistillContentPresetId,
+  type FramePolicy
 } from '../../shared/distillPolicy';
+import {
+  classifyBoundary,
+  type CaptureBoundaryReason,
+  type SharedUserSeekTracker
+} from '../../shared/captureBoundary';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import * as jpeg from 'jpeg-js';
 import type {
   CapturedCourseFrame,
   PluginKernelContext,
@@ -27,10 +35,11 @@ import {
   taskAudioChunkStoreOf,
   type TaskAudioChunkRecord,
   type TaskAudioChunkStoreLike,
+  type TaskStore,
   type UpdateAudioChunkInput
 } from '../../core/taskStore';
 import { beginCardTranscribe, isCurrentCardTranscribe } from '../../core/transcribeFence';
-import { cardIdFor, formatLocalIso } from '../../entities/card/time';
+import { cardIdFor, formatAnchor, formatLocalIso } from '../../entities/card/time';
 import type { CardRecord } from '../../entities/card/model';
 import { NotesVault, hashVaultContent } from '../../entities/notes/notesVault';
 import {
@@ -60,20 +69,36 @@ import type {
 } from '../../shared/ipc';
 import { MAX_COURSE_TITLE_LENGTH } from '../../shared/layout';
 import type { AsrMode, AsrProvider } from '../../shared/settings';
-import type {
-  AiDraftResult,
-  DistillTask,
-  DistillTaskActionResult,
-  LocalVideoHostingMode,
-  PromoteManualSessionInput,
-  PublishAiDraftInput,
-  SceneSensitivity,
-  StartWebDistillInput,
-  SubmitLocalVideoInput,
-  UpdateDistillTaskInput,
-  VideoStorageMode,
-  WebDistillDetectionMode
+import {
+  isTaskAwaitingStrategy,
+  resolvePreSampleWindow,
+  type AiDraftResult,
+  type DistillTask,
+  type DistillTaskActionResult,
+  type LocalVideoHostingMode,
+  type PreSampleStrategy,
+  type PromoteManualSessionInput,
+  type PublishAiDraftInput,
+  type SceneSensitivity,
+  type StartWebDistillInput,
+  type SubmitLocalVideoInput,
+  type TaskPreviewState,
+  type TaskSamplingSummary,
+  type UpdateDistillTaskInput,
+  type VideoStorageMode,
+  type WebDistillDetectionMode
 } from '../../shared/tasks';
+import {
+  MAX_PREVIEW_FRAMES,
+  cleanupPreviewArtifacts,
+  encodePreviewJpeg,
+  isOwnedStagedSourcePath,
+  stageDownloadedSourceFile,
+  writePreviewArtifacts,
+  type PreviewTranscriptSegment
+} from '../../main/previewStore';
+import type { MediaIdentity } from '../../shared/mediaIdentity';
+import type { PrepareBatchReasonCode } from '../../shared/types';
 import {
   formatBackfillCompleteToast,
   formatCoverageClock,
@@ -148,6 +173,7 @@ import {
   guardTaskMutationWhileLeased,
   guardTaskMaterialMutationWhileLeased,
   releaseTaskOperationLease,
+  runWithTaskOperationLease,
   type TaskOperationLease
 } from './taskOperationLease';
 import {
@@ -214,12 +240,16 @@ import {
   isFrameMode,
   localVideoAsrMaxSeconds,
   mergeChunkTranscripts,
+  mergePcmWavBuffers,
   normalizeChunkTranscriptSegments,
   normalizeIntervalSeconds,
   patchTask,
   runLocalVideoSplitSafe,
+  runPreviewSplit,
   transcribeWavChunked,
+  writeAsrChunkWavMetaAtomic,
   writeLocalVideoCoverageSidecar,
+  type AsrPartCheckpoint,
   type FrameMode
 } from './localSplit';
 import { convertToWav16kMono, wavDurationSeconds } from '../transcriber/audioConvert';
@@ -232,8 +262,11 @@ import {
   nextLowMotionStreak,
   updateRowChangeMemory,
   EMPTY_ROW_CHANGE_MEMORY,
+  compareVisualSignatures,
   computeRateAwarePollMs,
-  computeShortReprobeDelayMs,
+  computeSettleReprobeDelayMs,
+  computeVideoTimePollMs,
+  DEFAULT_VIDEO_TIME_STEP_MS,
   type FrameJumpMetrics,
   type FrameJumpReason,
   type RowChangeMemory,
@@ -241,6 +274,7 @@ import {
 } from './sceneDetector';
 import {
   clampPlaybackRate,
+  computeContinuousAudioCoveredEnd,
   mergeTimeRanges,
   normalizeAudioSpeedTo1x,
   remapTranscriptToVideoTimeline,
@@ -346,21 +380,67 @@ export interface ResumeInterruptedWebAutoInput {
 
 export type AutoVisualSource = 'web-auto-start' | 'web-auto-sample' | 'web-gap-backfill';
 
-interface FramePoolSessionState {
-  pool: BoundedFramePool;
+export type CaptureLifecyclePhase =
+  | 'idle'
+  | 'starting'
+  | 'capturing'
+  | 'paused'
+  | 'awaiting_strategy'
+  | 'boundary_pending'
+  | 'draining'
+  | 'sealed'
+  | 'asr'
+  | 'cancelling'
+  | 'cancelled'
+  | 'ready'
+  | 'failed'
+  | 'suspended';
+
+export interface CaptureLifecycle {
+  kind: 'none' | 'foreground' | 'background' | 'offline_asr' | 'split' | 'task';
+  taskId: string | null;
+  captureSessionId: string | null;
+  generation: number;
+  phase: CaptureLifecyclePhase;
+  boundMedia: {
+    mediaKey: string | null;
+    videoId: string | null;
+    url: string | null;
+    title: string | null;
+    durationSeconds: number | null;
+  } | null;
+  acceptingFrames: boolean;
+  acceptingAudio: boolean;
+  stopReason: string | null;
+  tailConfirmed: boolean | null;
+  allowedActions: string[];
+}
+
+interface VisualProbeState {
   /** Gray probe retained for the next structural comparison. */
   lastGray: Uint8Array | null;
   lastGrayWidth: number;
   lastGrayHeight: number;
-  /** One-shot structural reprobe prepared by the previous tick. */
+  /** One-shot structural/settle reprobe prepared by the previous tick. */
   reprobePending: boolean;
   reprobeDueAtMs: number;
   /** True while the current tick was launched by the short reprobe timer. */
   reprobeInFlight?: boolean;
-  /** Last dynamic duration (ms) pushed into the pool geometry. */
-  syncedDurationMs?: number | null;
+  /** Card captured on the preceding tick, eligible for in-place settle replacement. */
+  reprobeBaseCardId?: string | null;
+  reprobeBaseAnchorSeconds?: number | null;
+  reprobeBaseClarity?: number;
+  reprobeBaseEdges?: number;
+  reprobeBaseMediaKey?: string | null;
+  reprobeBaseGeneration?: number | null;
   /** Clarity of the last retained frame (reprobe confirmation baseline). */
   lastRetainedClarity?: number;
+}
+
+interface FramePoolSessionState {
+  pool: BoundedFramePool;
+  /** Last dynamic duration (ms) pushed into the pool geometry. */
+  syncedDurationMs?: number | null;
 }
 
 interface ResumedWebAutoBase {
@@ -399,6 +479,186 @@ export interface GapBackfillServiceInput {
   captureFrame?: CaptureFrameFn;
 }
 
+interface AsrCheckpointMeta {
+  provider: AsrProvider;
+  audioIdentity: string;
+  configFingerprint: string;
+}
+
+interface AsrCheckpointEnvelopeV2 {
+  v: 2;
+  provider: AsrProvider;
+  audioIdentity: string;
+  configFingerprint: string;
+  checkpoints: AsrPartCheckpoint[];
+}
+
+function normalizeNonSecretBaseUrl(raw: string | null | undefined): string {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const pathname = parsed.pathname.replace(/\/+$/, '');
+    // P1-11: scheme/host are case-insensitive, but HTTP URL paths preserve case.
+    return `${parsed.origin.toLowerCase()}${pathname}`;
+  } catch {
+    // Strip any embedded credentials, query strings, or fragments if URL parsing fails.
+    const sanitized = trimmed
+      .replace(/\/\/[^@/]+@/, '//')
+      .split(/[?#]/)[0]!
+      .replace(/\/+$/, '');
+    const match = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]+)(\/.*)?$/.exec(sanitized);
+    if (match) {
+      return `${match[1]!.toLowerCase()}${match[2] ?? ''}`;
+    }
+    return sanitized;
+  }
+}
+
+function computeAsrConfigFingerprintValue(parts: {
+  provider: string;
+  normalizedBase?: string;
+  model?: string;
+  language?: string;
+}): string {
+  const provider = parts.provider.trim().toLowerCase();
+  const base = normalizeNonSecretBaseUrl(parts.normalizedBase);
+  const model = (parts.model ?? '').trim();
+  const language = (parts.language ?? '').trim().toLowerCase() || 'auto';
+  return crypto
+    .createHash('sha256')
+    .update(`${provider}\u0000${base}\u0000${model}\u0000${language}`, 'utf8')
+    .digest('hex')
+    .slice(0, 24);
+}
+
+function computeAudioFileIdentity(absPath: string, playbackRate?: number | null): string {
+  const stat = fs.statSync(absPath);
+  const hash = crypto.createHash('sha256');
+  const buf = fs.readFileSync(absPath);
+  hash.update(buf);
+  const rate =
+    typeof playbackRate === 'number' && Number.isFinite(playbackRate) && playbackRate > 0
+      ? Math.round(playbackRate * 1000) / 1000
+      : 1;
+  return `sha256:${hash.digest('hex').slice(0, 24)}:${stat.size}:r${rate}`;
+}
+
+function parseTranscriptSegmentPreservingPrecision(
+  raw: unknown
+): TranscriptSegment | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const s = raw as Record<string, unknown>;
+  if (typeof s.time !== 'number' || !Number.isFinite(s.time)) return null;
+  if (typeof s.text !== 'string') return null;
+  const out: TranscriptSegment = { time: s.time, text: s.text };
+  if (typeof s.segmentId === 'string' && s.segmentId) out.segmentId = s.segmentId;
+  if (typeof s.timeEstimated === 'boolean') out.timeEstimated = s.timeEstimated;
+  if (typeof s.to === 'number' && Number.isFinite(s.to)) out.to = s.to;
+  if (
+    s.source === 'human' ||
+    s.source === 'auto-asr' ||
+    s.source === 'translated' ||
+    s.source === 'local-whisper' ||
+    s.source === 'unknown'
+  ) {
+    out.source = s.source;
+  }
+  if (s.precision === 'exact' || s.precision === 'estimated') {
+    out.precision = s.precision;
+  }
+  if (s.fallback_engine === 'local-whisper' || s.fallback_engine === 'macos-speech') {
+    out.fallback_engine = s.fallback_engine;
+  }
+  return out;
+}
+
+export function parseAsrPartCheckpoints(
+  raw: string | null | undefined,
+  expected: AsrCheckpointMeta
+): { checkpoints: AsrPartCheckpoint[]; invalidated: boolean } {
+  if (typeof raw !== 'string' || !raw.trim()) return { checkpoints: [], invalidated: false };
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      // Legacy bare arrays lack audio/config fingerprints — never reuse across engines/configs.
+      return { checkpoints: [], invalidated: true };
+    }
+    const env = parsed as Record<string, unknown>;
+    if (
+      env.v !== 2 ||
+      env.provider !== expected.provider ||
+      env.audioIdentity !== expected.audioIdentity ||
+      env.configFingerprint !== expected.configFingerprint ||
+      !Array.isArray(env.checkpoints)
+    ) {
+      return { checkpoints: [], invalidated: true };
+    }
+    const out: AsrPartCheckpoint[] = [];
+    for (const item of env.checkpoints) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.key !== 'string' || !rec.key) continue;
+      if (typeof rec.parentIndex !== 'number' || !Number.isFinite(rec.parentIndex)) continue;
+      if (typeof rec.startSec !== 'number' || !Number.isFinite(rec.startSec)) continue;
+      if (typeof rec.endSec !== 'number' || !Number.isFinite(rec.endSec)) continue;
+      if (rec.endSec < rec.startSec) continue;
+      if (rec.status !== 'ok' && rec.status !== 'failed') continue;
+      const rawSegments = Array.isArray(rec.segments) ? rec.segments : [];
+      const segments: TranscriptSegment[] = [];
+      for (const seg of rawSegments) {
+        const parsedSeg = parseTranscriptSegmentPreservingPrecision(seg);
+        if (parsedSeg) segments.push(parsedSeg);
+      }
+      out.push({
+        key: rec.key,
+        parentIndex: Math.floor(rec.parentIndex),
+        startSec: rec.startSec,
+        endSec: rec.endSec,
+        status: rec.status,
+        segments,
+        error: typeof rec.error === 'string' ? rec.error : null,
+        ...(typeof rec.timedOut === 'boolean' ? { timedOut: rec.timedOut } : {}),
+        ...(typeof rec.errorKind === 'string'
+          ? { errorKind: rec.errorKind as AsrPartCheckpoint['errorKind'] }
+          : {}),
+        ...(Array.isArray(rec.attempts)
+          ? { attempts: rec.attempts as AsrPartCheckpoint['attempts'] }
+          : {}),
+        ...(typeof rec.chunkDurationSeconds === 'number' &&
+        Number.isFinite(rec.chunkDurationSeconds)
+          ? { chunkDurationSeconds: rec.chunkDurationSeconds }
+          : {}),
+        ...(rec.fallbackEngine === 'local-whisper' || rec.fallbackEngine === 'macos-speech'
+          ? { fallbackEngine: rec.fallbackEngine }
+          : {})
+      });
+    }
+    return { checkpoints: out, invalidated: false };
+  } catch {
+    return { checkpoints: [], invalidated: true };
+  }
+}
+
+export function serializeAsrPartCheckpoints(
+  checkpoints: ReadonlyArray<AsrPartCheckpoint> | undefined,
+  meta: AsrCheckpointMeta
+): string | undefined {
+  if (!checkpoints || checkpoints.length === 0) return undefined;
+  const shouldPersist =
+    checkpoints.length > 1 ||
+    checkpoints.some((cp) => cp.status === 'ok' || cp.timedOut === true);
+  if (!shouldPersist) return undefined;
+  const envelope: AsrCheckpointEnvelopeV2 = {
+    v: 2,
+    provider: meta.provider,
+    audioIdentity: meta.audioIdentity,
+    configFingerprint: meta.configFingerprint,
+    checkpoints: [...checkpoints]
+  };
+  return JSON.stringify(envelope);
+}
+
 export interface VideoDistillServiceOptions {
   /** Polling cadence for scene/hybrid frame-jump detection (default 1500ms). */
   scenePollMs?: number;
@@ -418,6 +678,8 @@ export interface VideoDistillServiceOptions {
   getDefaultIntervalSeconds?: () => number;
   /** Settings-driven default detection mode when caller omits detectionMode (production wiring). */
   getDefaultDetectionMode?: () => WebDistillDetectionMode;
+  /** Settings-driven default max frames (0 = unlimited). */
+  getDefaultMaxFrames?: () => number | undefined;
   /** Test-clock override; production defaults to computeRateAwarePollMs. */
   getPollIntervalMs?: (basePollMs: number, playbackRate: number) => number;
   /** Live unsaved lesson-note refs for the pool eviction guard (main-process registry). */
@@ -444,28 +706,106 @@ export interface VideoDistillServiceOptions {
   getVaultRoot?: () => string | null;
   /** Moves a verified original video into the OS trash (desktop.trashItem / shell.trashItem). */
   trashFile?: (absPath: string) => Promise<void>;
+  /** Non-secret ASR execution config parts used to fingerprint resumable checkpoints. */
+  getAsrConfigFingerprint?: (provider: AsrProvider) => {
+    provider: AsrProvider;
+    normalizedBase?: string;
+    model?: string;
+    language?: string;
+  };
+  /** Unified foreground confirmed-boundary hook (e.g. workbench UI & audio_only sessions). */
+  onConfirmedBoundary?: (event: {
+    taskId: string;
+    captureSessionId: string;
+    reason: string;
+    isBackground: boolean;
+    cutoffAnchorSeconds: number | null;
+  }) => void;
+  /** Optional hook when a foreground `auto_capture` pre-sample hits its target window or EOF. */
+  onPreSampleBoundary?: (event: {
+    taskId: string;
+    captureSessionId: string;
+    reason: string;
+    capturedSeconds: number | null;
+  }) => void;
+  /** Optional shared user-seek intent tracker across poll, controller, and frame capture (P2-01). */
+  userSeekTracker?: SharedUserSeekTracker;
+  /** Optional hook invoked by `continuePreSample` for `auto_capture` tasks to seek 0s & start formal capture. */
+  continueForegroundPreSample?: (input: {
+    taskId: string;
+    task: DistillTask;
+    strategy: PreSampleStrategy;
+  }) => Promise<DistillTaskActionResult>;
+  /**
+   * Optional one-way local fallback selector (Issue #34). Called ONLY when
+   * `openai-api` fails deterministically with timeout / HTTP 5xx after bisection.
+   */
+  resolveLocalFallbackProvider?: () => AsrProvider | null;
+}
+
+export interface AppendSupplementalFrameInput {
+  taskId: string;
+  jpeg: Buffer;
+  anchorSeconds: number;
+  mediaIdentity?: Partial<MediaIdentity> | null;
+  note?: string;
+}
+
+export interface AppendSupplementalFrameResult {
+  ok: boolean;
+  code?: string;
+  error?: string;
+  cardId?: string;
+  taskId?: string;
+  packId?: string | null;
+  anchorSeconds?: number;
+  frameCount?: number;
+}
+
+export interface FinalizePreSampleResult {
+  ok: boolean;
+  taskId: string | null;
+  awaitingStrategy: boolean;
+  transcriptReady: boolean;
+  transcriptError: string | null;
+  frameCount: number;
 }
 
 export interface LocalVideoSplitParams {
   contentProfile: DistillContentPresetId | undefined;
+  contentUseAdvanced: boolean;
   frameMode: FrameMode;
+  detectionMode?: WebDistillDetectionMode;
+  sensitivity?: SceneSensitivity;
   intervalSeconds: number;
   presetApplied: boolean;
 }
 
+function isSceneSensitivityValue(value: unknown): value is SceneSensitivity {
+  return value === 'low' || value === 'medium' || value === 'high';
+}
+
 /**
- * Astra #06 P2-05: resolve local-video split parameters so the selected
- * six-scene content profile owns detection mode and interval unless the user
- * explicitly overrides them.
+ * Resolve local-video and download-url split parameters so the selected
+ * six-scene content profile owns detection mode, sensitivity, and interval
+ * unless `contentUseAdvanced === true` (or no profile is selected).
  */
 export function resolveLocalVideoSplitParams(input: {
   contentProfile?: DistillContentPresetId | null;
+  contentUseAdvanced?: boolean;
   frameMode?: unknown;
+  detectionMode?: unknown;
+  sensitivity?: unknown;
   intervalSeconds?: unknown;
 }): LocalVideoSplitParams {
   const profile = isDistillContentPresetId(input.contentProfile) ? input.contentProfile : undefined;
-  const preset = profile ? resolveDistillPresetParams(profile) : null;
-  const explicitMode = isFrameMode(input.frameMode) ? input.frameMode : null;
+  const useAdvanced = input.contentUseAdvanced === true;
+  const explicitDetection = isFrameMode(input.detectionMode) ? input.detectionMode : null;
+  const explicitFrameMode = isFrameMode(input.frameMode) ? input.frameMode : null;
+  const explicitMode = explicitDetection ?? explicitFrameMode;
+  const explicitSensitivity = isSceneSensitivityValue(input.sensitivity)
+    ? input.sensitivity
+    : undefined;
   const rawInterval =
     typeof input.intervalSeconds === 'number'
       ? input.intervalSeconds
@@ -473,15 +813,50 @@ export function resolveLocalVideoSplitParams(input: {
         ? Number(input.intervalSeconds)
         : Number.NaN;
   const hasExplicitInterval = Number.isFinite(rawInterval) && rawInterval > 0;
+  const preset = profile
+    ? resolveEffectiveDistillParams(
+        profile,
+        { useAdvanced },
+        {
+          ...(useAdvanced && explicitMode ? { detectionMode: explicitMode } : {}),
+          ...(useAdvanced && explicitSensitivity ? { sensitivity: explicitSensitivity } : {}),
+          ...(useAdvanced && hasExplicitInterval ? { intervalSeconds: rawInterval } : {})
+        }
+      )
+    : null;
   const presetMode: FrameMode =
     preset?.detectionMode === 'scene'
       ? 'scene'
       : preset?.detectionMode === 'interval'
         ? 'interval'
         : 'hybrid';
+  if (profile && !useAdvanced) {
+    return {
+      contentProfile: profile,
+      contentUseAdvanced: false,
+      frameMode: presetMode,
+      ...(preset && preset.detectionMode !== 'audio_only'
+        ? { detectionMode: preset.detectionMode }
+        : {}),
+      ...(preset ? { sensitivity: preset.sensitivity } : {}),
+      intervalSeconds: preset?.intervalSeconds ?? DEFAULT_VIDEO_INTERVAL_SECONDS,
+      presetApplied: true
+    };
+  }
   return {
     contentProfile: profile,
+    contentUseAdvanced: useAdvanced,
     frameMode: explicitMode ?? presetMode,
+    ...(explicitMode
+      ? { detectionMode: explicitMode }
+      : preset && preset.detectionMode !== 'audio_only'
+        ? { detectionMode: preset.detectionMode }
+        : {}),
+    ...(explicitSensitivity
+      ? { sensitivity: explicitSensitivity }
+      : preset
+        ? { sensitivity: preset.sensitivity }
+        : {}),
     intervalSeconds: hasExplicitInterval
       ? normalizeIntervalSeconds(
           rawInterval,
@@ -522,6 +897,34 @@ interface PendingMediaSwitchState {
 interface AutoCaptureSession {
   contentProfile?: DistillContentPresetId;
   useAdvanced?: boolean;
+  /** Resolved frame retention policy (`unlimited` by default unless explicit maxFrames > 0). */
+  framePolicy: FramePolicy;
+  /** Effective manual-frame count tracked separately from auto frames. */
+  manualFrames?: number;
+  /** Optional explicit verification flag from Douyin title attribution (Stage 1A hook). */
+  mediaTitleVerified?: boolean | null;
+  /** Optional owner video id for verified title attribution (Stage 1A hook). */
+  mediaTitleOwnerId?: string | null;
+  /** True when DOM video id conflicts with canonical page video id (Stage 1A hook). */
+  mediaIdentityConflict?: boolean | null;
+  /** Shared single-video boundary tracking state. */
+  sawPlayingOrProgress?: boolean;
+  maxObservedAnchor?: number | null;
+  endedArmed?: boolean;
+  pendingUserSeek?: boolean;
+  boundaryQuarantined?: boolean;
+  boundaryQuarantineReason?: string | null;
+  audioQuarantined?: boolean;
+  audioQuarantineEpoch?: number;
+  writesFrozen?: boolean;
+  frozenCutoffAnchorSeconds?: number | null;
+  frozenTailDeadlineAt?: number | null;
+  tailWindowOpen?: boolean;
+  tailWindowDeadlineAt?: number | null;
+  acceptingFrames?: boolean;
+  stopReason?: string | null;
+  tailConfirmed?: boolean | null;
+  finalizePromise?: Promise<{ ok: boolean; stoppedTaskId: string | null }> | null;
   taskId: string;
   /** P0-3: durable id shared with the renderer so backfill chunkSeq never collides with a prior session. */
   captureSessionId: string;
@@ -595,7 +998,9 @@ interface AutoCaptureSession {
   lastCheckedAnchor: number | null;
   lastCheckWallMs: number | null;
   lastCaptureAnchor: number | null;
-  /** Item 284 bounded pool state; null for audio-only / targeted gaps. */
+  /** Detached visual comparison & animated-card settle reprobe state (always present for visual sessions). */
+  visualProbe: VisualProbeState | null;
+  /** Item 284 bounded pool state; ONLY created when framePolicy.kind === 'bounded'. */
   framePool: FramePoolSessionState | null;
   replacedFrames: number;
   poolProbeSkips: number;
@@ -625,6 +1030,7 @@ interface AutoCaptureSession {
   /** Chunks currently inside processAudioChunk (started but not finished). */
   inFlightChunks: Set<PendingAudioChunk>;
   drainTimedOut: boolean;
+  tailUnconfirmedWarning?: string | null;
   awaitingLessonOwner: boolean;
   pendingLessonUrl: string | null;
   cardIds: string[];
@@ -633,6 +1039,26 @@ interface AutoCaptureSession {
   finalized: boolean;
   /** Non-null when this session is a targeted gap-backfill of an existing task. */
   backfillTarget: GapBackfillTracker | null;
+  /** True when owned by the isolated hidden background prepare runner (never touches `this.session`). */
+  isBackground?: boolean;
+  /** Lightweight pre-sample session state (never writes formal cards/chunks/pack). */
+  preSample?: boolean;
+  preSampleTargetSeconds?: number;
+  preSampleShortFull?: boolean;
+  preSampleFrames?: Array<{ timeSeconds: number; buffer: Buffer }>;
+  preSampleAudioChunks?: Array<{
+    wav: Buffer;
+    startSeconds: number;
+    endSeconds: number;
+    durationSeconds: number;
+    chunkSeq: number | null;
+  }>;
+  preSampleAudioBytes?: number;
+  preSampleAudioSeconds?: number;
+  preSampleLastDigest?: string | null;
+  preSampleCapturedSeconds?: number;
+  preSampleFinalizePromise?: Promise<FinalizePreSampleResult> | null;
+  preSampleFinalized?: boolean;
   backfillLease?: TaskOperationLease;
   /** Session-start counters so backfill sessions know whether anything NEW was captured. */
   baseFrames: number;
@@ -713,10 +1139,18 @@ interface AudioChunkMetaRecord {
   videoStartSeconds: number;
   videoEndSeconds: number;
   normalized: boolean;
+  /** True after offline ASR normalized a temp 1.0x copy without overwriting the on-disk WAV. */
+  asrNormalizedTo1x?: boolean;
   rateSegments?: ExtensionRateSegmentMeta[];
   /** Local privacy marker: this audio may never be routed to a remote ASR engine. */
   asrProvider?: AsrProvider;
   asrLocalOnly?: boolean;
+  /** True for task-scoped full source WAV assets kept solely for re-cutting chunk retries. */
+  fullSource?: boolean;
+}
+
+function isFullSourceWavRel(rel: string): boolean {
+  return /(?:^|[-/])asr-full(?:\.[^./]+)?$/i.test(rel.trim());
 }
 
 /**
@@ -896,7 +1330,7 @@ export interface PromoteManualSessionResultV071 extends DistillTaskActionResult 
   rejectedCardIds?: string[];
 }
 
-function remapSegmentsPreservingFlags(
+export function remapSegmentsPreservingFlags(
   segments: ReadonlyArray<TranscriptSegment>,
   meta: { playbackRate: number; normalizedTo1x: boolean }
 ): TranscriptSegment[] {
@@ -910,6 +1344,14 @@ function remapSegmentsPreservingFlags(
     if (source?.timeEstimated === true) next.timeEstimated = true;
     if (typeof source?.segmentId === 'string' && source.segmentId)
       next.segmentId = source.segmentId;
+    if (typeof source?.to === 'number' && Number.isFinite(source.to)) {
+      next.to = Math.max(next.time, round2(source.to * (meta.normalizedTo1x ? 1 : meta.playbackRate)));
+    }
+    if (source?.source) next.source = source.source;
+    if (source?.precision) next.precision = source.precision;
+    if (source?.fallback_engine === 'local-whisper' || source?.fallback_engine === 'macos-speech') {
+      next.fallback_engine = source.fallback_engine;
+    }
     return next;
   });
 }
@@ -1228,6 +1670,8 @@ const LEGACY_LIVE_WEB_LABEL_PATTERN =
 export function isResumableWebAutoTaskLike(task: DistillTask): boolean {
   if (task.kind !== 'web_distill') return false;
   if (task.source === 'extension') return false;
+  if (isTaskAwaitingStrategy(task)) return false;
+  if (task.preview?.phase === 'continuing') return false;
   if (OFFLINE_WEB_LABEL_PATTERN.test(task.progressLabel ?? '')) return false;
   if (task.status !== 'preparing') return false;
   if (isWebAutoCaptureTask(task)) return true;
@@ -1253,6 +1697,162 @@ function appendInterruptedCoverageNote(
   if (previous.includes('应用退出中断')) return previous;
   const detail = `应用退出中断：已保留 ${Math.max(0, frames)} 帧 / ${Math.max(0, pendingAudioChunks)} 段待转写音频，可继续蒸馏或直接结束备料。`;
   return previous ? `${previous} · ${detail}` : detail;
+}
+
+type AggregatedAsrChunkCounts = Map<string, { total: number; kinds: Map<string, number> }>;
+
+function classifyAsrErrorTag(message: string): string {
+  const lower = message.toLowerCase();
+  const httpMatch = /\bhttp\s*([45]\d\d)\b/i.exec(message);
+  if (httpMatch?.[1]) {
+    const code = Number(httpMatch[1]);
+    if (code >= 500 && code <= 599) return `http${code}`;
+    if (code >= 400 && code <= 499) return `http${code}`;
+  }
+  if (lower.includes('timeout') || lower.includes('timed out') || message.includes('超时')) {
+    return 'timeout';
+  }
+  return 'error';
+}
+
+function stripOfflineAsrCoverageSection(rawNote: string | null | undefined): {
+  baseNote: string;
+  priorAsrSection: string;
+} {
+  const note = (rawNote ?? '').trim();
+  if (!note) return { baseNote: '', priorAsrSection: '' };
+  const marker = /(?:^|[；;]\s*)离线\s*ASR\s*(?:失败|部分完成|完成)[（(]/;
+  const match = marker.exec(note);
+  if (!match || match.index === undefined) return { baseNote: note, priorAsrSection: '' };
+  const baseNote = note.slice(0, match.index).replace(/[；;·\s]+$/g, '').trim();
+  const priorAsrSection = note.slice(match.index).replace(/^[；;\s]+/g, '').trim();
+  return { baseNote, priorAsrSection };
+}
+
+function parsePriorAggregatedAsrCounts(priorAsrSection: string): AggregatedAsrChunkCounts {
+  const stats: AggregatedAsrChunkCounts = new Map();
+  if (!priorAsrSection) return stats;
+  // Format emitted by formatAggregatedAsrErrors: `<key> ×N（a×timeout / b×http500）`
+  const entryRe = /([A-Za-z0-9_.:-]+)\s*×(\d+)\s*[（(]([^）)]+)[）)]/g;
+  let entryMatch: RegExpExecArray | null;
+  while ((entryMatch = entryRe.exec(priorAsrSection)) !== null) {
+    const key = entryMatch[1]!.trim();
+    const total = Math.max(1, Number(entryMatch[2]) || 1);
+    const breakdown = entryMatch[3] ?? '';
+    const kinds = new Map<string, number>();
+    const kindRe = /(\d+)×([A-Za-z0-9_-]+)/g;
+    let km: RegExpExecArray | null;
+    let counted = 0;
+    while ((km = kindRe.exec(breakdown)) !== null) {
+      const c = Math.max(1, Number(km[1]) || 1);
+      const tag = km[2]!.toLowerCase();
+      kinds.set(tag, (kinds.get(tag) ?? 0) + c);
+      counted += c;
+    }
+    if (counted === 0) kinds.set('error', total);
+    stats.set(key, { total: Math.max(total, counted), kinds });
+  }
+  return stats;
+}
+
+function parsePersistedAsrErrorStats(raw: string | null | undefined): AggregatedAsrChunkCounts | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const stats: AggregatedAsrChunkCounts = new Map();
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      const cleanKey = key.trim();
+      if (!cleanKey || !value || typeof value !== 'object' || Array.isArray(value)) continue;
+      const rec = value as { total?: unknown; kinds?: unknown };
+      const kinds = new Map<string, number>();
+      let counted = 0;
+      if (rec.kinds && typeof rec.kinds === 'object' && !Array.isArray(rec.kinds)) {
+        for (const [tag, rawCount] of Object.entries(rec.kinds as Record<string, unknown>)) {
+          const count = Math.floor(Number(rawCount) || 0);
+          if (count > 0 && tag.trim()) {
+            const cleanTag = tag.trim().toLowerCase();
+            kinds.set(cleanTag, (kinds.get(cleanTag) ?? 0) + count);
+            counted += count;
+          }
+        }
+      }
+      const total = Math.max(counted, Math.floor(Number(rec.total) || 0));
+      if (total <= 0) continue;
+      if (counted === 0) kinds.set('error', total);
+      stats.set(cleanKey, { total, kinds });
+    }
+    return stats;
+  } catch {
+    return null;
+  }
+}
+
+function serializeAsrErrorStats(stats: AggregatedAsrChunkCounts): string | null {
+  if (stats.size === 0) return null;
+  const out: Record<string, { total: number; kinds: Record<string, number> }> = {};
+  for (const [key, info] of stats.entries()) {
+    const kindsObj: Record<string, number> = {};
+    for (const [tag, count] of info.kinds.entries()) {
+      if (count > 0) kindsObj[tag] = count;
+    }
+    out[key] = { total: info.total, kinds: kindsObj };
+  }
+  return JSON.stringify(out);
+}
+
+function mergeAsrErrorsIntoAggregatedStats(
+  priorStatsJson: string | null | undefined,
+  priorAsrSection: string,
+  errors: ReadonlyArray<string>
+): AggregatedAsrChunkCounts {
+  // Astra Final P2-5: persist full untruncated counts keyed by stable chunkId;
+  // only fall back to parsing coverage_note for legacy tasks created before this column existed.
+  const stats =
+    parsePersistedAsrErrorStats(priorStatsJson) ??
+    parsePriorAggregatedAsrCounts(priorAsrSection);
+  for (const raw of errors) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const colonIdx = trimmed.indexOf(':');
+    const key =
+      colonIdx > 0 && colonIdx <= 120 && /^[A-Za-z0-9_.:-]+$/.test(trimmed.slice(0, colonIdx).trim())
+        ? trimmed.slice(0, colonIdx).trim()
+        : 'chunk';
+    const detail = colonIdx > 0 ? trimmed.slice(colonIdx + 1).trim() : trimmed;
+    const tag = classifyAsrErrorTag(detail);
+    const existing = stats.get(key) ?? { total: 0, kinds: new Map<string, number>() };
+    existing.total += 1;
+    existing.kinds.set(tag, (existing.kinds.get(tag) ?? 0) + 1);
+    stats.set(key, existing);
+  }
+  return stats;
+}
+
+function formatAggregatedAsrErrors(
+  stats: AggregatedAsrChunkCounts,
+  maxLength = 240
+): string {
+  if (stats.size === 0) return '';
+  const parts: string[] = [];
+  let len = 0;
+  let omitted = 0;
+  for (const [key, info] of stats.entries()) {
+    const breakdown = [...info.kinds.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([tag, count]) => `${count}×${tag}`)
+      .join(' / ');
+    const part = `${key} ×${info.total}（${breakdown}）`;
+    const added = (parts.length > 0 ? 3 : 0) + part.length;
+    if (parts.length > 0 && len + added > maxLength) {
+      omitted += 1;
+      continue;
+    }
+    parts.push(part);
+    len += added;
+  }
+  if (omitted > 0) parts.push(`另有 ${omitted} 项`);
+  return parts.join('；');
 }
 
 function skippedDuplicatesFromTask(task: DistillTask): number {
@@ -1322,6 +1922,71 @@ function resolveRecordedAudioSeconds(
     }
   }
   return spanSum > 0 ? roundTo2(spanSum) : 0;
+}
+
+interface PlaybackRateChunkStat {
+  playbackRate: number;
+  startSec?: number | null;
+  endSec?: number | null;
+  fallbackVideoSpanSeconds?: number;
+}
+
+function formatRateLabel(rate: number): string {
+  const rounded = Math.round(rate * 100) / 100;
+  return `${Number.isInteger(rounded) ? rounded : String(rounded)}×`;
+}
+
+function formatApproxSeconds(seconds: number): string {
+  const rounded = Math.round(seconds * 100) / 100;
+  if (Number.isInteger(rounded)) return `${rounded}s`;
+  return `${rounded.toFixed(2).replace(/0+$/, '').replace(/\.$/, '')}s`;
+}
+
+/**
+ * Summarizes accelerated (non-1x) capture chunks for coverage notes so callers
+ * can distinguish recorded wall-clock seconds from covered video-timeline seconds.
+ * Returns an empty string when every chunk was captured at ~1x.
+ */
+function buildPlaybackRateClause(stats: ReadonlyArray<PlaybackRateChunkStat>): string {
+  if (stats.length === 0) return '';
+  const acceleratedRates = new Set<string>();
+  let acceleratedCount = 0;
+  const videoRanges: TimeRange[] = [];
+  let fallbackSpan = 0;
+  for (const stat of stats) {
+    const rate = clampPlaybackRate(stat.playbackRate);
+    if (Math.abs(rate - 1) > 0.05) {
+      acceleratedCount += 1;
+      acceleratedRates.add(formatRateLabel(rate));
+    }
+    if (
+      typeof stat.startSec === 'number' &&
+      typeof stat.endSec === 'number' &&
+      Number.isFinite(stat.startSec) &&
+      Number.isFinite(stat.endSec) &&
+      stat.endSec > stat.startSec
+    ) {
+      videoRanges.push([Math.max(0, stat.startSec), stat.endSec]);
+    } else if (
+      typeof stat.fallbackVideoSpanSeconds === 'number' &&
+      Number.isFinite(stat.fallbackVideoSpanSeconds) &&
+      stat.fallbackVideoSpanSeconds > 0
+    ) {
+      fallbackSpan += stat.fallbackVideoSpanSeconds;
+    }
+  }
+  if (acceleratedCount === 0) return '';
+  const mergedSpan = mergeTimeRanges(videoRanges, 0).reduce(
+    (sum, [start, end]) => sum + (end - start),
+    0
+  );
+  const totalVideoSpan = mergedSpan + fallbackSpan;
+  const rateList = [...acceleratedRates]
+    .sort((a, b) => Number.parseFloat(a) - Number.parseFloat(b))
+    .join('/');
+  const videoPart =
+    totalVideoSpan > 0 ? `，对应视频覆盖约 ${formatApproxSeconds(totalVideoSpan)}` : '';
+  return `其中 ${acceleratedCount}/${stats.length} 段为 ${rateList} 倍速播放捕获${videoPart}`;
 }
 
 function deriveCardChunkState(card: CardWithMeta): {
@@ -1405,13 +2070,261 @@ function safeBasenameForDisplay(value: string | null | undefined): string | null
   return null;
 }
 
-function safeDownloadLabel(rawUrl: string): string {
-  return safeUrlDisplayLabel(rawUrl, 80) || '视频';
+function bilibiliPartNumber(rawUrl: string): number | null {
+  try {
+    const parsed = parseWebSource(rawUrl);
+    if (
+      parsed.ok &&
+      parsed.platform === 'bilibili' &&
+      typeof parsed.page === 'number' &&
+      parsed.page >= 2
+    ) {
+      return parsed.page;
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return null;
+}
+
+export function safeDownloadLabel(rawUrl: string): string {
+  const base = safeUrlDisplayLabel(rawUrl, 80) || '视频';
+  const part = bilibiliPartNumber(rawUrl);
+  if (part === null) return base;
+  const suffix = ` · P${part}`;
+  if (/(?:^|\s|·)[pP]\s*\d+\s*$/.test(base)) return base;
+  const maxBase = Math.max(1, 80 - suffix.length);
+  const trimmedBase =
+    base.length > maxBase ? `${base.slice(0, Math.max(1, maxBase - 1))}…` : base;
+  return `${trimmedBase}${suffix}`;
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function isPlaceholderDownloadTitle(rawTitle: string, rawUrl: string): boolean {
+  const title = rawTitle.trim();
+  if (!title) return true;
+  const normalizedTitle = title.replace(/\s+/g, ' ').trim();
+  const loweredTitle = normalizedTitle.toLowerCase();
+  const candidates = new Set<string>();
+  const addCandidate = (value: string | null | undefined): void => {
+    const cleaned = (value ?? '').replace(/\s+/g, ' ').trim();
+    // Never treat generic '视频' as an explicit-title placeholder; system
+    // auto-generated titles pass `explicitTitle: false` separately.
+    if (cleaned && cleaned !== '视频') candidates.add(cleaned.toLowerCase());
+  };
+  addCandidate(safeDownloadLabel(rawUrl));
+  addCandidate(safeUrlDisplayLabel(rawUrl, 80));
+  addCandidate(safeUrlDisplayLabel(rawUrl, 34));
+  try {
+    const parsed = parseWebSource(rawUrl);
+    if (parsed.ok) {
+      addCandidate(parsed.label);
+      if (parsed.canonicalUrl) {
+        addCandidate(parsed.canonicalUrl);
+        addCandidate(safeUrlDisplayLabel(parsed.canonicalUrl, 80));
+      }
+      if (parsed.platform === 'bilibili' && parsed.bvid) {
+        const bvid = parsed.bvid;
+        const page = typeof parsed.page === 'number' && parsed.page >= 1 ? parsed.page : 1;
+        addCandidate(bvid);
+        addCandidate(`${bvid} · P${page}`);
+        const escapedBvid = escapeRegExp(bvid);
+        if (
+          new RegExp(`^${escapedBvid}(?:\\s*[·•\\-—]?\\s*[pP]\\s*${page})?$`, 'i').test(
+            normalizedTitle
+          )
+        ) {
+          return true;
+        }
+        if (
+          new RegExp(
+            `^(?:www\\.|m\\.)?bilibili\\.com\\/video\\/${escapedBvid}(?:\\s*[·•]\\s*[pP]\\s*${page})?$`,
+            'i'
+          ).test(normalizedTitle)
+        ) {
+          return true;
+        }
+        if (
+          /^https?:\/\//i.test(normalizedTitle) ||
+          new RegExp(
+            `^(?:www\\.|m\\.)?bilibili\\.com\\/video\\/${escapedBvid}(?:[/?#].*)$`,
+            'i'
+          ).test(normalizedTitle)
+        ) {
+          const parsedTitle = parseWebSource(normalizedTitle);
+          if (
+            parsedTitle.ok &&
+            parsedTitle.platform === 'bilibili' &&
+            parsedTitle.bvid === bvid
+          ) {
+            const titlePage =
+              typeof parsedTitle.page === 'number' && parsedTitle.page >= 1 ? parsedTitle.page : 1;
+            return titlePage === page;
+          }
+          return new RegExp(
+            `^https?:\\/\\/(?:www\\.|m\\.)?bilibili\\.com\\/video\\/${escapedBvid}\\s*[·•]\\s*[pP]\\s*${page}$`,
+            'i'
+          ).test(normalizedTitle);
+        }
+      }
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return candidates.has(loweredTitle);
+}
+
+export function resolveDownloadTitleUpgrade(input: {
+  url: string;
+  initialTitle: string;
+  explicitTitle: boolean;
+  initialCourse: string;
+  initialLesson: string;
+  metadataTitle: string;
+}): {
+  title: string;
+  course: string;
+  lesson: string;
+  upgraded: boolean;
+} {
+  const safeMeta = sanitizeSourceDisplayTitle(input.metadataTitle).slice(0, 160);
+  const canUpgrade =
+    !input.explicitTitle || isPlaceholderDownloadTitle(input.initialTitle, input.url);
+  if (!canUpgrade || !safeMeta || safeMeta === input.initialTitle) {
+    return {
+      title: input.initialTitle,
+      course: sanitizeAsrCourseText(input.initialCourse),
+      lesson: input.initialLesson,
+      upgraded: false
+    };
+  }
+  const coursePlaceholder =
+    !sanitizeAsrCourseText(input.initialCourse) ||
+    input.initialCourse === input.initialTitle ||
+    isPlaceholderDownloadTitle(input.initialCourse, input.url);
+  const lessonPlaceholder =
+    !input.initialLesson.trim() ||
+    input.initialLesson === input.initialTitle ||
+    isPlaceholderDownloadTitle(input.initialLesson, input.url);
+  return {
+    title: safeMeta,
+    course: coursePlaceholder
+      ? sanitizeAsrCourseText(safeMeta)
+      : sanitizeAsrCourseText(input.initialCourse),
+    lesson: lessonPlaceholder ? safeMeta : input.initialLesson,
+    upgraded: true
+  };
 }
 
 function sanitizeDownloadMessage(value: unknown, max = 500): string {
   const withoutUrls = redactWindowsPaths(redactUrlsForLog(value), '[本地路径]');
   return sanitizeUserErrorSummary(withoutUrls, max) || '下载处理失败';
+}
+
+export interface DownloadFailureClassification {
+  code: PrepareBatchReasonCode;
+  text: string;
+  rateLimited: boolean;
+  eligibleForWebFallback: boolean;
+}
+
+export interface QueuePreparedResult {
+  ok: boolean;
+  task: DistillTask | null;
+  needsOfflineAsr: boolean;
+  aborted: boolean;
+  reasonCode: PrepareBatchReasonCode | null;
+  reasonText: string | null;
+  rateLimited: boolean;
+  eligibleForWebFallback: boolean;
+}
+
+export function classifyDownloadFailure(errorOrMessage: unknown): DownloadFailureClassification {
+  if (errorOrMessage instanceof CommandError) {
+    if (errorOrMessage.kind === 'not_found') {
+      return {
+        code: 'ytdlp_missing',
+        text: '未安装 yt-dlp · 在学习台打开',
+        rateLimited: false,
+        eligibleForWebFallback: true
+      };
+    }
+    if (errorOrMessage.kind === 'timeout') {
+      return {
+        code: 'download_timeout',
+        text: '下载超时 (45s) · 可重试或学习台打开',
+        rateLimited: false,
+        eligibleForWebFallback: false
+      };
+    }
+  }
+  const detail =
+    errorOrMessage instanceof CommandError
+      ? errorOrMessage.detail
+      : errorOrMessage instanceof Error
+        ? errorOrMessage.message
+        : String(errorOrMessage ?? '');
+  if (/(?:^|\D)429(?:\D|$)|too many requests|rate.?limit|限流|请求过于频繁/i.test(detail)) {
+    return {
+      code: 'rate_limited',
+      text: '平台限流 (429) · 已暂停同平台',
+      rateLimited: true,
+      eligibleForWebFallback: false
+    };
+  }
+  if (/(?:^|\D)412(?:\D|$)|precondition failed|风控/i.test(detail)) {
+    return {
+      code: 'rate_limited',
+      text: '风控拦截 (412) · 已暂停同平台',
+      rateLimited: true,
+      eligibleForWebFallback: false
+    };
+  }
+  if (/captcha|verify|验证码|human check|人机验证/i.test(detail)) {
+    return {
+      code: 'captcha_required',
+      text: '需验证码 · 已暂停同平台',
+      rateLimited: true,
+      eligibleForWebFallback: false
+    };
+  }
+  if (/login|sign in|sign-in|登录|会员|cookie|(?:\b401\b)|(?:\b403\b)|unauthorized|forbidden/i.test(detail)) {
+    return {
+      code: 'needs_login',
+      text: '需登录 · 在学习台打开',
+      rateLimited: false,
+      eligibleForWebFallback: true
+    };
+  }
+  if (
+    /unsupported url|no video formats|not supported|drm|encrypted|无法直接下载|不支持直下/i.test(
+      detail
+    )
+  ) {
+    return {
+      code: 'unsupported_direct_download',
+      text: '不支持直下 · 在学习台打开',
+      rateLimited: false,
+      eligibleForWebFallback: true
+    };
+  }
+  if (/未安装 yt-dlp|yt-dlp.*not found/i.test(detail)) {
+    return {
+      code: 'ytdlp_missing',
+      text: '未安装 yt-dlp · 在学习台打开',
+      rateLimited: false,
+      eligibleForWebFallback: true
+    };
+  }
+  return {
+    code: 'download_failed',
+    text: '下载失败 · 可重试或学习台打开',
+    rateLimited: false,
+    eligibleForWebFallback: false
+  };
 }
 
 function describeYtDlpFailure(error: unknown): string {
@@ -1551,6 +2464,40 @@ function wavSha256Of(wav: Buffer | null): string | null {
   }
 }
 
+/** True when a RIFF/WAVE buffer contains at least one non-zero PCM sample. */
+function hasNonSilentPcmWav(wav: Buffer | null | undefined): boolean {
+  if (!wav || wav.length <= 44) return false;
+  if (wav.toString('ascii', 0, 4) !== 'RIFF' || wav.toString('ascii', 8, 12) !== 'WAVE') {
+    return false;
+  }
+  let offset = 12;
+  let bitsPerSample = 16;
+  while (offset + 8 <= wav.length) {
+    const id = wav.toString('ascii', offset, offset + 4);
+    const size = wav.readUInt32LE(offset + 4);
+    const bodyStart = offset + 8;
+    if (id === 'fmt ' && bodyStart + 16 <= wav.length) {
+      bitsPerSample = wav.readUInt16LE(bodyStart + 14);
+    } else if (id === 'data') {
+      const dataEnd =
+        size === 0xffffffff || bodyStart + size > wav.length ? wav.length : bodyStart + size;
+      if (bitsPerSample === 16) {
+        for (let i = bodyStart; i + 1 < dataEnd; i += 2) {
+          if (Math.abs(wav.readInt16LE(i)) > 0) return true;
+        }
+        return false;
+      }
+      for (let i = bodyStart; i < dataEnd; i += 1) {
+        if (wav[i] !== 0) return true;
+      }
+      return false;
+    }
+    if (size === 0xffffffff) break;
+    offset = bodyStart + size + (size % 2);
+  }
+  return false;
+}
+
 /**
  * Astra #02-08: unique seq per renderer generation. Stored as a positive
  * integer above any renderer seq by mixing the generation into the high bits.
@@ -1569,12 +2516,22 @@ function rendererScopedChunkSeq(
 export class VideoDistillServiceImpl implements VideoDistillServiceApi {
   private ctx: PluginKernelContext | null = null;
   private session: AutoCaptureSession | null = null;
+  /** Item 310 A2: isolated background web prepare sessions keyed by captureSessionId. */
+  private readonly backgroundSessions = new Map<string, AutoCaptureSession>();
   private readonly finalizingSessions = new Map<string, AutoCaptureSession>();
   private readonly finalizingPromises = new Map<string, Promise<void>>();
   private readonly activeSplits = new Map<string, AbortController>();
-  private readonly runningOfflineAsr = new Map<string, { cancelled: boolean }>();
+  private readonly activeSplitPromises = new Map<string, Promise<QueuePreparedResult>>();
+  private readonly runningOfflineAsr = new Map<
+    string,
+    { cancelled: boolean; abortController: AbortController }
+  >();
   /** Issue #23 P1-02: per-sourceKey start serialization (shared by URL and desk). */
   private readonly sourceStartLocks = new Map<string, Promise<unknown>>();
+  private readonly backgroundCancelHandles = new Map<
+    string,
+    Map<string, { cancel: () => void | Promise<void> }>
+  >();
   private readonly sessionCardIndex = new Map<string, string[]>();
   private readonly backfillStatuses = new Map<string, GapBackfillStatus>();
   /** P1-2: strictly monotonic session generation per taskId (fences stale finalizers). */
@@ -1918,6 +2875,9 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       !task.archivedAt && task.status === 'preparing' && isResumableWebAutoTaskLike(task);
     const activeIds = new Set<string>();
     if (this.session && !this.session.stopped) activeIds.add(this.session.taskId);
+    for (const bg of this.backgroundSessions.values()) {
+      if (!bg.stopped && !bg.finalized) activeIds.add(bg.taskId);
+    }
     for (const [id, tracked] of this.sessionsByTask) {
       if (tracked.stopped || tracked.finalized) continue;
       activeIds.add(id);
@@ -2090,6 +3050,9 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     }
     const activeIds = new Set<string>();
     if (this.session && !this.session.stopped) activeIds.add(this.session.taskId);
+    for (const bg of this.backgroundSessions.values()) {
+      if (!bg.stopped && !bg.finalized) activeIds.add(bg.taskId);
+    }
     for (const [id, tracked] of this.sessionsByTask) {
       if (tracked.stopped || tracked.finalized) continue;
       activeIds.add(id);
@@ -2100,6 +3063,7 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     let failedOffline = 0;
     for (const task of tasks) {
       if (task.archivedAt || activeIds.has(task.id)) continue;
+      if (isTaskAwaitingStrategy(task)) continue;
       if (task.status !== 'preparing' && task.status !== 'queued') continue;
       const interrupted = this.markTaskInterrupted(task, 'startup');
       if (interrupted) pausedWebAuto += 1;
@@ -2184,6 +3148,7 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       try {
         const live = ctx.tasks.getTask(session.taskId);
         if (!live || live.status === 'cancelled' || live.status === 'distilled') continue;
+        if (isTaskAwaitingStrategy(live)) continue;
         if (live.kind !== 'web_distill') continue;
         const pendingAudio = Math.max(
           live.pendingAudioChunks ?? 0,
@@ -2244,6 +3209,9 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     }
     const activeIds = new Set<string>();
     if (this.session && !this.session.stopped) activeIds.add(this.session.taskId);
+    for (const bg of this.backgroundSessions.values()) {
+      if (!bg.stopped && !bg.finalized) activeIds.add(bg.taskId);
+    }
     for (const [id, tracked] of this.sessionsByTask) {
       if (tracked.stopped || tracked.finalized) continue;
       activeIds.add(id);
@@ -2252,6 +3220,7 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     const out: InterruptedWebAutoTask[] = [];
     for (const task of tasks) {
       if (task.status !== 'preparing' || task.archivedAt || activeIds.has(task.id)) continue;
+      if (isTaskAwaitingStrategy(task)) continue;
       if (!isResumableWebAutoTaskLike(task)) continue;
       const identity = normalizeDistillVideoIdentity({
         url: task.sourceUrl,
@@ -2272,7 +3241,10 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
    * recording. Pending audio rows go through offline ASR; a task with no
    * pending audio converges straight to ready_for_agent.
    */
-  async finishInterruptedPreparation(taskId: string): Promise<DistillTaskActionResult> {
+  async finishInterruptedPreparation(
+    taskId: string,
+    options: { asyncOfflineAsr?: boolean } = {}
+  ): Promise<DistillTaskActionResult & { offlineAsrTriggered?: boolean; code?: string }> {
     const ctx = this.requireContext();
     if (!ctx) return { ok: false, error: 'video-distill 插件尚未初始化' };
     const id = nonEmpty(taskId);
@@ -2280,6 +3252,14 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     if (this.disposing) return { ok: false, error: '应用正在退出，暂不接受新任务' };
     const task = ctx.tasks.getTask(id);
     if (!task) return { ok: false, error: `任务不存在：${id}` };
+    if (isTaskAwaitingStrategy(task)) {
+      return {
+        ok: false,
+        task,
+        code: 'AWAITING_STRATEGY',
+        error: '该任务正在等待预采样策略确认，请调用 continue_capture 继续采集或移除任务'
+      };
+    }
     if (task.kind !== 'web_distill') {
       return { ok: false, error: '只有网页后台蒸馏任务支持结束备料' };
     }
@@ -2299,6 +3279,14 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     // task. A running ASR batch is not a reason to refuse sealing, but it must
     // hold the shared lock instead of racing a new live recording.
     if (this.runningOfflineAsr.has(id)) {
+      if (options.asyncOfflineAsr) {
+        return {
+          ok: true,
+          task,
+          offlineAsrTriggered: true,
+          message: '该任务的离线 ASR 正在后台运行，请通过 get_task 轮询结果'
+        };
+      }
       return { ok: false, task, error: '该任务的离线 ASR 正在运行，请稍候或等待其完成' };
     }
     const material = this.collectTaskMaterial(ctx, task);
@@ -2322,6 +3310,65 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       effectiveMaterial.failedAudioChunks > 0 ||
       totalSaved > 0
     ) {
+      if (options.asyncOfflineAsr) {
+        const leaseResult = acquireTaskOperationLease(
+          'video-distill-task',
+          id,
+          `finish-prep-asr:${crypto.randomUUID()}`,
+          'asr'
+        );
+        if (!leaseResult.ok) {
+          if (leaseResult.holder.kind === 'asr') {
+            return {
+              ok: true,
+              task: ctx.tasks.getTask(id) ?? task,
+              offlineAsrTriggered: true,
+              message: '该任务的离线 ASR 正在后台运行，请通过 get_task 轮询结果'
+            };
+          }
+          return { ok: false, task, error: '任务正被其他操作占用，请稍后重试' };
+        }
+        const lease = leaseResult.lease;
+        void Promise.resolve()
+          .then(() => runWithTaskOperationLease(lease, () => this.runOfflineAsr(id)))
+          .then((result) => {
+            if (result.ok && result.task) {
+              const liveAfterAsr = ctx.tasks.getTask(id);
+              if (liveAfterAsr && liveAfterAsr.status !== 'preparing') {
+                ctx.tasks.updateTask({ id, interruptedAt: null });
+              }
+            }
+          })
+          .catch((error: unknown) => {
+            const live = ctx.tasks.getTask(id);
+            if (live && live.status !== 'cancelled' && live.status !== 'failed') {
+              try {
+                ctx.tasks.updateTask({
+                  id,
+                  status: 'failed',
+                  error: `离线转写异常：${error instanceof Error ? error.message : String(error)}`
+                });
+              } catch {
+                // Best effort only.
+              }
+            }
+            ctx.log('finish-prep-offline-asr-error', {
+              taskId: id,
+              message: error instanceof Error ? error.message : String(error)
+            });
+          })
+          .finally(() => {
+            releaseTaskOperationLease(lease);
+            ctx.events.emit('tasks:changed', { taskId: id });
+          });
+        ctx.events.emit('tasks:changed', { taskId: id });
+        return {
+          ok: true,
+          task: ctx.tasks.getTask(id) ?? task,
+          offlineAsrTriggered: true,
+          message: '已受理后台离线转写，请通过 get_task 轮询结果'
+        };
+      }
       const result = await this.runOfflineAsr(id);
       if (result.ok && result.task) {
         // P1-03: only a genuinely finished run leaves `preparing`; an ok:false
@@ -2362,6 +3409,7 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     return {
       ok: true,
       task: updated,
+      offlineAsrTriggered: false,
       message: '已结束备料，现有素材已进入待蒸馏'
     };
   }
@@ -2380,6 +3428,9 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
   private isTaskActivelyCapturing(taskId: string): boolean {
     const live = this.session;
     if (live && live.taskId === taskId && !live.stopped && !live.finalized) return true;
+    for (const bg of this.backgroundSessions.values()) {
+      if (bg.taskId === taskId && !bg.stopped && !bg.finalized) return true;
+    }
     const finalizing = this.finalizingSessions.get(taskId);
     // A finalizing session still holds the audio reception / drain window, so
     // it is busy until it settles (even though its interval is stopped).
@@ -2391,6 +3442,9 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
   /** End-of-session cleanup keyed by object identity (never by taskId alone). */
   private forgetSessionIfCurrent(session: AutoCaptureSession): void {
     if (this.session === session) this.session = null;
+    if (this.backgroundSessions.get(session.captureSessionId) === session) {
+      this.backgroundSessions.delete(session.captureSessionId);
+    }
     const tracked = this.sessionsByTask.get(session.taskId);
     if (tracked === session) this.sessionsByTask.delete(session.taskId);
     const finalizing = this.finalizingSessions.get(session.taskId);
@@ -2479,6 +3533,8 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       });
     }
     session.finalChunkReceived = true;
+    session.tailWindowOpen = false;
+    session.tailWindowDeadlineAt = null;
     session.receptionClosed = true;
     session.lastChunkAt = Date.now();
     this.notifyReception(session);
@@ -2519,6 +3575,35 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       envPreference: process.env.STUDYDESK_TRANSCRIBER,
       fallback
     });
+  }
+
+  private resolveDefaultMaxFrames(): number {
+    try {
+      const value = this.options.getDefaultMaxFrames?.();
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+        return value;
+      }
+    } catch {
+      // fall back to unlimited
+    }
+    return 0;
+  }
+
+  private resolveTaskMaxFrames(
+    explicit: unknown,
+    profile?: DistillContentPresetId
+  ): { ok: true; maxFrames: number } | { ok: false; error: string } {
+    if (explicit !== undefined && explicit !== null) {
+      if (typeof explicit !== 'number' || !Number.isSafeInteger(explicit) || explicit < 0) {
+        return { ok: false, error: 'maxFrames 必须是非负安全整数（0 表示不限帧数）' };
+      }
+      if (profile === 'audio_only' && explicit > 0) {
+        return { ok: false, error: 'audio_only 纯音频模式不支持正数 maxFrames' };
+      }
+      return { ok: true, maxFrames: explicit };
+    }
+    if (profile === 'audio_only') return { ok: true, maxFrames: 0 };
+    return { ok: true, maxFrames: this.resolveDefaultMaxFrames() };
   }
 
   private resolveDefaultCaptureAudio(): boolean {
@@ -3062,11 +4147,15 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         videoStartSeconds: Number(parsed.videoStartSeconds) || 0,
         videoEndSeconds: Number(parsed.videoEndSeconds) || 0,
         normalized: parsed.normalized === true,
+        ...(typeof parsed.asrNormalizedTo1x === 'boolean'
+          ? { asrNormalizedTo1x: parsed.asrNormalizedTo1x }
+          : {}),
         ...(rateSegments && rateSegments.length > 0 ? { rateSegments } : {}),
         ...(parseAsrProvider(parsed.asrProvider)
           ? { asrProvider: parseAsrProvider(parsed.asrProvider)! }
           : {}),
-        ...(parsed.asrLocalOnly === true ? { asrLocalOnly: true } : {})
+        ...(parsed.asrLocalOnly === true ? { asrLocalOnly: true } : {}),
+        ...(parsed.fullSource === true ? { fullSource: true } : {})
       };
     } catch {
       return null;
@@ -3110,6 +4199,148 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       : this.submitLocalVideoLocked(input, trusted);
   }
 
+  /**
+   * Queue-facing local video split that forces offline ASR and awaits the real
+   * split completion before resolving so concurrency slots cannot leak early.
+   */
+  async prepareLocalVideoForQueue(
+    input: SubmitLocalVideoInput,
+    trusted?: {
+      relativeDir?: string | null;
+      expectedSha256?: string | null;
+      expectedBytes?: number | null;
+      retryTaskId?: string | null;
+    },
+    options: { signal?: AbortSignal; abortMode?: 'pause' | 'cancel' } = {}
+  ): Promise<QueuePreparedResult> {
+    if (options.signal?.aborted) {
+      return {
+        ok: false,
+        task: null,
+        needsOfflineAsr: false,
+        aborted: true,
+        reasonCode: options.abortMode === 'cancel' ? 'canceled_by_user' : 'paused_by_user',
+        reasonText: options.abortMode === 'cancel' ? '已取消' : '已暂停，点继续恢复',
+        rateLimited: false,
+        eligibleForWebFallback: false
+      };
+    }
+    const queueInput: SubmitLocalVideoInput = {
+      ...input,
+      runAsr: input.runAsr !== false,
+      asrMode: 'offline'
+    };
+    let capturedWork: Promise<void> | null = null;
+    const internal = {
+      signal: options.signal,
+      abortMode: options.abortMode ?? 'cancel',
+      onWorkPromise: (work: Promise<void>): void => {
+        capturedWork = work;
+      }
+    };
+    const root = this.options.getVaultRoot?.();
+    const started = root
+      ? await withVaultVideoLock(root, () =>
+          this.submitLocalVideoLocked(queueInput, trusted, internal)
+        )
+      : await this.submitLocalVideoLocked(queueInput, trusted, internal);
+    if (!started.ok || !started.task) {
+      const errorText = sanitizeUserErrorSummary(started.error ?? '本地视频拆分失败', 120);
+      const isMissing = /不存在|无法访问|missing|ENOENT/i.test(errorText);
+      return {
+        ok: false,
+        task: started.task ?? null,
+        needsOfflineAsr: false,
+        aborted: false,
+        reasonCode: isMissing ? 'local_file_missing' : 'download_failed',
+        reasonText: isMissing ? '本地文件不可访问' : errorText || '本地视频拆分失败',
+        rateLimited: false,
+        eligibleForWebFallback: false
+      };
+    }
+    if (capturedWork) await capturedWork;
+    const ctx = this.requireContext();
+    const finalTask = ctx?.tasks.getTask(started.task.id) ?? started.task;
+    if (options.signal?.aborted) {
+      return {
+        ok: false,
+        task: finalTask,
+        needsOfflineAsr: false,
+        aborted: true,
+        reasonCode: options.abortMode === 'cancel' ? 'canceled_by_user' : 'paused_by_user',
+        reasonText: options.abortMode === 'cancel' ? '已取消' : '已暂停，点继续恢复',
+        rateLimited: false,
+        eligibleForWebFallback: false
+      };
+    }
+    if (finalTask.status === 'cancelled') {
+      return {
+        ok: false,
+        task: finalTask,
+        needsOfflineAsr: false,
+        aborted: true,
+        reasonCode: 'canceled_by_user',
+        reasonText: '已取消',
+        rateLimited: false,
+        eligibleForWebFallback: false
+      };
+    }
+    if (finalTask.status === 'failed') {
+      return {
+        ok: false,
+        task: finalTask,
+        needsOfflineAsr: false,
+        aborted: false,
+        reasonCode: 'download_failed',
+        reasonText:
+          sanitizeUserErrorSummary(finalTask.error ?? '本地视频拆分失败', 120) ||
+          '本地视频拆分失败',
+        rateLimited: false,
+        eligibleForWebFallback: false
+      };
+    }
+    if (isTaskAwaitingStrategy(finalTask)) {
+      return {
+        ok: true,
+        task: finalTask,
+        needsOfflineAsr: false,
+        aborted: false,
+        reasonCode: 'awaiting_strategy',
+        reasonText: '预采样完成，等待选择蒸馏策略',
+        rateLimited: false,
+        eligibleForWebFallback: false
+      };
+    }
+    if (finalTask.status !== 'ready_for_agent' && finalTask.status !== 'distilled') {
+      return {
+        ok: false,
+        task: finalTask,
+        needsOfflineAsr: false,
+        aborted: false,
+        reasonCode: 'download_failed',
+        reasonText:
+          sanitizeUserErrorSummary(finalTask.error ?? '本地视频拆分尚未进入就绪态', 120) ||
+          '本地视频拆分尚未进入就绪态',
+        rateLimited: false,
+        eligibleForWebFallback: false
+      };
+    }
+    const needsOfflineAsr =
+      finalTask.asrMode === 'offline' &&
+      finalTask.captureAudio !== false &&
+      (finalTask.pendingAudioChunks ?? 0) > 0;
+    return {
+      ok: true,
+      task: finalTask,
+      needsOfflineAsr,
+      aborted: false,
+      reasonCode: null,
+      reasonText: null,
+      rateLimited: false,
+      eligibleForWebFallback: false
+    };
+  }
+
   private async submitLocalVideoLocked(
     input: SubmitLocalVideoInput,
     trusted?: {
@@ -3117,6 +4348,11 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       expectedSha256?: string | null;
       expectedBytes?: number | null;
       retryTaskId?: string | null;
+    },
+    internal?: {
+      signal?: AbortSignal;
+      abortMode?: 'pause' | 'cancel';
+      onWorkPromise?: (work: Promise<void>) => void;
     }
   ): Promise<DistillTaskActionResult> {
     const ctx = this.requireContext();
@@ -3127,6 +4363,22 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     const rawMode: unknown = input.frameMode;
     if (rawMode !== undefined && rawMode !== null && !isFrameMode(rawMode)) {
       return { ok: false, error: 'frameMode 必须是 scene / interval / hybrid 之一' };
+    }
+    const rawDetectionMode: unknown = input.detectionMode;
+    if (
+      rawDetectionMode !== undefined &&
+      rawDetectionMode !== null &&
+      !isFrameMode(rawDetectionMode)
+    ) {
+      return { ok: false, error: 'detectionMode 必须是 scene / interval / hybrid 之一' };
+    }
+    const rawSensitivity: unknown = input.sensitivity;
+    if (
+      rawSensitivity !== undefined &&
+      rawSensitivity !== null &&
+      !isSceneSensitivityValue(rawSensitivity)
+    ) {
+      return { ok: false, error: 'sensitivity 必须是 low / medium / high 之一' };
     }
     const rawHostingMode: unknown = input.hostingMode;
     if (
@@ -3144,11 +4396,13 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     const profile = isDistillContentPresetId(input.contentProfile)
       ? input.contentProfile
       : undefined;
-    const { frameMode, intervalSeconds } = resolveLocalVideoSplitParams({
-      contentProfile: profile,
-      frameMode: rawMode,
-      intervalSeconds: input.intervalSeconds
-    });
+    const hasCallerStrategy =
+      Boolean(profile) ||
+      input.contentUseAdvanced !== undefined ||
+      rawMode != null ||
+      rawDetectionMode != null ||
+      rawSensitivity != null ||
+      input.intervalSeconds !== undefined;
     const title = nonEmpty(input.title) || path.basename(originalPath, path.extname(originalPath));
     const course = nonEmpty(input.course) || title;
     const lesson = nonEmpty(input.lesson) || title;
@@ -3176,6 +4430,46 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     ) {
       return { ok: false, error: '原任务已有素材，请在任务详情中继续处理' };
     }
+    const previousIsRetryable = Boolean(
+      previous &&
+        previous.kind === 'local_video' &&
+        (previous.status === 'failed' || previous.status === 'cancelled')
+    );
+    const effectiveProfile =
+      profile ??
+      (!hasCallerStrategy && previousIsRetryable && previous?.contentProfile
+        ? previous.contentProfile
+        : undefined);
+    const maxFramesResolution =
+      input.maxFrames !== undefined
+        ? this.resolveTaskMaxFrames(input.maxFrames, effectiveProfile)
+        : !hasCallerStrategy &&
+            previousIsRetryable &&
+            previous?.maxFrames !== undefined &&
+            previous?.maxFrames !== null &&
+            effectiveProfile !== 'audio_only'
+          ? { ok: true as const, maxFrames: previous.maxFrames }
+          : this.resolveTaskMaxFrames(undefined, effectiveProfile);
+    if (!maxFramesResolution.ok) return { ok: false, error: maxFramesResolution.error };
+    const resolvedMaxFrames = maxFramesResolution.maxFrames;
+    const resolvedSplit = resolveLocalVideoSplitParams(
+      !hasCallerStrategy && previousIsRetryable && previous
+        ? {
+            contentProfile: previous.contentProfile,
+            contentUseAdvanced: previous.contentUseAdvanced,
+            detectionMode: previous.detectionMode,
+            sensitivity: previous.sensitivity,
+            intervalSeconds: previous.intervalSeconds
+          }
+        : {
+            contentProfile: effectiveProfile,
+            contentUseAdvanced: input.contentUseAdvanced,
+            frameMode: rawMode,
+            detectionMode: rawDetectionMode,
+            sensitivity: rawSensitivity,
+            intervalSeconds: input.intervalSeconds
+          }
+    );
 
     let filePath = originalPath;
     let sourceUrl = pathToFileURL(originalPath).href;
@@ -3208,8 +4502,20 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     }
 
     const day = ctx.getDay();
+    const preSample = input.preSample === true;
     const asrMode: AsrMode = input.asrMode === 'offline' ? 'offline' : 'realtime';
     const asrProvider = this.resolveAsrProvider(input.asrProvider);
+    const initialPreSampleState: TaskPreviewState | null = preSample
+      ? {
+          phase: 'sampling',
+          targetSeconds: resolvePreSampleWindow(null).targetSeconds,
+          sourceMode: 'local_video',
+          sourceRef: filePath,
+          frameCount: 0,
+          transcriptReady: false,
+          updatedAt: new Date().toISOString()
+        }
+      : null;
     const canRetry =
       previous &&
       previous.kind === 'local_video' &&
@@ -3218,16 +4524,28 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     const created = canRetry
       ? ctx.tasks.updateTask({
           id: previous.id,
-          status: 'queued',
+          status: preSample ? 'preparing' : 'queued',
           error: null,
           progress: 0,
-          progressLabel: '已登记，等待后台拆分',
+          progressLabel: preSample ? '已登记，准备预采样本地视频' : '已登记，等待后台拆分',
           localPath: filePath,
-          sourceUrl
+          sourceUrl,
+          ...(effectiveProfile ? { contentProfile: effectiveProfile } : {}),
+          contentUseAdvanced: resolvedSplit.contentUseAdvanced,
+          detectionMode: resolvedSplit.detectionMode ?? null,
+          sensitivity: resolvedSplit.sensitivity ?? null,
+          intervalSeconds: resolvedSplit.intervalSeconds,
+          maxFrames: resolvedMaxFrames,
+          preview: initialPreSampleState
         })!
       : ctx.tasks.createTask({
           kind: 'local_video',
-          ...(profile ? { contentProfile: profile } : {}),
+          ...(effectiveProfile ? { contentProfile: effectiveProfile } : {}),
+          contentUseAdvanced: resolvedSplit.contentUseAdvanced,
+          ...(resolvedSplit.detectionMode ? { detectionMode: resolvedSplit.detectionMode } : {}),
+          ...(resolvedSplit.sensitivity ? { sensitivity: resolvedSplit.sensitivity } : {}),
+          intervalSeconds: resolvedSplit.intervalSeconds,
+          maxFrames: resolvedMaxFrames,
           status: 'preparing',
           title,
           subject,
@@ -3237,14 +4555,15 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
           localPath: filePath,
           day,
           progress: 0,
-          progressLabel: '已登记，等待后台拆分',
+          progressLabel: preSample ? '已登记，准备预采样本地视频' : '已登记，等待后台拆分',
           asrMode,
           asrProvider,
           pendingAudioChunks: 0,
           failedAudioChunks: 0,
           audioChunkCount: 0,
-          frameLimitReached: false
-        });
+          frameLimitReached: false,
+          ...(initialPreSampleState ? { preview: initialPreSampleState } : {})
+        } as Parameters<typeof ctx.tasks.createTask>[0]);
     const assignedPackId =
       created.packId ?? this.allocatePackIdForTask(ctx, created.id, day, course, sourceUrl);
     const task = ctx.tasks.updateTask({
@@ -3263,12 +4582,84 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       ctx.tasks.getTask(created.id) ?? { ...created, packId: assignedPackId };
     ctx.events.emit('tasks:changed', { taskId: task.id });
     const controller = new AbortController();
+    const externalSignal = internal?.signal;
+    const onExternalAbort = (): void => {
+      controller.abort();
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) controller.abort();
+      else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
     this.activeSplits.set(task.id, controller);
-    this.launchBackground(`local-video:${task.id}`, async () => {
+    const runSplit = async (): Promise<void> => {
       try {
+        if (preSample) {
+          const previewResult = await runPreviewSplit({
+            ctx,
+            task: {
+              ...task,
+              ...(effectiveProfile ? { contentProfile: effectiveProfile } : {})
+            },
+            filePath,
+            userDataDir: ctx.userDataDir,
+            course,
+            contentProfile: effectiveProfile,
+            captureAudio: true,
+            runAsr: input.runAsr !== false,
+            asrProvider,
+            signal: controller.signal,
+            isCancelled: () => {
+              const live = ctx.tasks.getTask(task.id);
+              return !live || live.status === 'cancelled';
+            }
+          });
+          if (controller.signal.aborted) {
+            const live = ctx.tasks.getTask(task.id);
+            if (live?.status === 'cancelled') {
+              cleanupPreviewArtifacts(ctx.userDataDir, task.id);
+            } else if (live && internal?.abortMode === 'pause') {
+              patchTask(ctx, task.id, {
+                progressLabel: '已暂停，点继续恢复',
+                interruptedAt: new Date().toISOString()
+              });
+            }
+            return;
+          }
+          // Release activeSplits BEFORE publishing awaiting_strategy so callers
+          // observing awaiting_strategy never hit a stale running lock.
+          if (this.activeSplits.get(task.id) === controller) this.activeSplits.delete(task.id);
+          const live = ctx.tasks.getTask(task.id);
+          if (!live || live.status === 'cancelled') {
+            cleanupPreviewArtifacts(ctx.userDataDir, task.id);
+            return;
+          }
+          patchTask(ctx, task.id, {
+            status: 'preparing',
+            progress: 100,
+            progressLabel: '预采样完成，等待选择蒸馏策略',
+            durationSeconds: previewResult.durationSeconds ?? live.durationSeconds,
+            interruptedAt: null,
+            error: null,
+            preview: {
+              phase: 'awaiting_strategy',
+              targetSeconds: previewResult.targetSeconds,
+              capturedSeconds: previewResult.capturedSeconds,
+              sourceMode: 'local_video',
+              sourceRef: filePath,
+              frameCount: previewResult.frameCount,
+              transcriptReady: previewResult.transcriptReady,
+              transcriptError: previewResult.transcriptError,
+              updatedAt: new Date().toISOString()
+            }
+          });
+          return;
+        }
         await runLocalVideoSplitSafe({
           ctx,
-          task: { ...task, contentProfile: profile },
+          task: {
+            ...task,
+            ...(effectiveProfile ? { contentProfile: effectiveProfile } : {})
+          },
           filePath,
           sourceUrl,
           day,
@@ -3276,22 +4667,73 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
           subject,
           course,
           lesson,
-          frameMode,
-          intervalSeconds,
+          contentProfile: effectiveProfile,
+          contentUseAdvanced: resolvedSplit.contentUseAdvanced,
+          frameMode: resolvedSplit.frameMode,
+          detectionMode: resolvedSplit.detectionMode,
+          sensitivity: resolvedSplit.sensitivity,
+          intervalSeconds: resolvedSplit.intervalSeconds,
+          maxFrames: resolvedMaxFrames,
           runAsr: input.runAsr !== false && asrMode === 'realtime',
           asrMode,
           asrProvider,
           captureAudio: true,
+          ...(this.options.resolveLocalFallbackProvider
+            ? { resolveLocalFallbackProvider: this.options.resolveLocalFallbackProvider }
+            : {}),
+          origin: 'local_video',
           signal: controller.signal,
           isCancelled: () => {
             const live = ctx.tasks.getTask(task.id);
             return !live || live.status === 'cancelled';
           }
         });
+        if (controller.signal.aborted && internal?.abortMode === 'pause') {
+          const live = ctx.tasks.getTask(task.id);
+          if (live && (live.status === 'preparing' || live.status === 'queued')) {
+            patchTask(ctx, task.id, {
+              progressLabel: '已暂停，点继续恢复',
+              interruptedAt: new Date().toISOString()
+            });
+          }
+        }
+      } catch (error) {
+        if (error instanceof SplitCancelledError || controller.signal.aborted) {
+          const live = ctx.tasks.getTask(task.id);
+          if (live?.status === 'cancelled') {
+            cleanupPreviewArtifacts(ctx.userDataDir, task.id);
+          }
+          return;
+        }
+        if (preSample) {
+          cleanupPreviewArtifacts(ctx.userDataDir, task.id);
+          const live = ctx.tasks.getTask(task.id);
+          if (live && live.status !== 'cancelled') {
+            patchTask(ctx, task.id, {
+              status: 'failed',
+              progressLabel: '预采样失败',
+              preview: null,
+              error: errorMessage(error)
+            });
+          }
+          ctx.log('video-distill-presample-failed', {
+            taskId: task.id,
+            sourceMode: 'local_video',
+            message: errorMessage(error)
+          });
+          return;
+        }
+        throw error;
       } finally {
+        externalSignal?.removeEventListener('abort', onExternalAbort);
         if (this.activeSplits.get(task.id) === controller) this.activeSplits.delete(task.id);
       }
-    });
+    };
+    if (internal?.onWorkPromise) {
+      internal.onWorkPromise(runSplit());
+    } else {
+      this.launchBackground(`local-video:${task.id}`, runSplit);
+    }
     return { ok: true, task };
   }
 
@@ -3791,16 +5233,48 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     };
   }
 
+  private mergeCoverageNoteWarning(
+    base: string | null | undefined,
+    warning: string | null | undefined
+  ): string {
+    const existing = (base ?? '').trim();
+    const trimmed = (warning ?? '').trim();
+    if (!trimmed) return existing;
+    if (!existing) return trimmed;
+    if (existing.includes(trimmed)) return existing;
+    return `${existing}；${trimmed}`;
+  }
+
   private describeAutoCapture(session: AutoCaptureSession): string {
     const base = this.describeAutoCaptureBase(session);
     const tracker = session.backfillTarget;
-    if (!tracker) return base;
-    const target = tracker.target;
-    return `定向缺口补录 ${formatCoverageClock(target.gapStartSeconds)}–${formatCoverageClock(
-      target.gapEndSeconds
-    )}（复用原任务；leadIn=${formatCoverageClock(
-      target.leadInSeconds
-    )}，到 ${formatCoverageClock(target.autoStopAtSeconds)} 自动封口）：${base}`;
+    const described = tracker
+      ? `定向缺口补录 ${formatCoverageClock(tracker.target.gapStartSeconds)}–${formatCoverageClock(
+          tracker.target.gapEndSeconds
+        )}（复用原任务；leadIn=${formatCoverageClock(
+          tracker.target.leadInSeconds
+        )}，到 ${formatCoverageClock(tracker.target.autoStopAtSeconds)} 自动封口）：${base}`
+      : base;
+    return this.mergeCoverageNoteWarning(described, session.tailUnconfirmedWarning);
+  }
+
+  private buildSamplingSummary(session: AutoCaptureSession): TaskSamplingSummary {
+    const targetVideoMs =
+      session.contentProfile === 'audio_only'
+        ? 0
+        : session.detectionMode === 'interval'
+          ? Math.round(Math.max(1, session.intervalSeconds) * 1000)
+          : DEFAULT_VIDEO_TIME_STEP_MS;
+    return {
+      policy: session.framePolicy.kind,
+      max_frames: session.framePolicy.kind === 'bounded' ? session.framePolicy.limit : 0,
+      pool_active: session.framePool !== null,
+      replaced_frames: session.replacedFrames,
+      auto_frames: session.capturedFrames,
+      manual_frames: session.manualFrames ?? 0,
+      skipped_duplicates: session.skippedDuplicates,
+      target_video_ms: targetVideoMs
+    };
   }
 
   private resolveSessionFrameCap(session: AutoCaptureSession): {
@@ -3808,13 +5282,19 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     totalCap: number;
     usedFrames: number;
   } {
+    if (session.framePolicy.kind === 'none') {
+      session.effectiveMaxFrames = 0;
+      return { effective: 0, totalCap: 0, usedFrames: session.capturedFrames };
+    }
     if (session.backfillTarget) {
       const effective =
-        session.backfillFrameBudget ??
-        resolveEffectiveMaxFrames(
-          session.contentProfile,
-          session.observedDurationSeconds ?? session.lastDurationSeconds
-        );
+        session.framePolicy.kind === 'bounded'
+          ? session.framePolicy.limit
+          : (session.backfillFrameBudget ??
+            resolveEffectiveMaxFrames(
+              session.contentProfile,
+              session.observedDurationSeconds ?? session.lastDurationSeconds
+            ));
       session.backfillFrameBudget = effective;
       const totalCap = session.baseFrames + effective;
       session.effectiveMaxFrames = totalCap;
@@ -3824,14 +5304,17 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         usedFrames: session.capturedFrames
       };
     }
-    const effective = session.contentProfile
-      ? resolveEffectiveMaxFrames(
-          session.contentProfile,
-          session.observedDurationSeconds ?? session.lastDurationSeconds
-        )
-      : MAX_WEB_FRAMES;
-    session.effectiveMaxFrames = effective;
-    return { effective, totalCap: effective, usedFrames: session.capturedFrames };
+    if (session.framePolicy.kind === 'bounded') {
+      session.effectiveMaxFrames = session.framePolicy.limit;
+      return {
+        effective: session.framePolicy.limit,
+        totalCap: session.framePolicy.limit,
+        usedFrames: session.capturedFrames
+      };
+    }
+    // Default `unlimited` mode (`maxFrames === 0`): no hard cap, no priority pool eviction.
+    session.effectiveMaxFrames = 0;
+    return { effective: 0, totalCap: Number.POSITIVE_INFINITY, usedFrames: session.capturedFrames };
   }
 
   private markFrameLimitReached(
@@ -3923,7 +5406,14 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     ctx: PluginKernelContext,
     session: AutoCaptureSession,
     frame: CapturedCourseFrame
-  ): { blocked: boolean; metaChanged: boolean } {
+  ): {
+    blocked: boolean;
+    metaChanged: boolean;
+    boundaryReason?: CaptureBoundaryReason;
+    pending?: boolean;
+    cutoffAnchorSeconds?: number | null;
+    userSeekSettled?: boolean;
+  } {
     const previousAnchor = session.lastObservedAnchor;
     const previousDuration = session.observedDurationSeconds ?? session.lastDurationSeconds;
     const anchorSeconds =
@@ -3931,20 +5421,187 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         ? Math.max(0, frame.anchorSeconds)
         : (previousAnchor ?? 0);
     const frameMediaKey = nonEmpty(frame.mediaKey) || null;
+    const frameVideoId = nonEmpty(frame.videoId) || null;
+    const frameMediaSrc = nonEmpty(frame.mediaSrc) || null;
+    const frameUrl =
+      typeof frame.url === 'string' && frame.url.trim()
+        ? canonicalizeLessonUrl(frame.url.trim()) || frame.url.trim()
+        : null;
     const durationSeconds =
       typeof frame.durationSeconds === 'number' &&
       Number.isFinite(frame.durationSeconds) &&
       frame.durationSeconds > 0
         ? frame.durationSeconds
         : null;
+    const effectiveStepSec =
+      session.detectionMode === 'interval'
+        ? Math.max(0.5, session.intervalSeconds)
+        : DEFAULT_VIDEO_TIME_STEP_MS / 1000;
+    const rawIdentityConflict = (frame as CapturedCourseFrame & { identityConflict?: unknown }).identityConflict;
+    const isSeeking = frame.seeking === true;
+    const tracker = !session.isBackground ? this.options.userSeekTracker : undefined;
+    if (isSeeking && rawIdentityConflict !== true) {
+      session.pendingUserSeek = true;
+      tracker?.markSeeking(anchorSeconds);
+    }
+    const sharedSeekIntent =
+      !isSeeking && rawIdentityConflict !== true
+        ? (tracker?.intentFor('frame') ?? { kind: 'none' as const })
+        : { kind: 'none' as const };
+    const isUserSeekSettle =
+      !isSeeking &&
+      rawIdentityConflict !== true &&
+      (sharedSeekIntent.kind === 'user_seek' || session.pendingUserSeek === true);
+    const boundary = classifyBoundary(
+      {
+        mediaKey: session.mediaKey,
+        videoId: session.videoId,
+        canonicalUrl: session.url,
+        mediaSrc: session.mediaSrc,
+        durationSeconds: previousDuration,
+        lastAnchorSeconds: previousAnchor,
+        maxObservedAnchor: session.maxObservedAnchor ?? previousAnchor,
+        sawPlayingOrProgress: session.sawPlayingOrProgress === true,
+        endedArmed: session.endedArmed === true,
+        effectiveStepSec
+      },
+      {
+        found: true,
+        currentTime: anchorSeconds,
+        durationSeconds,
+        paused: frame.paused === true,
+        ended: frame.ended === true,
+        seeking: isSeeking,
+        playbackRate: frame.playbackRate,
+        mediaKey: frameMediaKey,
+        videoId: frameVideoId,
+        canonicalUrl: frameUrl,
+        mediaSrc: frameMediaSrc,
+        identityConflict: rawIdentityConflict === true
+      },
+      isUserSeekSettle
+        ? {
+            kind: 'user_seek',
+            targetSeconds: anchorSeconds,
+            ...(sharedSeekIntent.kind === 'user_seek' ? { seq: sharedSeekIntent.seq } : {})
+          }
+        : { kind: 'none' }
+    );
+    if (boundary.boundary && boundary.kind === 'pending') {
+      // P1-02: quarantine conflicting or ambiguous src/duration-jump samples BEFORE
+      // mutating title, anchor, media identity, duration, or persisting cards/audio.
+      session.boundaryQuarantined = true;
+      session.boundaryQuarantineReason = boundary.reason;
+      if (session.audioQuarantined !== true) {
+        session.audioQuarantineEpoch = (session.audioQuarantineEpoch ?? 0) + 1;
+      }
+      session.audioQuarantined = true;
+      let quarantineMetaChanged = false;
+      if (rawIdentityConflict === true) {
+        if (session.mediaIdentityConflict !== true) {
+          session.mediaIdentityConflict = true;
+          quarantineMetaChanged = true;
+        }
+        if (session.mediaTitleVerified !== false) {
+          session.mediaTitleVerified = false;
+          quarantineMetaChanged = true;
+        }
+      }
+      ctx.log('video-distill-boundary-quarantined', {
+        taskId: session.taskId,
+        captureSessionId: session.captureSessionId,
+        reason: boundary.reason
+      });
+      return {
+        blocked: true,
+        metaChanged: quarantineMetaChanged,
+        boundaryReason: boundary.reason,
+        pending: true
+      };
+    }
+    if (isUserSeekSettle) {
+      session.pendingUserSeek = false;
+      if (sharedSeekIntent.kind === 'user_seek') {
+        tracker?.consume('frame', sharedSeekIntent.seq);
+      }
+    }
+    session.sawPlayingOrProgress = boundary.sawPlayingOrProgress;
+    session.endedArmed = boundary.armedTailGuard;
+    session.maxObservedAnchor = boundary.nextMaxObservedAnchor;
+    if (boundary.boundary && boundary.kind === 'confirmed') {
+      // Strictly evaluate boundary BEFORE updating title, mediaKey, or saving any frame!
+      session.acceptingFrames = false;
+      session.stopReason = session.stopReason ?? boundary.reason;
+      if (session.visualProbe) {
+        session.visualProbe.reprobePending = false;
+        session.visualProbe.reprobeBaseCardId = null;
+      }
+      if (boundary.reason === 'ended' || boundary.reason === 'near_eof') {
+        session.lastObservedPaused = true;
+        session.lastObservedEnded = true;
+        if (boundary.cutoffAnchorSeconds !== null) {
+          session.lastObservedAnchor = boundary.cutoffAnchorSeconds;
+        }
+        ctx.log('video-distill-boundary-detected', {
+          taskId: session.taskId,
+          captureSessionId: session.captureSessionId,
+          reason: boundary.reason,
+          cutoffAnchorSeconds: boundary.cutoffAnchorSeconds
+        });
+        return {
+          blocked: true,
+          metaChanged: false,
+          boundaryReason: boundary.reason,
+          cutoffAnchorSeconds: boundary.cutoffAnchorSeconds
+        };
+      }
+      if (boundary.reason === 'tail_rewind') {
+        session.awaitingMediaOwner = true;
+        session.lastObservedPaused = true;
+        ctx.log('video-distill-boundary-detected', {
+          taskId: session.taskId,
+          captureSessionId: session.captureSessionId,
+          reason: boundary.reason,
+          cutoffAnchorSeconds: boundary.cutoffAnchorSeconds
+        });
+        this.patchSessionTask(ctx, session, {
+          progressLabel: '检测到片尾回退/自动连播，已停止写入旧任务',
+          coverageNote: this.describeAutoCapture(session)
+        });
+        return {
+          blocked: true,
+          metaChanged: false,
+          boundaryReason: boundary.reason,
+          cutoffAnchorSeconds: boundary.cutoffAnchorSeconds
+        };
+      }
+      this.markPendingMediaSwitch(ctx, session, frame, 'media_key');
+      return {
+        blocked: true,
+        metaChanged: false,
+        boundaryReason: boundary.reason,
+        cutoffAnchorSeconds: boundary.cutoffAnchorSeconds
+      };
+    }
+
+    if (session.boundaryQuarantined) {
+      // Re-probe resolved back to the original bound identity with no conflict or pending jump.
+      session.boundaryQuarantined = false;
+      session.boundaryQuarantineReason = null;
+      session.audioQuarantined = false;
+      session.mediaIdentityConflict = false;
+      ctx.log('video-distill-boundary-recovered', {
+        taskId: session.taskId,
+        captureSessionId: session.captureSessionId
+      });
+    }
+
     session.lastObservedAnchor = anchorSeconds;
     session.lastObservedPaused = frame.paused === true || frame.ended === true;
     session.lastObservedEnded = frame.ended === true;
     let metaChanged = false;
 
     if (session.mediaKey && frameMediaKey && session.mediaKey !== frameMediaKey) {
-      const frameVideoId = nonEmpty(frame.videoId);
-      const frameMediaSrc = nonEmpty(frame.mediaSrc);
       const samePlatform = session.mediaKey.split(':')[0] === frameMediaKey.split(':')[0];
       const sameSource = !session.mediaSrc || !frameMediaSrc || session.mediaSrc === frameMediaSrc;
       const continuousLiveGrowth = Boolean(
@@ -3968,7 +5625,7 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         // Keep the session's original media key so renderer and task agree.
       } else {
         this.markPendingMediaSwitch(ctx, session, frame, 'media_key');
-        return { blocked: true, metaChanged: false };
+        return { blocked: true, metaChanged: false, boundaryReason: 'media_key_changed' };
       }
     }
     if (
@@ -3986,7 +5643,8 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         this.markPendingMediaSwitch(ctx, session, frame, 'duration_jump');
         return {
           blocked: true,
-          metaChanged: false
+          metaChanged: false,
+          boundaryReason: 'src_duration_jump'
         };
       }
     }
@@ -4007,17 +5665,17 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       session.mediaKey = frameMediaKey;
       const parts = frameMediaKey.split(':');
       if (parts[0] && !session.platform) session.platform = parts[0];
-      session.videoId = nonEmpty(frame.videoId) || session.videoId;
-      session.mediaSrc = nonEmpty(frame.mediaSrc) || session.mediaSrc;
+      session.videoId = frameVideoId || session.videoId;
+      session.mediaSrc = frameMediaSrc || session.mediaSrc;
       session.singleVideoUrl = nonEmpty(frame.singleVideoUrl) || session.singleVideoUrl;
       metaChanged = true;
     } else {
-      if (!session.videoId && nonEmpty(frame.videoId)) {
-        session.videoId = nonEmpty(frame.videoId);
+      if (!session.videoId && frameVideoId) {
+        session.videoId = frameVideoId;
         metaChanged = true;
       }
-      if (!session.mediaSrc && nonEmpty(frame.mediaSrc)) {
-        session.mediaSrc = nonEmpty(frame.mediaSrc);
+      if (!session.mediaSrc && frameMediaSrc) {
+        session.mediaSrc = frameMediaSrc;
         metaChanged = true;
       }
       if (!session.singleVideoUrl && nonEmpty(frame.singleVideoUrl)) {
@@ -4025,7 +5683,43 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         metaChanged = true;
       }
     }
-    const frameTitle = normalizeMediaTitle(frame.mediaTitle);
+    const rawTitleVerified = (frame as CapturedCourseFrame & { mediaTitleVerified?: unknown }).mediaTitleVerified;
+    const rawTitleOwnerId = (frame as CapturedCourseFrame & { mediaTitleOwnerId?: unknown }).mediaTitleOwnerId;
+    if (rawIdentityConflict === true) {
+      if (session.mediaIdentityConflict !== true) {
+        session.mediaIdentityConflict = true;
+        metaChanged = true;
+      }
+      if (session.mediaTitleVerified !== false) {
+        session.mediaTitleVerified = false;
+        metaChanged = true;
+      }
+    } else if (rawTitleVerified === false) {
+      if (session.mediaTitleVerified !== false) {
+        session.mediaTitleVerified = false;
+        metaChanged = true;
+      }
+      if (rawIdentityConflict === false && session.mediaIdentityConflict !== false) {
+        session.mediaIdentityConflict = false;
+        metaChanged = true;
+      }
+    } else if (rawTitleVerified === true) {
+      if (session.mediaTitleVerified !== true) {
+        session.mediaTitleVerified = true;
+        metaChanged = true;
+      }
+      if (rawIdentityConflict === false && session.mediaIdentityConflict !== false) {
+        session.mediaIdentityConflict = false;
+        metaChanged = true;
+      }
+      if (typeof rawTitleOwnerId === 'string' && rawTitleOwnerId.trim()) {
+        session.mediaTitleOwnerId = rawTitleOwnerId.trim();
+      }
+    }
+    const frameTitle =
+      rawTitleVerified === false || rawIdentityConflict === true
+        ? null
+        : normalizeMediaTitle(frame.mediaTitle);
     if (frameTitle && frameTitle !== session.mediaTitle) {
       session.mediaTitle = frameTitle;
       if (
@@ -4059,18 +5753,20 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     if (durationSeconds !== null) {
       session.observedDurationSeconds = durationSeconds;
       session.lastDurationSeconds = durationSeconds;
-      if (session.contentProfile) {
-        const nextCap = resolveEffectiveMaxFrames(session.contentProfile, durationSeconds);
-        if (nextCap !== session.effectiveMaxFrames) {
-          session.effectiveMaxFrames = nextCap;
-          metaChanged = true;
-        }
+      if (session.framePolicy.kind === 'bounded') {
+        session.effectiveMaxFrames = session.framePolicy.limit;
+      } else if (session.framePolicy.kind === 'unlimited') {
+        session.effectiveMaxFrames = 0;
       }
     }
     if (session.pendingMediaSwitch && !session.awaitingMediaOwner) {
       session.pendingMediaSwitch = null;
     }
-    return { blocked: false, metaChanged };
+    return {
+      blocked: false,
+      metaChanged,
+      ...(isUserSeekSettle ? { userSeekSettled: true } : {})
+    };
   }
 
   private describeAutoCaptureBase(session: AutoCaptureSession): string {
@@ -4100,17 +5796,25 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       const stats = session.framePool.pool.getStats();
       details.push(
         `画面优先池 ${stats.size}/${stats.capacity} 帧，已择优替换 ${session.replacedFrames} 帧${
-          session.contentProfile ? `（${session.contentProfile} 按时长自适应）` : ''
+          session.contentProfile ? `（${session.contentProfile} 显式上限）` : ''
         }`
+      );
+    } else if (session.framePolicy.kind === 'unlimited') {
+      details.push(
+        `不限帧数（max_frames=0，${session.contentProfile ?? 'default'}，未启用淘汰池）`
       );
     } else {
       details.push(
         `画面预算 ${session.effectiveMaxFrames} 帧${
-          session.contentProfile ? `（${session.contentProfile} 按时长自适应）` : ''
+          session.contentProfile ? `（${session.contentProfile}）` : ''
         }`
       );
     }
-    if (session.mediaTitle || session.mediaAuthor) {
+    if (
+      session.mediaTitleVerified !== false &&
+      session.mediaIdentityConflict !== true &&
+      (session.mediaTitle || session.mediaAuthor)
+    ) {
       details.push(
         `媒体 ${session.mediaTitle ?? '未识别标题'}${
           session.mediaAuthor ? ` · ${session.mediaAuthor}` : ''
@@ -4134,17 +5838,35 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     if (session.awaitingMediaOwner) {
       details.push('检测到同页面视频切换，已暂停抓帧等待封口（新视频画面未写入旧任务）');
     }
+    const rateClause = (() => {
+      if (!session.captureAudio || !this.ctx) return '';
+      try {
+        const rows = this.audioChunkStore(this.ctx)?.listAudioChunks(session.taskId) ?? [];
+        if (rows.length === 0) return '';
+        return buildPlaybackRateClause(
+          rows.map((row) => ({
+            playbackRate: row.playbackRate,
+            startSec: row.startSec,
+            endSec: row.endSec
+          }))
+        );
+      } catch {
+        return '';
+      }
+    })();
     const audioText = !session.captureAudio
       ? '未开启同步音频（captureAudio=false）'
       : session.asrMode === 'offline'
         ? `离线 ASR：已录制 ${session.pendingAudioChunks} 段音频（${session.audioSeconds.toFixed(
             1
-          )}s WAV）待离线提交 ASR${
+          )}s WAV${rateClause ? `；${rateClause}` : ''}）待离线提交 ASR${
             session.failedAudioChunks > 0
               ? `；转写失败 ${session.failedAudioChunks} 段（可再次提交离线 ASR 重试）`
               : ''
           }`
-        : `同步音频：已录制 ${session.audioSeconds.toFixed(1)}s（${session.audioChunks} 段 WAV），${asrProviderLabel(session.asrProvider)} ${session.transcribedSegments} 段${
+        : `同步音频：已录制 ${session.audioSeconds.toFixed(1)}s（${session.audioChunks} 段 WAV${
+            rateClause ? `；${rateClause}` : ''
+          }），${asrProviderLabel(session.asrProvider)} ${session.transcribedSegments} 段${
             session.failedAudioChunks > 0
               ? `；转写失败 ${session.failedAudioChunks} 段（可提交离线 ASR 重试）`
               : ''
@@ -4175,12 +5897,14 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       ? (() => {
           const stats = session.framePool!.pool.getStats();
           return `（优先池 ${stats.size}/${stats.capacity}${
-            session.contentProfile ? `，${session.contentProfile} 按时长自适应` : ''
+            session.contentProfile ? `，${session.contentProfile} 显式上限` : ''
           }）`;
         })()
-      : session.contentProfile
-        ? ` / 预算 ${session.effectiveMaxFrames} 帧`
-        : '';
+      : session.framePolicy.kind === 'unlimited'
+        ? '（不限帧）'
+        : session.contentProfile
+          ? ` / 预算 ${session.effectiveMaxFrames} 帧`
+          : '';
     const baseWithPool = `${base}${capSuffix}`;
     if (!session.captureAudio) return baseWithPool;
     if (session.asrMode === 'offline') {
@@ -4205,21 +5929,35 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
   }
 
   private scenePollMs(): number {
-    return this.options.scenePollMs ?? SCENE_POLL_INTERVAL_MS;
+    return this.options.scenePollMs ?? DEFAULT_VIDEO_TIME_STEP_MS;
   }
 
-  private pollIntervalMs(basePollMs: number, playbackRate: number): number {
+  private pollIntervalMs(
+    basePollMs: number,
+    playbackRate: number,
+    detectionMode?: WebDistillDetectionMode
+  ): number {
     const override = this.options.getPollIntervalMs;
     if (override) {
       const value = override(basePollMs, playbackRate);
       if (Number.isFinite(value) && value > 0) return Math.max(1, Math.round(value));
+    }
+    if (
+      this.options.scenePollMs === undefined &&
+      (detectionMode === 'scene' || detectionMode === 'hybrid')
+    ) {
+      return computeVideoTimePollMs(playbackRate, basePollMs);
     }
     return computeRateAwarePollMs(basePollMs, playbackRate);
   }
 
   /** The scheduling interval actually used for this session right now. */
   private currentPollMs(session: AutoCaptureSession, basePollMs: number): number {
-    return this.pollIntervalMs(basePollMs, Math.max(1, session.lastPlaybackRate || 1));
+    return this.pollIntervalMs(
+      basePollMs,
+      Math.max(1, session.lastPlaybackRate || 1),
+      session.detectionMode
+    );
   }
 
   private defaultIntervalSeconds(): number {
@@ -4241,13 +5979,15 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       failedAudioChunks: session.failedAudioChunks,
       audioChunkCount: session.audioChunkCount,
       frameLimitReached: session.frameLimitReached,
+      maxFrames: session.framePolicy.kind === 'bounded' ? session.framePolicy.limit : 0,
+      samplingStats: this.buildSamplingSummary(session),
       ...(session.framePool
         ? {
             poolActive: true,
             poolSize: session.framePool.pool.getStats().size,
             replacedFrames: session.replacedFrames
           }
-        : { poolActive: false }),
+        : { poolActive: false, replacedFrames: session.replacedFrames }),
       durationSeconds: session.observedDurationSeconds ?? session.lastDurationSeconds,
       ...(session.mediaKey ? { mediaKey: session.mediaKey } : {}),
       coverageNote: this.describeAutoCapture(session)
@@ -4352,12 +6092,37 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     return { features: extracted, gray, width, height };
   }
 
+  private createVisualProbeSession(session: AutoCaptureSession): VisualProbeState | null {
+    if (session.framePolicy.kind === 'none' || session.contentProfile === 'audio_only') return null;
+    return {
+      lastGray: null,
+      lastGrayWidth: 0,
+      lastGrayHeight: 0,
+      reprobePending: false,
+      reprobeDueAtMs: 0,
+      reprobeInFlight: false,
+      reprobeBaseCardId: null,
+      reprobeBaseAnchorSeconds: null,
+      reprobeBaseClarity: 0,
+      reprobeBaseEdges: 0,
+      lastRetainedClarity: 0
+    };
+  }
+
   private createFramePoolSession(
     session: AutoCaptureSession,
     durationMs: number | null
   ): FramePoolSessionState | null {
-    if (session.contentProfile === 'audio_only' || session.backfillTarget) return null;
-    const capacity = this.resolveSessionFrameCap(session).effective;
+    // Only explicit positive maxFrames (`bounded`) creates a priority eviction pool.
+    if (
+      session.framePolicy.kind !== 'bounded' ||
+      session.contentProfile === 'audio_only' ||
+      session.backfillTarget
+    ) {
+      return null;
+    }
+    const capacity = session.framePolicy.limit;
+    if (!(capacity > 0)) return null;
     return {
       pool: new BoundedFramePool({
         capacity,
@@ -4365,20 +6130,14 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         targetGapSeconds: 60,
         scorer: defaultFrameScorer
       }),
-      lastGray: null,
-      lastGrayWidth: 0,
-      lastGrayHeight: 0,
-      reprobePending: false,
-      reprobeDueAtMs: 0,
-      syncedDurationMs: durationMs,
-      lastRetainedClarity: 0
+      syncedDurationMs: durationMs
     };
   }
 
   /**
    * P1-09: push the first reliable (or changed) duration into the pool so its
-   * bucket geometry and gap stay aligned with the live lesson. Never deletes
-   * history; a shrink merely pauses net growth until replacements catch up.
+   * bucket geometry and gap stay aligned with the live lesson. Explicit bounded
+   * limits are preserved and never overwritten by legacy preset heuristics.
    */
   private syncFramePoolBudget(ctx: PluginKernelContext, session: AutoCaptureSession): void {
     const state = session.framePool;
@@ -4388,11 +6147,14 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       typeof observed === 'number' && Number.isFinite(observed) && observed > 0
         ? observed * 1000
         : null;
-    const capacity = session.backfillTarget
-      ? this.resolveSessionFrameCap(session).effective
-      : session.contentProfile
-        ? resolveEffectiveMaxFrames(session.contentProfile, observed)
-        : MAX_WEB_FRAMES;
+    const capacity =
+      session.framePolicy.kind === 'bounded'
+        ? session.framePolicy.limit
+        : session.backfillTarget
+          ? this.resolveSessionFrameCap(session).effective
+          : session.contentProfile
+            ? resolveEffectiveMaxFrames(session.contentProfile, observed)
+            : MAX_WEB_FRAMES;
     const durationChanged =
       state.syncedDurationMs !== durationMs &&
       (durationMs !== null || state.syncedDurationMs === null);
@@ -4415,18 +6177,31 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
 
   /**
    * P1-07: a single reschedulable timer that fires at whichever comes first —
-   * the ordinary poll boundary or the short-reprobe due time. The reprobe tick
-   * confirms a local structural gain once and can never schedule itself.
+   * the ordinary poll boundary or the animated-card settle reprobe due time.
    */
-  private scheduleShortReprobe(session: AutoCaptureSession, playbackRate?: number): void {
-    const state = session.framePool;
-    if (!state) return;
+  private scheduleShortReprobe(
+    session: AutoCaptureSession,
+    playbackRate?: number,
+    baseCard?: { cardId: string; anchorSeconds: number; clarity: number; edges: number }
+  ): void {
+    const probeState = session.visualProbe;
+    if (!probeState || session.stopped || session.finalized || session.acceptingFrames === false) {
+      return;
+    }
     const now = Date.now();
     const rate =
       typeof playbackRate === 'number' && Number.isFinite(playbackRate) ? playbackRate : 1;
-    state.reprobeDueAtMs = now + computeShortReprobeDelayMs(rate);
-    state.reprobePending = true;
-    this.armSessionCaptureTimer(session, session.pollMs ?? this.scenePollMs());
+    probeState.reprobeDueAtMs = now + computeSettleReprobeDelayMs(rate, 0.45);
+    probeState.reprobePending = true;
+    if (baseCard) {
+      probeState.reprobeBaseCardId = baseCard.cardId;
+      probeState.reprobeBaseAnchorSeconds = baseCard.anchorSeconds;
+      probeState.reprobeBaseClarity = baseCard.clarity;
+      probeState.reprobeBaseEdges = baseCard.edges;
+      probeState.reprobeBaseMediaKey = session.mediaKey;
+      probeState.reprobeBaseGeneration = session.generation;
+    }
+    this.armSessionCaptureTimer(session, session.pollMs ?? DEFAULT_VIDEO_TIME_STEP_MS);
   }
 
   /**
@@ -4434,20 +6209,24 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
    * and the earlier short-reprobe deadline (never two competing timers).
    */
   private armSessionCaptureTimer(session: AutoCaptureSession, pollMs: number): void {
-    if (session.stopped || session.finalized) return;
+    if (session.stopped || session.finalized || session.acceptingFrames === false) return;
     clearTimeout(session.timer);
     const ordinaryPollMs = Math.max(
       1,
-      this.pollIntervalMs(pollMs, Math.max(1, session.lastPlaybackRate || 1))
+      this.pollIntervalMs(
+        pollMs,
+        Math.max(1, session.lastPlaybackRate || 1),
+        session.detectionMode
+      )
     );
     let delay = ordinaryPollMs;
-    const state = session.framePool;
-    if (state?.reprobePending && state.reprobeDueAtMs > 0) {
-      delay = resolveReprobeTimerDelayMs(ordinaryPollMs, state.reprobeDueAtMs - Date.now());
+    const probeState = session.visualProbe;
+    if (probeState?.reprobePending && probeState.reprobeDueAtMs > 0) {
+      delay = resolveReprobeTimerDelayMs(ordinaryPollMs, probeState.reprobeDueAtMs - Date.now());
     }
-    if (session.contentProfile === 'audio_only') return;
+    if (session.contentProfile === 'audio_only' || session.framePolicy.kind === 'none') return;
     session.timer = setTimeout(() => {
-      if (session.stopped || session.finalized) return;
+      if (session.stopped || session.finalized || session.acceptingFrames === false) return;
       if (session.inFlight) {
         // A slow captureFrame is already running; re-arm instead of stacking.
         clearTimeout(session.timer);
@@ -4456,9 +6235,9 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         }, 50);
         return;
       }
-      const nowState = session.framePool;
-      if (nowState?.reprobePending && Date.now() >= nowState.reprobeDueAtMs - 2) {
-        nowState.reprobeInFlight = true;
+      const nowProbe = session.visualProbe;
+      if (nowProbe?.reprobePending && Date.now() >= nowProbe.reprobeDueAtMs - 2) {
+        nowProbe.reprobeInFlight = true;
       }
       void this.captureTick(session, pollMs).finally(() => {
         this.armSessionCaptureTimer(session, pollMs);
@@ -4840,7 +6619,9 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     ctx: PluginKernelContext,
     session: AutoCaptureSession,
     frame: CapturedCourseFrame,
-    note: string
+    note: string,
+    captureSourceOverride?: AutoVisualSource,
+    autoFrameMeta?: string
   ): string {
     const now = new Date();
     const cardId = this.nextCardId(session, now);
@@ -4866,7 +6647,9 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       height: size.height,
       png: frame.png,
       durationSeconds: frame.durationSeconds ?? null,
-      taskId: session.taskId
+      taskId: session.taskId,
+      ...(captureSourceOverride ? { captureSource: captureSourceOverride } : {}),
+      ...(autoFrameMeta ? { autoFrameMeta } : {})
     });
     session.cardIds.push(cardId);
     this.sessionCardIndex.set(session.taskId, session.cardIds);
@@ -4886,27 +6669,133 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     return cardId;
   }
 
+  private replaceCardInPlaceForSettle(
+    ctx: PluginKernelContext,
+    session: AutoCaptureSession,
+    victimCardId: string,
+    frame: CapturedCourseFrame,
+    features: { features: FrameFeatures; gray: Uint8Array | null; width: number; height: number },
+    note: string
+  ): string | null {
+    const store = ctx.store as typeof ctx.store & {
+      replaceAutoVisual?: (
+        input: { newCard: SaveCardInput; autoFrameMeta: string },
+        victimId: string,
+        options?: {
+          guard?: (input: {
+            taskId: string;
+            victimCardId: string;
+            victimCard: CardRecord;
+          }) => boolean;
+          repairTaskCardIds?: (taskId: string, cardIds: string[]) => void;
+        }
+      ) => { ok: boolean; newCard?: CardRecord };
+    };
+    if (typeof store.replaceAutoVisual !== 'function') return null;
+    if (!this.victimPassesStoreGuards(ctx, session, victimCardId)) return null;
+    const now = new Date();
+    const newCardId = this.nextCardId(session, now);
+    const size = readPngSize(frame.png) ?? { width: 0, height: 0 };
+    const anchorSeconds = Math.max(0, Math.floor(Number(frame.anchorSeconds) || 0));
+    const anchorMs = Math.max(0, Number(frame.anchorSeconds) || 0) * 1000;
+    const score = defaultFrameScorer(features.features);
+    const serialized = serializeAutoFrameMeta({
+      v: 1,
+      anchorMs,
+      score,
+      features: features.features,
+      isStart: false
+    });
+    const saveInput: SaveCardInput = {
+      id: newCardId,
+      day: session.day,
+      created: formatLocalIso(now),
+      source: 'webview',
+      track: 'distill',
+      course:
+        normalizeMediaTitle(session.mediaTitle) ||
+        normalizeMediaTitle(frame.mediaTitle) ||
+        session.course,
+      courseUrl: session.url,
+      anchorSeconds,
+      audio: null,
+      captions: [],
+      transcript: [],
+      note,
+      width: size.width,
+      height: size.height,
+      png: frame.png,
+      durationSeconds: frame.durationSeconds ?? null,
+      taskId: session.taskId,
+      captureSource: AUTO_VISUAL_SAMPLE
+    };
+    const result = store.replaceAutoVisual(
+      { newCard: saveInput, autoFrameMeta: serialized },
+      victimCardId,
+      {
+        guard: ({ victimCardId: id }) => {
+          try {
+            return (this.options.getActiveCardNoteRefs?.(id) ?? []).length === 0;
+          } catch {
+            return false;
+          }
+        },
+        repairTaskCardIds: (taskId, cardIds) => {
+          try {
+            ctx.tasks.updateTask({ id: taskId, cardIds });
+          } catch {
+            // SQLite card_ids_json remains authoritative.
+          }
+        }
+      }
+    );
+    if (!result.ok) return null;
+    const victimIdx = session.cardIds.indexOf(victimCardId);
+    if (victimIdx >= 0) {
+      session.cardIds.splice(victimIdx, 1, newCardId);
+      if (victimIdx < session.captureAnchors.length) {
+        session.captureAnchors.splice(victimIdx, 1, anchorSeconds);
+      }
+    } else {
+      session.cardIds.push(newCardId);
+      session.captureAnchors.push(anchorSeconds);
+    }
+    this.sessionCardIndex.set(session.taskId, [...session.cardIds]);
+    if (session.framePool) {
+      const candidate = {
+        cardId: newCardId,
+        anchorMs,
+        features: features.features,
+        score,
+        captureSource: AUTO_VISUAL_SAMPLE,
+        isStart: false
+      };
+      session.framePool.pool.removeById(victimCardId);
+      session.framePool.pool.commitAdd(candidate);
+    }
+    session.lastCaptureAt = now.toISOString();
+    session.lastFrame = frame;
+    if (frame.captureSource) session.lastCaptureSource = frame.captureSource;
+    return newCardId;
+  }
+
   private captureIntervalCard(
     ctx: PluginKernelContext,
     session: AutoCaptureSession,
     frame: CapturedCourseFrame
   ): void {
     if (session.framePool) {
-      // P1-08: interval mode must go through the bounded pool evaluate/commit
-      // path instead of saving every sampled PNG directly (bypassing cap).
-      const cap = this.resolveSessionFrameCap(session);
-      if (cap.usedFrames >= cap.totalCap) {
-        this.markFrameLimitReached(ctx, session, cap.totalCap);
-        return;
-      }
-      const previousGrayValid = Boolean(session.framePool.lastGray);
+      // Explicit bounded pool: always evaluate even when full so higher-value
+      // candidates can replace redundant victims instead of returning early.
+      const probeState = session.visualProbe;
+      const previousGrayValid = Boolean(probeState?.lastGray);
       const features = this.candidateFeatures(
         session,
         frame,
         null,
-        previousGrayValid ? (session.framePool.lastGray ?? null) : null,
-        session.framePool.lastGrayWidth,
-        session.framePool.lastGrayHeight
+        previousGrayValid ? (probeState?.lastGray ?? null) : null,
+        probeState?.lastGrayWidth ?? 0,
+        probeState?.lastGrayHeight ?? 0
       );
       if (!features.gray) {
         // Undecodable PNG: never let it into the pool / DB.
@@ -4932,10 +6821,12 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         session.poolProbeSkips += 1;
         return;
       }
-      session.framePool.lastGray = features.gray;
-      session.framePool.lastGrayWidth = features.width;
-      session.framePool.lastGrayHeight = features.height;
-      session.framePool.lastRetainedClarity = features.features.clarity;
+      if (probeState) {
+        probeState.lastGray = features.gray;
+        probeState.lastGrayWidth = features.width;
+        probeState.lastGrayHeight = features.height;
+        probeState.lastRetainedClarity = features.features.clarity;
+      }
       session.lastDigest = digest;
       session.lastSignature = signature;
       session.lastCaptureAnchor = Math.max(0, Number(frame.anchorSeconds) || 0);
@@ -4970,7 +6861,8 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       ctx,
       session,
       frame,
-      `Web 自动截屏（每 ${session.intervalSeconds}s 采样，画面变化时新增）`
+      `Web 自动截屏（每 ${session.intervalSeconds}s 采样，画面变化时新增）`,
+      this.autoVisualSourceFor(session, 'interval')
     );
     session.lastDigest = digest;
     session.lastSignature = signature;
@@ -4980,26 +6872,51 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     this.patchSessionTask(ctx, session, this.captureProgressPatch(session));
   }
 
+  private isSessionWriteBlocked(session: AutoCaptureSession): boolean {
+    return (
+      session.stopped === true ||
+      session.finalized === true ||
+      session.acceptingFrames === false ||
+      session.writesFrozen === true
+    );
+  }
+
   private async captureTick(
     session: AutoCaptureSession,
-    pollMs = this.scenePollMs()
+    pollMs = DEFAULT_VIDEO_TIME_STEP_MS
   ): Promise<void> {
     const ctx = this.ctx;
-    if (!ctx || session.stopped || session.inFlight) return;
-    const reprobeTick = session.framePool?.reprobeInFlight === true;
-    if (session.framePool && reprobeTick) {
-      session.framePool.reprobeInFlight = false;
-      session.framePool.reprobePending = false;
+    if (!ctx || session.stopped || session.inFlight || session.acceptingFrames === false) return;
+    const probeState = session.visualProbe;
+    const reprobeTick = probeState?.reprobeInFlight === true;
+    const reprobeBaseCardId = reprobeTick ? (probeState?.reprobeBaseCardId ?? null) : null;
+    const reprobeBaseAnchorSeconds = reprobeTick
+      ? (probeState?.reprobeBaseAnchorSeconds ?? null)
+      : null;
+    const reprobeBaseClarity = reprobeTick ? (probeState?.reprobeBaseClarity ?? 0) : 0;
+    const reprobeBaseEdges = reprobeTick ? (probeState?.reprobeBaseEdges ?? 0) : 0;
+    const reprobeBaseMediaKey = reprobeTick ? (probeState?.reprobeBaseMediaKey ?? null) : null;
+    const reprobeBaseGeneration = reprobeTick ? (probeState?.reprobeBaseGeneration ?? null) : null;
+    if (probeState && reprobeTick) {
+      probeState.reprobeInFlight = false;
+      probeState.reprobePending = false;
+      probeState.reprobeBaseCardId = null;
+      probeState.reprobeBaseAnchorSeconds = null;
+      probeState.reprobeBaseMediaKey = null;
+      probeState.reprobeBaseGeneration = null;
     }
     // Astra #06 P1-11: audio-only capture/backfill sessions must never call
     // captureFrame or emit a screenshot tick.
-    if (session.contentProfile === 'audio_only') return;
+    if (session.contentProfile === 'audio_only' || session.framePolicy.kind === 'none') return;
     if (session.suspendedForLessonSwitch || session.awaitingMediaOwner) return;
     const liveTask = ctx.tasks.getTask(session.taskId);
     if (!liveTask || liveTask.status === 'cancelled') {
       session.stopped = true;
       clearTimeout(session.timer);
       if (this.session === session) this.session = null;
+      if (this.backgroundSessions.get(session.captureSessionId) === session) {
+        this.backgroundSessions.delete(session.captureSessionId);
+      }
       return;
     }
     const capBefore = this.resolveSessionFrameCap(session);
@@ -5013,7 +6930,11 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     session.inFlight = true;
     try {
       const frame = await session.captureFrame();
-      if (session.stopped || !ctx) return;
+      // P1-06: re-check acceptingFrames and writesFrozen AFTER async captureFrame()
+      // returns so an in-flight frame can never write a card past a freeze barrier.
+      if (this.isSessionWriteBlocked(session) || !ctx) {
+        return;
+      }
       // P1-11: an HTTP delete may land while captureFrame() is in flight.
       // Re-check the task row before any observation/persist path can create
       // an orphaned card for a deleted task.
@@ -5026,7 +6947,7 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       }
       if (typeof frame?.playbackRate === 'number' && Number.isFinite(frame.playbackRate)) {
         const normalizedRate = Math.max(1, frame.playbackRate);
-        if (normalizedRate !== session.lastPlaybackRate) {
+        if (Math.abs(normalizedRate - session.lastPlaybackRate) >= 0.01) {
           session.lastPlaybackRate = normalizedRate;
           this.armSessionCaptureTimer(session, pollMs);
         }
@@ -5051,6 +6972,21 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       if (session.url && typeof frame.url === 'string' && frame.url.trim()) {
         const frameCanonical = canonicalizeLessonUrl(frame.url.trim()) || frame.url.trim();
         if (frameCanonical && !isSameLessonUrl(frameCanonical, session.url)) {
+          if (session.isBackground) {
+            session.awaitingLessonOwner = true;
+            session.pendingLessonUrl = frameCanonical;
+            session.suspendedForLessonSwitch = true;
+            session.audioClosed = true;
+            session.receptionClosed = true;
+            this.notifyReception(session);
+            ctx.log('video-distill-bg-identity-mismatch', {
+              taskId: session.taskId,
+              reason: 'lesson_url_switch',
+              fromUrl: session.url,
+              toUrl: frameCanonical
+            });
+            return;
+          }
           if (!session.awaitingLessonOwner) {
             session.awaitingLessonOwner = true;
             session.pendingLessonUrl = frameCanonical;
@@ -5067,6 +7003,7 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
           return;
         }
         if (session.awaitingLessonOwner) {
+          if (session.isBackground) return;
           session.awaitingLessonOwner = false;
           session.pendingLessonUrl = null;
           this.patchSessionTask(ctx, session, this.captureProgressPatch(session));
@@ -5074,7 +7011,78 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       }
 
       const observed = this.observeFrameMedia(ctx, session, frame);
-      if (observed.blocked) return;
+      if (observed.blocked) {
+        if (observed.pending === true) {
+          // P1-02: quarantined conflicting/pending probe; keep reception reversible.
+          return;
+        }
+        const isEofBoundary =
+          observed.boundaryReason === 'ended' || observed.boundaryReason === 'near_eof';
+        const isRewindBoundary = observed.boundaryReason === 'tail_rewind';
+        if (isEofBoundary || isRewindBoundary) {
+          // P1-05: stop new frame sampling synchronously, while keeping a bounded
+          // tail reception window open for this generation's final audio chunk.
+          session.acceptingFrames = false;
+          clearTimeout(session.timer);
+          if (!session.captureAudio) {
+            session.audioClosed = true;
+            session.receptionClosed = true;
+            this.notifyReception(session);
+          } else if (
+            !session.finalChunkReceived &&
+            !session.audioClosed &&
+            !session.receptionClosed
+          ) {
+            const tailWindowMs = Math.max(
+              FINAL_CHUNK_GRACE_MS,
+              this.options.windowCloseDrainTimeoutMs ?? 4_500,
+              10_000
+            );
+            session.tailWindowOpen = true;
+            session.tailWindowDeadlineAt = Date.now() + tailWindowMs;
+          }
+          if (session.preSample) {
+            this.triggerPreSampleBoundary(
+              session,
+              observed.boundaryReason ?? 'ended',
+              observed.cutoffAnchorSeconds ?? null
+            );
+            return;
+          }
+          if (session.isBackground) {
+            ctx.log('video-distill-bg-identity-mismatch', {
+              taskId: session.taskId,
+              reason: observed.boundaryReason ?? 'ended'
+            });
+          } else if (this.options.onConfirmedBoundary) {
+            // P1-04: deliver confirmed boundary to unified foreground finalizer.
+            this.options.onConfirmedBoundary({
+              taskId: session.taskId,
+              captureSessionId: session.captureSessionId,
+              reason: observed.boundaryReason ?? 'ended',
+              isBackground: false,
+              cutoffAnchorSeconds: observed.cutoffAnchorSeconds ?? null
+            });
+          } else {
+            void this.stopWebDistill({
+              expectedTaskId: session.taskId,
+              expectedCaptureSessionId: session.captureSessionId,
+              stopReason: observed.boundaryReason ?? 'ended'
+            });
+          }
+          return;
+        }
+        if (session.isBackground) {
+          session.audioClosed = true;
+          session.receptionClosed = true;
+          this.notifyReception(session);
+          ctx.log('video-distill-bg-identity-mismatch', {
+            taskId: session.taskId,
+            reason: observed.boundaryReason ?? 'media_switch'
+          });
+        }
+        return;
+      }
       if (observed.metaChanged) {
         this.patchSessionTask(ctx, session, {
           ...(session.mediaKey ? { mediaKey: session.mediaKey } : {}),
@@ -5086,7 +7094,26 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         });
       }
       this.syncFramePoolBudget(ctx, session);
+      if (session.preSample) {
+        if (this.isSessionWriteBlocked(session)) {
+          return;
+        }
+        if (session.lastObservedEnded || frame.ended === true) {
+          this.triggerPreSampleBoundary(
+            session,
+            'ended',
+            Math.max(0, Number(frame.anchorSeconds) || session.preSampleCapturedSeconds || 0)
+          );
+          return;
+        }
+        if (session.lastObservedPaused) return;
+        this.collectPreSampleFrame(ctx, session, frame);
+        return;
+      }
       if (session.lastObservedPaused || session.lastObservedEnded) {
+        return;
+      }
+      if (this.isSessionWriteBlocked(session)) {
         return;
       }
 
@@ -5113,6 +7140,7 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       const anchorSeconds = Math.max(0, Number(frame.anchorSeconds) || 0);
       const observedDuration = session.observedDurationSeconds ?? session.lastDurationSeconds;
       const profile = session.contentProfile;
+      const isUnlimited = session.framePolicy.kind === 'unlimited' && !session.backfillTarget;
       // P1-09: a first reliable / changed duration must reach the pool BEFORE
       // the frame is evaluated, so the capacity K and time buckets stay true.
       this.syncFramePoolBudget(ctx, session);
@@ -5124,7 +7152,7 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         ? resolveDistillPresetParams(profile, { durationSeconds: observedDuration })
         : null;
       const allowance =
-        profile && observedDuration !== null && !session.backfillTarget
+        !isUnlimited && profile && observedDuration !== null && !session.backfillTarget
           ? resolveFrameBudgetAllowance({
               effectiveMaxFrames: capAfter.effective,
               capturedFrames: capAfter.usedFrames,
@@ -5133,15 +7161,21 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
             })
           : null;
       const poolActive = session.framePool !== null;
-    const poolFull = session.framePool?.pool.isFull === true;
-      // P1-08: interval mode without a pool keeps the historical hard budget;
-      // when a pool exists, interval frames never bypass it (handled below).
-      if (!poolActive && allowance && allowance.exhausted && !allowance.inTail) {
+      const poolFull = session.framePool?.pool.isFull === true;
+      // P1-08: interval mode without a pool keeps the historical hard budget only when bounded;
+      // unlimited mode never blocks on frame allowance or 120s sliding windows.
+      if (!isUnlimited && !poolActive && allowance && allowance.exhausted && !allowance.inTail) {
         session.lastCheckedAnchor = anchorSeconds;
         return;
       }
 
-      if (!poolActive && profile && observedDuration !== null && !session.backfillTarget) {
+      if (
+        !isUnlimited &&
+        !poolActive &&
+        profile &&
+        observedDuration !== null &&
+        !session.backfillTarget
+      ) {
         const windowLimit = resolveSlidingWindowFrameLimit(capAfter.effective, observedDuration);
         if (
           windowLimit > 0 &&
@@ -5154,7 +7188,8 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       }
 
       if (session.detectionMode === 'interval') {
-        if (profile && observedDuration !== null && session.lastCaptureAnchor !== null) {
+        if (frame.seeking === true) return;
+        if (!isUnlimited && profile && observedDuration !== null && session.lastCaptureAnchor !== null) {
           const dynamicInterval = resolveDynamicCooldown({
             presetCooldownSeconds: session.intervalSeconds,
             remainingDurationSeconds: Math.max(0, observedDuration - anchorSeconds),
@@ -5164,6 +7199,24 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
             )
           });
           if (anchorSeconds - session.lastCaptureAnchor < dynamicInterval) {
+            session.lastCheckedAnchor = anchorSeconds;
+            return;
+          }
+        } else if (isUnlimited && session.lastCaptureAnchor !== null) {
+          if (observed.userSeekSettled === true) {
+            // P2-01: explicit user seek resets the interval timing baseline so an
+            // uncovered backward region samples immediately instead of stalling.
+            session.lastCaptureAnchor = null;
+          } else if (anchorSeconds < session.lastCaptureAnchor) {
+            const alreadyCovered = session.captureAnchors.some(
+              (a) => Math.abs(a - anchorSeconds) < session.intervalSeconds * 0.8
+            );
+            if (alreadyCovered) {
+              session.lastCheckedAnchor = anchorSeconds;
+              return;
+            }
+            session.lastCaptureAnchor = null;
+          } else if (anchorSeconds - session.lastCaptureAnchor < session.intervalSeconds) {
             session.lastCheckedAnchor = anchorSeconds;
             return;
           }
@@ -5196,7 +7249,8 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
           ctx,
           session,
           frame,
-          `Web 自动蒸馏 · 画面变化（${captureSourceLabel(frame.captureSource)}）`
+          `Web 自动蒸馏 · 画面变化（${captureSourceLabel(frame.captureSource)}）`,
+          this.autoVisualSourceFor(session, 'scene_jump')
         );
         session.lastDigest = digest;
         session.lastCheckedAnchor = anchorSeconds;
@@ -5208,18 +7262,26 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
 
       let dynamicCooldownSeconds: number | undefined;
       if (profile) {
-        const remainingBudget = poolActive
-          ? Math.max(1, capAfter.effective)
-          : Math.max(1, allowance?.remainingBudgetFrames ?? remainingBudgetForCount);
-        const remainingDuration =
-          observedDuration !== null ? Math.max(0, observedDuration - anchorSeconds) : null;
-        dynamicCooldownSeconds = resolvePoolAwareCooldown({
-          poolFull,
-          presetCooldownSeconds: preset?.cooldownSeconds ?? 2.5,
-          remainingDurationSeconds: remainingDuration,
-          remainingBudgetFrames: remainingBudget,
-          lowMotionStreak: session.lowMotionStreak
-        });
+        if (isUnlimited) {
+          // Unlimited mode never stretches cooldown by remaining frame budget and
+          // caps talking_head's legacy 15s cooldown so rapid data cards survive.
+          const baseCooldown = preset?.cooldownSeconds ?? 2.5;
+          dynamicCooldownSeconds =
+            profile === 'talking_head' ? Math.min(baseCooldown, 2.0) : baseCooldown;
+        } else {
+          const remainingBudget = poolActive
+            ? Math.max(1, capAfter.effective)
+            : Math.max(1, allowance?.remainingBudgetFrames ?? remainingBudgetForCount);
+          const remainingDuration =
+            observedDuration !== null ? Math.max(0, observedDuration - anchorSeconds) : null;
+          dynamicCooldownSeconds = resolvePoolAwareCooldown({
+            poolFull,
+            presetCooldownSeconds: preset?.cooldownSeconds ?? 2.5,
+            remainingDurationSeconds: remainingDuration,
+            remainingBudgetFrames: remainingBudget,
+            lowMotionStreak: session.lowMotionStreak
+          });
+        }
       }
 
       const wallNowMs = Date.now();
@@ -5248,7 +7310,9 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         seeking: frame.seeking,
         readyState: frame.readyState,
         capturedFrames: session.capturedTimeline,
-        rowChangeSummary: session.rowChangeMemory.summary
+        rowChangeSummary: session.rowChangeMemory.summary,
+        unlimitedFrames: isUnlimited,
+        rescueSmallCard: isUnlimited
       });
       const nextRowMemory =
         session.lastVisual !== null
@@ -5257,24 +7321,15 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
             })
           : session.rowChangeMemory;
       session.rowChangeMemory = nextRowMemory;
-      const previousGrayValid = Boolean(session.framePool?.lastGray);
+      const previousGrayValid = Boolean(probeState?.lastGray);
       const features = this.candidateFeatures(
         session,
         frame,
         null,
-        previousGrayValid ? (session.framePool?.lastGray ?? null) : null,
-        session.framePool?.lastGrayWidth ?? 0,
-        session.framePool?.lastGrayHeight ?? 0
+        previousGrayValid ? (probeState?.lastGray ?? null) : null,
+        probeState?.lastGrayWidth ?? 0,
+        probeState?.lastGrayHeight ?? 0
       );
-      if (
-        session.framePool &&
-        !reprobeTick &&
-        (features.features.gain > 0 ||
-          decision.reason === 'scene_jump' ||
-          decision.reason === 'seek_backward')
-      ) {
-        this.scheduleShortReprobe(session, frame.playbackRate);
-      }
       if (decision.reason === 'seeking_settle_skip') return;
       if (decision.reason === 'revisit_skip') {
         session.revisitSkips += 1;
@@ -5284,22 +7339,90 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         return;
       }
       session.lastCheckedAnchor = anchorSeconds;
+
+      // Animated text-card settle reprobe: replace the half-animated card
+      // in-place ONLY for the same generation, same media, no seek, and inside
+      // a small forward window from the base card anchor (P2-02).
+      const effectiveStepSec = Math.max(
+        1.5,
+        2 * (pollMs / 1000) * (hasPlaybackRate ? Math.max(1, frame.playbackRate!) : Math.max(1, session.lastPlaybackRate || 1))
+      );
+      const anchorDelta =
+        reprobeBaseAnchorSeconds !== null ? anchorSeconds - reprobeBaseAnchorSeconds : Number.NaN;
+      const reprobeEligible =
+        reprobeTick &&
+        reprobeBaseCardId !== null &&
+        reprobeBaseGeneration === session.generation &&
+        (!reprobeBaseMediaKey || session.mediaKey === reprobeBaseMediaKey) &&
+        frame.seeking !== true &&
+        observed.userSeekSettled !== true &&
+        decision.reason !== 'seek_backward' &&
+        decision.reason !== 'seek_forward' &&
+        decision.reason !== 'seek_jump' &&
+        Number.isFinite(anchorDelta) &&
+        anchorDelta >= 0 &&
+        anchorDelta <= effectiveStepSec;
+      if (
+        reprobeEligible &&
+        reprobeBaseCardId &&
+        (features.features.edges > reprobeBaseEdges + 0.005 ||
+          features.features.clarity > reprobeBaseClarity + 0.03) &&
+        session.lastVisual !== null
+      ) {
+        const settleDiff = compareVisualSignatures(session.lastVisual, signature, {
+          subtitleMaskEnabled: session.contentProfile !== 'code_demo',
+          centerMaskEnabled: false
+        });
+        const sameCardSettling =
+          settleDiff.weightedMad < 40 && settleDiff.dHashDistance <= 22;
+        if (sameCardSettling) {
+          const replacedId = this.replaceCardInPlaceForSettle(
+            ctx,
+            session,
+            reprobeBaseCardId,
+            frame,
+            features,
+            this.describeSceneNote('scene_jump', frame.captureSource, settleDiff)
+          );
+          if (replacedId) {
+            session.lastVisual = signature;
+            session.lastCaptureAnchor = anchorSeconds;
+            session.capturedTimeline = session.capturedTimeline.filter(
+              (entry) => entry.cardId !== reprobeBaseCardId
+            );
+            session.capturedTimeline.push({ anchorSeconds, signature, cardId: replacedId });
+            if (probeState) {
+              probeState.lastGray = features.gray;
+              probeState.lastGrayWidth = features.width;
+              probeState.lastGrayHeight = features.height;
+              probeState.lastRetainedClarity = features.features.clarity;
+            }
+            ctx.events.emit('cards:changed', { day: session.day });
+            this.patchSessionTask(ctx, session, this.captureProgressPatch(session));
+            return;
+          }
+        }
+      }
+
       // P1-07: the one-shot short reprobe can confirm a local edge gain and
       // bypass cooldown/duplicate skips. It never triggers another reprobe.
       const clarityImproved =
-        session.framePool !== null &&
-        features.features.clarity >
-          (session.framePool.lastRetainedClarity ?? 0) + 0.05;
+        probeState !== null &&
+        features.features.clarity > (probeState.lastRetainedClarity ?? 0) + 0.05;
       const confirmedReprobe =
         reprobeTick &&
         decision.action === 'skip' &&
         (decision.reason === 'cooldown_skip' || decision.reason === 'duplicate_skip') &&
         (features.features.gain > 0 || clarityImproved);
       if (decision.action === 'skip' && !confirmedReprobe) {
+        if (probeState && !reprobeTick && features.features.gain > 0) {
+          this.scheduleShortReprobe(session, frame.playbackRate);
+        }
         if (decision.reason === 'duplicate_skip') session.skippedDuplicates += 1;
         return;
       }
 
+      let savedCardId: string | undefined;
       const pooled = session.framePool
         ? this.commitPooledVisual(
             ctx,
@@ -5310,13 +7433,20 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
           )
         : { committed: true, accepted: true };
       if (!session.framePool) {
-        this.saveCapturedVisualAndUpdateSession(
+        const source = this.autoVisualSourceFor(
+          session,
+          confirmedReprobe ? 'scene_jump' : decision.reason
+        );
+        savedCardId = this.saveCapturedVisualAndUpdateSession(
           ctx,
           session,
           frame,
-          decision.reason,
-          decision.metrics
+          confirmedReprobe ? 'scene_jump' : decision.reason,
+          decision.metrics,
+          source
         );
+      } else {
+        savedCardId = pooled.cardId;
       }
       if (pooled.accepted) {
         session.lastVisual = signature;
@@ -5334,13 +7464,29 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         session.capturedTimeline.push({
           anchorSeconds,
           signature,
-          ...(pooled.cardId ? { cardId: pooled.cardId } : {})
+          ...(savedCardId ? { cardId: savedCardId } : {})
         });
-        if (session.framePool) {
-          session.framePool.lastGray = features.gray;
-          session.framePool.lastGrayWidth = features.width;
-          session.framePool.lastGrayHeight = features.height;
-          session.framePool.lastRetainedClarity = features.features.clarity;
+        if (probeState) {
+          probeState.lastGray = features.gray;
+          probeState.lastGrayWidth = features.width;
+          probeState.lastGrayHeight = features.height;
+          probeState.lastRetainedClarity = features.features.clarity;
+        }
+        if (
+          probeState &&
+          !reprobeTick &&
+          savedCardId &&
+          !session.backfillTarget &&
+          (features.features.gain > 0 ||
+            decision.reason === 'scene_jump' ||
+            decision.reason === 'seek_backward')
+        ) {
+          this.scheduleShortReprobe(session, frame.playbackRate, {
+            cardId: savedCardId,
+            anchorSeconds,
+            clarity: features.features.clarity,
+            edges: features.features.edges
+          });
         }
       }
       if (decision.metrics) {
@@ -5390,15 +7536,16 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     session: AutoCaptureSession,
     frame: CapturedCourseFrame,
     reason: FrameJumpReason,
-    metrics: FrameJumpMetrics | null
-  ): boolean {
-    this.saveCapturedCard(
+    metrics: FrameJumpMetrics | null,
+    captureSourceOverride?: AutoVisualSource
+  ): string {
+    return this.saveCapturedCard(
       ctx,
       session,
       frame,
-      this.describeSceneNote(reason, frame.captureSource, metrics)
+      this.describeSceneNote(reason, frame.captureSource, metrics),
+      captureSourceOverride
     );
-    return true;
   }
 
   async startWebDistill(
@@ -5485,6 +7632,23 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
           rawSensitivity === 'low' || rawSensitivity === 'medium' || rawSensitivity === 'high'
             ? rawSensitivity
             : undefined;
+        if (profile === 'audio_only' && input.captureAudio === false) {
+          return { ok: false, error: 'audio_only 纯音频模式与 captureAudio=false 冲突' };
+        }
+        let framePolicy: FramePolicy;
+        try {
+          framePolicy = resolveFramePolicy({
+            contentProfile: profile,
+            maxFrames:
+              input.maxFrames !== undefined
+                ? input.maxFrames
+                : profile === 'audio_only'
+                  ? 0
+                  : this.resolveDefaultMaxFrames()
+          });
+        } catch (error) {
+          return { ok: false, error: errorMessage(error) };
+        }
         const captureAudio = effectiveCaptureAudio(profile, input.captureAudio);
         const rawAsrMode: unknown = input.asrMode;
         if (
@@ -5511,19 +7675,38 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
           mediaKey: requestedMediaKey,
           videoId: nonEmpty(input.videoId) || null
         });
+        const continueFromPreSampleId = nonEmpty(input.continueFromPreSampleTaskId);
         if (this.session && !this.session.stopped) {
           const activeIdentity = normalizeDistillVideoIdentity({
             url: this.session.url,
             mediaKey: this.session.mediaKey,
             videoId: this.session.videoId
           });
+          // Astra Final P1-3: when continuing a specific pre-sample task,
+          // NEVER reuse a different active task U even if it shares the same URL/identity.
           if (isSameDistillVideoIdentity(activeIdentity, requestedIdentity)) {
             const existing = ctx.tasks.getTask(this.session.taskId);
-            if (existing && existing.status !== 'cancelled') {
+            if (
+              existing &&
+              existing.status !== 'cancelled' &&
+              (!continueFromPreSampleId || existing.id === continueFromPreSampleId)
+            ) {
               return { ok: true, task: existing };
             }
           }
-          await this.stopWebDistill();
+          if (input.disallowReplaceActiveSession) {
+            return {
+              ok: false,
+              error: continueFromPreSampleId
+                ? '前台内置浏览器正在采集另一个活跃任务，拒绝复用其他任务以继续当前预采样任务'
+                : '前台内置浏览器正在采集另一节课程，拒绝覆盖现有会话'
+            };
+          }
+          await this.stopWebDistill({
+            expectedTaskId: this.session.taskId,
+            expectedCaptureSessionId: this.session.captureSessionId,
+            stopReason: 'replaced'
+          });
         }
         const requestedIntervalSeconds = normalizeIntervalSeconds(
           input.intervalSeconds,
@@ -5559,11 +7742,13 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
           autoFinalizeOnLessonSwitch = true;
         }
         const pollMs =
-          preset && !input.contentUseAdvanced && detectionMode !== 'interval'
-            ? preset.intervalSeconds * 1000
-            : detectionMode === 'interval'
-              ? intervalSeconds * 1000
-              : this.scenePollMs();
+          detectionMode === 'interval'
+            ? intervalSeconds * 1000
+            : (this.options.scenePollMs ?? DEFAULT_VIDEO_TIME_STEP_MS);
+        const initialPlaybackRate =
+          typeof input.playbackRate === 'number' && Number.isFinite(input.playbackRate)
+            ? Math.max(1, input.playbackRate)
+            : 1;
         const explicitTitle = nonEmpty(input.title);
         const mediaTitle = normalizeMediaTitle(input.mediaTitle);
         const rawCourse = nonEmpty(input.course);
@@ -5597,10 +7782,25 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
             : detectionMode === 'hybrid'
               ? `等待第一帧（场景跳变 + ${preset?.maxHeartbeatSeconds ?? this.options.maxHeartbeatSeconds ?? 45}s 心跳保底，轮询 ${pollMs}ms）`
               : `等待第一帧（场景跳变检测，轮询 ${pollMs}ms）`;
-        const resumable = this.findResumableWebAutoTask(ctx, {
-          identity: requestedIdentity,
-          resumeTaskId: nonEmpty(input.resumeTaskId)
-        });
+        const preSample = input.preSample === true && !continueFromPreSampleId;
+        const preSampleWindow = preSample ? resolvePreSampleWindow(initialDuration) : null;
+        const initialPreSampleState: TaskPreviewState | null = preSample && preSampleWindow
+          ? {
+              phase: 'sampling',
+              targetSeconds: preSampleWindow.targetSeconds,
+              sourceMode: 'auto_capture',
+              frameCount: 0,
+              transcriptReady: false,
+              updatedAt: new Date().toISOString()
+            }
+          : null;
+        const resumable =
+          preSample || continueFromPreSampleId
+            ? null
+            : this.findResumableWebAutoTask(ctx, {
+                identity: requestedIdentity,
+                resumeTaskId: nonEmpty(input.resumeTaskId)
+              });
         if (nonEmpty(input.resumeTaskId) && resumable) {
           // P1-02: identity must not be silently widened by a same-day match.
           const requestedTask = ctx.tasks.getTask(nonEmpty(input.resumeTaskId));
@@ -5662,7 +7862,112 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         }
         const resumed = resumable ? await this.buildResumedAutoCaptureBase(ctx, resumable) : null;
         let task: DistillTask;
-        if (resumed) {
+        let continuingFromPreSample = false;
+        if (continueFromPreSampleId) {
+          const preTask = ctx.tasks.getTask(continueFromPreSampleId);
+          if (!preTask) {
+            return { ok: false, error: `指定的预采样任务不存在：${continueFromPreSampleId}` };
+          }
+          if (preTask.preview?.sourceMode !== 'auto_capture') {
+            return { ok: false, task: preTask, error: '该预采样任务不是前台 auto_capture 模式' };
+          }
+          if (
+            preTask.preview.phase !== 'awaiting_strategy' &&
+            preTask.preview.phase !== 'continuing'
+          ) {
+            return {
+              ok: false,
+              task: preTask,
+              error: `预采样任务当前阶段为 ${preTask.preview.phase}，无法继续正式采集`
+            };
+          }
+          if (this.isTaskActivelyCapturing(preTask.id)) {
+            return { ok: false, task: preTask, error: '该任务仍在活跃采集，请勿重复启动' };
+          }
+          if (
+            input.disallowReplaceActiveSession &&
+            this.session &&
+            !this.session.stopped &&
+            this.session.taskId !== preTask.id
+          ) {
+            return {
+              ok: false,
+              task: preTask,
+              error: '前台内置浏览器正在采集另一个活跃任务，拒绝覆盖现有会话'
+            };
+          }
+          // Astra Final P1-3: lock continue_capture strictly to the original task's
+          // URL/media identity and re-read before updating.
+          const preIdentity = normalizeDistillVideoIdentity({
+            url: preTask.sourceUrl,
+            mediaKey: preTask.mediaKey ?? null
+          });
+          const hasIncomingIdentity = Boolean(
+            requestedIdentity.url || requestedIdentity.videoId || requestedIdentity.mediaKey
+          );
+          if (hasIncomingIdentity && !isSameDistillVideoIdentity(preIdentity, requestedIdentity)) {
+            return {
+              ok: false,
+              task: preTask,
+              error: '当前视频媒体身份与原预采样任务不一致，已拒绝覆写原任务'
+            };
+          }
+          if (preTask.mediaKey && requestedMediaKey && preTask.mediaKey !== requestedMediaKey) {
+            return {
+              ok: false,
+              task: preTask,
+              error: '当前视频 mediaKey 与原预采样任务不一致，已拒绝覆写原任务'
+            };
+          }
+          const latestPreTask = ctx.tasks.getTask(continueFromPreSampleId);
+          if (
+            !latestPreTask ||
+            latestPreTask.id !== preTask.id ||
+            (latestPreTask.preview?.phase !== 'awaiting_strategy' &&
+              latestPreTask.preview?.phase !== 'continuing') ||
+            (latestPreTask.mediaKey && requestedMediaKey && latestPreTask.mediaKey !== requestedMediaKey)
+          ) {
+            return {
+              ok: false,
+              task: latestPreTask ?? preTask,
+              error: '预采样任务状态或媒体归属在启动前已变更，已中止覆写'
+            };
+          }
+          const pinnedMediaKey = latestPreTask.mediaKey ?? requestedMediaKey;
+          const packId =
+            latestPreTask.packId ??
+            this.allocatePackIdForTask(
+              ctx,
+              latestPreTask.id,
+              latestPreTask.day || day,
+              latestPreTask.course || course,
+              latestPreTask.sourceUrl || canonicalUrl,
+              pinnedMediaKey
+            );
+          task =
+            ctx.tasks.updateTask({
+              id: latestPreTask.id,
+              packId,
+              status: 'preparing',
+              progress: 0,
+              progressLabel: initialLabel,
+              source: WEB_AUTO_CAPTURE_SOURCE,
+              captureAudio,
+              asrMode,
+              asrProvider,
+              ...(profile ? { contentProfile: profile } : {}),
+              contentUseAdvanced: input.contentUseAdvanced === true,
+              detectionMode,
+              sensitivity,
+              intervalSeconds,
+              maxFrames: framePolicy.kind === 'bounded' ? framePolicy.limit : 0,
+              preview: null,
+              interruptedAt: null,
+              error: null,
+              ...(pinnedMediaKey ? { mediaKey: pinnedMediaKey } : {})
+            }) ?? { ...latestPreTask, packId, preview: null };
+          continuingFromPreSample = true;
+        } else if (resumed) {
           task = resumed.task;
         } else {
           const created = ctx.tasks.createTask({
@@ -5678,7 +7983,7 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
             day,
             durationSeconds: initialDuration,
             progress: 0,
-            progressLabel: initialLabel,
+            progressLabel: preSample ? '预采样：等待第一帧' : initialLabel,
             asrMode,
             asrProvider,
             pendingAudioChunks: 0,
@@ -5686,7 +7991,8 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
             audioChunkCount: 0,
             frameLimitReached: false,
             source: WEB_AUTO_CAPTURE_SOURCE,
-            ...(requestedMediaKey ? { mediaKey: requestedMediaKey } : {})
+            ...(requestedMediaKey ? { mediaKey: requestedMediaKey } : {}),
+            ...(initialPreSampleState ? { preview: initialPreSampleState } : {})
           });
           const taskPackId = this.allocatePackIdForTask(
             ctx,
@@ -5696,7 +8002,11 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
             canonicalUrl,
             requestedMediaKey
           );
-          task = ctx.tasks.updateTask({ id: created.id, packId: taskPackId }) ??
+          task = ctx.tasks.updateTask({
+            id: created.id,
+            packId: taskPackId,
+            maxFrames: framePolicy.kind === 'bounded' ? framePolicy.limit : 0
+          }) ??
             ctx.tasks.getTask(created.id) ?? { ...created, packId: taskPackId };
         }
         const sessionDay = resumed?.task.day ?? day;
@@ -5743,9 +8053,39 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
           const patched = ctx.tasks.updateTask({ id: task.id, ...taskForSessionPatch });
           if (patched) task = patched;
         }
+        const effectivePolicy: FramePolicy =
+          sessionProfile === 'audio_only'
+            ? { kind: 'none' }
+            : preSample
+              ? { kind: 'unlimited' }
+              : framePolicy;
         const session: AutoCaptureSession = {
+          ...(preSample && preSampleWindow
+            ? {
+                preSample: true,
+                preSampleTargetSeconds: preSampleWindow.targetSeconds,
+                preSampleShortFull: preSampleWindow.shortFull,
+                preSampleFrames: [],
+                preSampleAudioChunks: [],
+                preSampleAudioBytes: 0,
+                preSampleAudioSeconds: 0,
+                preSampleLastDigest: null,
+                preSampleCapturedSeconds: 0,
+                preSampleFinalizePromise: null,
+                preSampleFinalized: false
+              }
+            : {}),
           contentProfile: sessionProfile,
           useAdvanced: input.contentUseAdvanced === true,
+          framePolicy: effectivePolicy,
+          manualFrames: 0,
+          sawPlayingOrProgress: false,
+          maxObservedAnchor: resumed?.lastObservedAnchor ?? null,
+          endedArmed: false,
+          acceptingFrames: sessionProfile !== 'audio_only',
+          stopReason: null,
+          tailConfirmed: null,
+          finalizePromise: null,
           taskId: task.id,
           captureSessionId: this.allocateCaptureSessionId(),
           generation: this.nextSessionGeneration(task.id),
@@ -5770,9 +8110,7 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
           lastObservedEnded: false,
           pendingMediaSwitch: null,
           awaitingMediaOwner: false,
-          effectiveMaxFrames: profile
-            ? resolveEffectiveMaxFrames(profile, sessionDuration)
-            : MAX_WEB_FRAMES,
+          effectiveMaxFrames: effectivePolicy.kind === 'bounded' ? effectivePolicy.limit : 0,
           backfillFrameBudget: null,
           lowMotionStreak: 0,
           slidingWindowSkips: 0,
@@ -5815,11 +8153,12 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
           lastCheckedAnchor: resumedLastCheckedAnchor,
           lastCheckWallMs: null,
           lastCaptureAnchor: null,
+          visualProbe: null,
           framePool: null,
           replacedFrames: resumed?.replacedFrames ?? 0,
           baseReplacedFrames: resumed?.replacedFrames ?? 0,
           poolProbeSkips: 0,
-          lastPlaybackRate: 1,
+          lastPlaybackRate: initialPlaybackRate,
           audioSeconds: resumed?.audioSeconds ?? 0,
           audioChunks: resumed?.audioChunks ?? 0,
           transcribedSegments: sessionSegments,
@@ -5858,13 +8197,23 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
           timer: setTimeout(() => undefined, 0),
           pollMs
         };
+        session.visualProbe = this.createVisualProbeSession(session);
         session.framePool = this.rebuildFramePool(
           ctx,
           session,
           session.observedDurationSeconds !== null ? session.observedDurationSeconds * 1000 : null
         );
+        this.patchSessionTask(ctx, session, {
+          maxFrames: effectivePolicy.kind === 'bounded' ? effectivePolicy.limit : 0,
+          samplingStats: this.buildSamplingSummary(session)
+        });
+        session.visualProbe = this.createVisualProbeSession(session);
         this.session = session;
         this.sessionsByTask.set(task.id, session);
+        if (continuingFromPreSample) {
+          // Clean up old preview frames only AFTER the replacement session holds resources.
+          cleanupPreviewArtifacts(ctx.userDataDir, task.id);
+        }
         if (session.cardIds.length > 0) {
           this.sessionCardIndex.set(task.id, [...session.cardIds]);
         }
@@ -5914,10 +8263,796 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     }
   }
 
+  /**
+   * Item 310 A2: isolated background web prepare session lifecycle.
+   *
+   * Keyed strictly by `captureSessionId` inside `this.backgroundSessions`:
+   * never reads or overwrites foreground `this.session`, never invokes
+   * `stopWebDistill()`, and never updates foreground title/course/playback state.
+   */
+  async startBackgroundWebSession(
+    input: StartWebDistillInput,
+    captureFrame: CaptureFrameFn
+  ): Promise<
+    DistillTaskActionResult & {
+      captureSessionId?: string;
+      resumeSeekSeconds?: number | null;
+      audioAlreadyComplete?: boolean;
+      resumed?: boolean;
+    }
+  > {
+    const ctx = this.requireContext();
+    if (!ctx) return { ok: false, error: 'video-distill 插件尚未初始化' };
+    if (this.disposing || this.shutdownTailFlush) {
+      return { ok: false, error: '应用正在退出，暂不接受新后台录制任务' };
+    }
+    if (typeof captureFrame !== 'function') {
+      return { ok: false, error: '后台网页备料缺少 captureFrame 回调' };
+    }
+    const rawUrl = nonEmpty(input.url);
+    if (!rawUrl || !parseHttpUrl(rawUrl)) {
+      return { ok: false, error: 'url 必须是 http/https 地址' };
+    }
+    const profile = isDistillContentPresetId(input.contentProfile)
+      ? input.contentProfile
+      : undefined;
+    const initialDuration =
+      typeof input.durationSeconds === 'number' &&
+      Number.isFinite(input.durationSeconds) &&
+      input.durationSeconds > 0
+        ? input.durationSeconds
+        : null;
+    const rawDetection: unknown = input.detectionMode;
+    const detectionMode: WebDistillDetectionMode =
+      rawDetection === 'scene' || rawDetection === 'hybrid' || rawDetection === 'interval'
+        ? rawDetection
+        : 'scene';
+    const requestedIntervalSeconds = normalizeIntervalSeconds(
+      input.intervalSeconds,
+      this.defaultIntervalSeconds(),
+      MIN_WEB_INTERVAL_SECONDS,
+      300
+    );
+    const effectiveParams = resolveEffectiveDistillParams(
+      profile ?? DEFAULT_PIPELINE_CONTENT_PROFILE,
+      {
+        durationSeconds: initialDuration,
+        useAdvanced: input.contentUseAdvanced
+      },
+      {
+        detectionMode,
+        intervalSeconds: requestedIntervalSeconds
+      }
+    );
+    const sensitivity: SceneSensitivity = profile ? effectiveParams.sensitivity : 'medium';
+    const intervalSeconds =
+      profile && !input.contentUseAdvanced ? effectiveParams.intervalSeconds : requestedIntervalSeconds;
+    if (profile === 'audio_only' && input.captureAudio === false) {
+      return { ok: false, error: 'audio_only 纯音频模式与 captureAudio=false 冲突' };
+    }
+    let bgFramePolicy: FramePolicy;
+    try {
+      bgFramePolicy = resolveFramePolicy({
+        contentProfile: profile,
+        maxFrames:
+          input.maxFrames !== undefined
+            ? input.maxFrames
+            : profile === 'audio_only'
+              ? 0
+              : this.resolveDefaultMaxFrames()
+      });
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) };
+    }
+    const pollMs =
+      detectionMode === 'interval'
+        ? intervalSeconds * 1000
+        : (this.options.scenePollMs ?? DEFAULT_VIDEO_TIME_STEP_MS);
+    const bgInitialRate =
+      typeof input.playbackRate === 'number' && Number.isFinite(input.playbackRate)
+        ? Math.max(1, input.playbackRate)
+        : 1;
+    const captureAudio = effectiveCaptureAudio(profile, input.captureAudio);
+    const asrMode: AsrMode = 'offline';
+    const asrProvider = this.resolveAsrProvider(input.asrProvider);
+    const canonicalUrl = canonicalizeLessonUrl(rawUrl) || rawUrl;
+    const requestedMediaKey = nonEmpty(input.mediaKey) || null;
+    const requestedIdentity = normalizeDistillVideoIdentity({
+      url: canonicalUrl,
+      mediaKey: requestedMediaKey,
+      videoId: nonEmpty(input.videoId) || null
+    });
+    const explicitTitle = nonEmpty(input.title) || '后台网页备料';
+    const title = normalizeMediaTitle(input.mediaTitle) || explicitTitle;
+    const course = nonEmpty(input.course) || title;
+    const lesson = nonEmpty(input.lesson) || title;
+    const subject = nonEmpty(input.subject);
+    const day = ctx.getDay();
+
+    const resumeTaskId = nonEmpty(input.resumeTaskId);
+    const resumable = this.findResumableWebAutoTask(ctx, {
+      identity: requestedIdentity,
+      resumeTaskId: resumeTaskId || undefined
+    });
+    if (resumeTaskId && resumable) {
+      const existingIdentity = normalizeDistillVideoIdentity({
+        url: resumable.sourceUrl,
+        mediaKey: resumable.mediaKey ?? null
+      });
+      const hasIncomingIdentity = Boolean(
+        requestedIdentity.url || requestedIdentity.videoId || requestedIdentity.mediaKey
+      );
+      if (
+        hasIncomingIdentity &&
+        !isSameDistillVideoIdentity(existingIdentity, requestedIdentity)
+      ) {
+        return {
+          ok: false,
+          task: resumable,
+          error: '指定的续录任务与当前视频身份或分 P 不一致，已拒绝启动'
+        };
+      }
+    }
+    if (resumeTaskId && !resumable) {
+      const requestedTask = ctx.tasks.getTask(resumeTaskId);
+      if (requestedTask) {
+        const existingIdentity = normalizeDistillVideoIdentity({
+          url: requestedTask.sourceUrl,
+          mediaKey: requestedTask.mediaKey ?? null
+        });
+        const identityConflicts = !isSameDistillVideoIdentity(
+          existingIdentity,
+          requestedIdentity
+        );
+        return {
+          ok: false,
+          task: requestedTask,
+          error: identityConflicts
+            ? '指定的续录任务与当前视频身份或分 P 不一致，已拒绝启动'
+            : requestedTask.status !== 'preparing'
+              ? `指定的任务当前状态为 ${requestedTask.status}，无法继续后台备料`
+              : '该任务正在录制或封口中，无法并发启动后台备料'
+        };
+      }
+      return { ok: false, error: `指定的续录任务不存在：${resumeTaskId}` };
+    }
+    if (resumable && this.runningOfflineAsr.has(resumable.id)) {
+      return {
+        ok: false,
+        task: resumable,
+        error: '该任务正在离线转写，与后台录制互斥'
+      };
+    }
+
+    const resumed = resumable ? await this.buildResumedAutoCaptureBase(ctx, resumable) : null;
+    let task: DistillTask;
+    if (resumed) {
+      task = resumed.task;
+    } else {
+      const created = ctx.tasks.createTask({
+        kind: 'web_distill',
+        ...(profile ? { contentProfile: profile } : {}),
+        status: 'preparing',
+        title,
+        subject,
+        course,
+        lesson,
+        sourceUrl: canonicalUrl,
+        localPath: null,
+        day,
+        durationSeconds: initialDuration,
+        progress: 0,
+        progressLabel: '后台静音备料中…',
+        asrMode,
+        asrProvider,
+        pendingAudioChunks: 0,
+        failedAudioChunks: 0,
+        audioChunkCount: 0,
+        frameLimitReached: false,
+        captureAudio,
+        source: WEB_AUTO_CAPTURE_SOURCE,
+        ...(requestedMediaKey ? { mediaKey: requestedMediaKey } : {})
+      } as Parameters<typeof ctx.tasks.createTask>[0]);
+      const taskPackId = this.allocatePackIdForTask(
+        ctx,
+        created.id,
+        day,
+        course,
+        canonicalUrl,
+        requestedMediaKey
+      );
+      task = ctx.tasks.updateTask({
+        id: created.id,
+        packId: taskPackId,
+        maxFrames: bgFramePolicy.kind === 'bounded' ? bgFramePolicy.limit : 0
+      }) ??
+        ctx.tasks.getTask(created.id) ?? { ...created, packId: taskPackId };
+    }
+
+    const sessionDuration =
+      initialDuration !== null ? initialDuration : (resumed?.task.durationSeconds ?? null);
+    const sessionFrames = resumed?.frames ?? 0;
+    const sessionPendingAudio = resumed?.pendingAudioChunks ?? 0;
+    const sessionAudioChunks = resumed?.audioChunkCount ?? 0;
+    const sessionProfile = isDistillContentPresetId(resumed?.task.contentProfile)
+      ? resumed!.task.contentProfile
+      : profile;
+    const continuousAudioCoveredEnd = resumed
+      ? computeContinuousAudioCoveredEnd(resumed.coveredAudioRanges)
+      : 0;
+    const audioAlreadyComplete = Boolean(
+      captureAudio &&
+        resumed &&
+        resumed.audioChunkCount > 0 &&
+        sessionDuration !== null &&
+        sessionDuration > 0 &&
+        continuousAudioCoveredEnd >= Math.max(0, sessionDuration - 1.5)
+    );
+    // #10: In audio capture mode, resume strictly from the contiguous persisted
+    // audio frontier — never skip unrecorded audio gaps using a later visual frame.
+    const resumeSeekSeconds = resumed
+      ? captureAudio
+        ? continuousAudioCoveredEnd
+        : Math.max(0, resumed.lastObservedAnchor ?? 0)
+      : 0;
+    const resumedLastCheckedAnchor =
+      resumed?.lastObservedAnchor !== null && resumed?.lastObservedAnchor !== undefined
+        ? Math.max(0, resumed.lastObservedAnchor - 2)
+        : null;
+    if (resumed) {
+      const patched = ctx.tasks.updateTask({
+        id: task.id,
+        status: 'preparing',
+        progress: Math.max(10, Math.min(task.progress, 90)),
+        progressLabel: `后台静音续录中（保留 ${sessionFrames} 帧${
+          sessionPendingAudio > 0 ? ` · ${sessionPendingAudio} 段待转写音频` : ''
+        }）`,
+        source: WEB_AUTO_CAPTURE_SOURCE,
+        captureAudio,
+        interruptedAt: null,
+        error: null
+      });
+      if (patched) task = patched;
+    }
+
+    const captureSessionId = this.allocateCaptureSessionId();
+    const effectiveBgPolicy: FramePolicy =
+      sessionProfile === 'audio_only' ? { kind: 'none' } : bgFramePolicy;
+    const session: AutoCaptureSession = {
+      contentProfile: sessionProfile,
+      useAdvanced: input.contentUseAdvanced === true,
+      framePolicy: effectiveBgPolicy,
+      manualFrames: 0,
+      sawPlayingOrProgress: false,
+      maxObservedAnchor: resumed?.lastObservedAnchor ?? null,
+      endedArmed: false,
+      acceptingFrames: sessionProfile !== 'audio_only',
+      stopReason: null,
+      tailConfirmed: null,
+      finalizePromise: null,
+      taskId: task.id,
+      captureSessionId,
+      generation: this.nextSessionGeneration(task.id),
+      day: resumed?.task.day ?? day,
+      title: resumed?.task.title || title,
+      subject: resumed?.task.subject || subject,
+      course: resumed?.task.course || course,
+      lesson: resumed?.task.lesson || lesson,
+      url: resumed?.task.sourceUrl || canonicalUrl,
+      mediaKey: resumed?.task.mediaKey ?? requestedMediaKey,
+      mediaTitle: resumed?.mediaTitle ?? normalizeMediaTitle(input.mediaTitle),
+      mediaAuthor: resumed?.mediaAuthor ?? normalizeMediaTitle(input.mediaAuthor, 60),
+      videoId: resumed?.videoId ?? (nonEmpty(input.videoId) || null),
+      mediaSrc: nonEmpty(input.mediaSrc) || null,
+      singleVideoUrl: nonEmpty(input.singleVideoUrl) || null,
+      platform: requestedMediaKey ? (requestedMediaKey.split(':')[0] ?? null) : null,
+      isFeedEntry: isFeedEntryUrl(canonicalUrl),
+      pageUrl: nonEmpty(input.pageUrl) || canonicalUrl,
+      observedDurationSeconds: sessionDuration,
+      lastObservedAnchor: resumed?.lastObservedAnchor ?? null,
+      lastObservedPaused: true,
+      lastObservedEnded: false,
+      pendingMediaSwitch: null,
+      awaitingMediaOwner: false,
+      effectiveMaxFrames: effectiveBgPolicy.kind === 'bounded' ? effectiveBgPolicy.limit : 0,
+      backfillFrameBudget: null,
+      lowMotionStreak: 0,
+      slidingWindowSkips: 0,
+      intervalSeconds,
+      detectionMode,
+      sensitivity,
+      captureAudio,
+      autoFinalizeOnLessonSwitch: true,
+      asrMode,
+      asrProvider: resumed?.asrProvider ?? asrProvider,
+      pendingAudioChunks: sessionPendingAudio,
+      failedAudioChunks: resumed?.failedAudioChunks ?? 0,
+      audioChunkCount: sessionAudioChunks,
+      frameLimitReached: resumed?.frameLimitReached ?? false,
+      nullFrames: 0,
+      // Background prepare strictly forbids whole-page viewport fallback.
+      allowViewportFallback: false,
+      captureFrame,
+      startedAt: new Date().toISOString(),
+      lastCaptureAt: null,
+      capturedFrames: sessionFrames,
+      skippedDuplicates: resumed?.skippedDuplicates ?? 0,
+      droppedAfterCap: 0,
+      sceneJumps: 0,
+      seekJumps: 0,
+      seekForwards: 0,
+      seekBackwards: 0,
+      revisitSkips: 0,
+      skippedAudioRevisits: 0,
+      heartbeats: 0,
+      seq: resumed?.seq ?? 0,
+      lastDigest: resumed?.lastDigest ?? null,
+      lastSignature: resumed?.lastSignature ?? null,
+      lastVisual: resumed?.lastVisual ?? null,
+      rowChangeMemory: { ...EMPTY_ROW_CHANGE_MEMORY },
+      capturedTimeline: resumed?.capturedTimeline ?? [],
+      captureAnchors: resumed?.captureAnchors ?? [],
+      lastFrame: null,
+      lastDurationSeconds: sessionDuration,
+      lastCaptureSource: null,
+      lastCheckedAnchor: resumedLastCheckedAnchor,
+      lastCheckWallMs: null,
+      lastCaptureAnchor: null,
+      visualProbe: null,
+      framePool: null,
+      replacedFrames: resumed?.replacedFrames ?? 0,
+      baseReplacedFrames: resumed?.replacedFrames ?? 0,
+      poolProbeSkips: 0,
+      lastPlaybackRate: bgInitialRate,
+      audioSeconds: resumed?.audioSeconds ?? 0,
+      audioChunks: resumed?.audioChunks ?? 0,
+      transcribedSegments: resumed?.segmentCount ?? 0,
+      coveredAudioRanges: resumed?.coveredAudioRanges ?? [],
+      audioQueue: Promise.resolve(),
+      audioPending: 0,
+      audioClosed: false,
+      finalChunkReceived: false,
+      receptionClosed: false,
+      stopRequestedAt: null,
+      lastChunkAt: null,
+      receptionWaiters: [],
+      seenChunkSeq: new Set<number>(),
+      acceptedChunkFingerprints: new Map<number, AcceptedChunkFingerprint>(),
+      supersededChunkFingerprints: new Map<number, AcceptedChunkFingerprint[]>(),
+      pendingChunks: new Map<string, PendingAudioChunk>(),
+      inFlightChunks: new Set<PendingAudioChunk>(),
+      drainTimedOut: false,
+      awaitingLessonOwner: false,
+      pendingLessonUrl: null,
+      cardIds: resumed?.cardIds ?? [],
+      inFlight: false,
+      stopped: false,
+      finalized: false,
+      backfillTarget: null,
+      isBackground: true,
+      baseFrames: sessionFrames,
+      baseAudioChunkCount: sessionAudioChunks,
+      resumedFromInterruption: Boolean(resumed),
+      suspendedForLessonSwitch: false,
+      suspendedAt: null,
+      rendererReloadedAt: null,
+      acceptedFinalFlushIds: new Set<string>(),
+      staleFinalFlushIds: new Set<string>(),
+      pendingFinalFlushIds: new Map<string, number>(),
+      rendererGeneration: 1,
+      timer: setTimeout(() => undefined, 0),
+      pollMs
+    };
+    session.visualProbe = this.createVisualProbeSession(session);
+    session.framePool = this.rebuildFramePool(
+      ctx,
+      session,
+      session.observedDurationSeconds !== null ? session.observedDurationSeconds * 1000 : null
+    );
+    // Register strictly in the isolated background map — NEVER touch `this.session`!
+    this.backgroundSessions.set(captureSessionId, session);
+    if (!this.session || this.session.taskId !== task.id) {
+      this.sessionsByTask.set(task.id, session);
+    }
+    if (session.cardIds.length > 0) {
+      this.sessionCardIndex.set(task.id, [...session.cardIds]);
+    }
+    ctx.events.emit('tasks:changed', { taskId: task.id });
+    this.armSessionCaptureTimer(session, pollMs);
+    return {
+      ok: true,
+      task,
+      captureSessionId,
+      resumeSeekSeconds: resumeSeekSeconds > 0 ? resumeSeekSeconds : null,
+      audioAlreadyComplete,
+      resumed: Boolean(resumed)
+    };
+  }
+
+  /**
+   * Routes a background audio chunk strictly to `(taskId, captureSessionId)` in
+   * `this.backgroundSessions`, refusing foreground or mismatched session IDs.
+   */
+  async ingestBackgroundAudioChunk(
+    payload: DistillAudioChunkPayload & { captureSessionId: string }
+  ): Promise<DistillAudioChunkResult> {
+    const captureSessionId = nonEmpty(payload?.captureSessionId);
+    const taskId = nonEmpty(payload?.taskId);
+    if (!captureSessionId || !taskId) {
+      return { ok: false, persisted: false, error: '后台音频分片缺少 taskId 或 captureSessionId' };
+    }
+    const bgSession = this.backgroundSessions.get(captureSessionId);
+    if (!bgSession || bgSession.taskId !== taskId || !bgSession.isBackground) {
+      return {
+        ok: false,
+        persisted: false,
+        captureSessionId,
+        error: '后台录制会话不存在或已封口，拒绝写入音频分片'
+      };
+    }
+    const isEmptySwitchClosure =
+      payload.final === true &&
+      (payload.splitReason === 'lesson_switch' || payload.splitReason === 'media_switch') &&
+      (!payload.wav || payload.wav.byteLength < 128);
+    if ((bgSession.awaitingLessonOwner || bgSession.awaitingMediaOwner) && !isEmptySwitchClosure) {
+      return {
+        ok: false,
+        persisted: false,
+        captureSessionId,
+        error: '检测到课程或媒体身份变化，已拒绝跨界音频分片'
+      };
+    }
+    const payloadCourseUrl = nonEmpty(payload.courseUrl);
+    if (payloadCourseUrl && bgSession.url && !isEmptySwitchClosure) {
+      const payloadCanonical = canonicalizeLessonUrl(payloadCourseUrl) || payloadCourseUrl;
+      const sessionCanonical = canonicalizeLessonUrl(bgSession.url) || bgSession.url;
+      if (payloadCanonical && sessionCanonical && !isSameLessonUrl(payloadCanonical, sessionCanonical)) {
+        return {
+          ok: false,
+          persisted: false,
+          captureSessionId,
+          error: '后台音频分片课程地址与锁定任务不一致，已拒绝写入'
+        };
+      }
+    }
+    const payloadMediaKey = nonEmpty(payload.mediaKey);
+    const sessionMediaKey = nonEmpty(bgSession.mediaKey);
+    if (payloadMediaKey && sessionMediaKey && payloadMediaKey !== sessionMediaKey && !isEmptySwitchClosure) {
+      return {
+        ok: false,
+        persisted: false,
+        captureSessionId,
+        error: '后台音频分片媒体身份与锁定任务不一致，已拒绝写入'
+      };
+    }
+    return this.ingestAudioChunk(payload);
+  }
+
+  /**
+   * Seals an isolated background web prepare session strictly by `(taskId, captureSessionId)`.
+   * Preserves Item 301 resumable state on `pause` / `yield`, and finalizes the
+   * pack on natural `ended` without ever disturbing foreground `this.session`.
+   */
+  async sealBackgroundWebSession(
+    taskId: string,
+    captureSessionId: string,
+    options: {
+      reason?: 'ended' | 'pause' | 'yield' | 'cancel' | 'needs_action' | 'error';
+      tailConfirmed?: boolean;
+      note?: string;
+      error?: string;
+    } = {}
+  ): Promise<{ ok: boolean; task: DistillTask | null; needsOfflineAsr: boolean }> {
+    const ctx = this.requireContext();
+    const tid = nonEmpty(taskId);
+    const sid = nonEmpty(captureSessionId);
+    if (!ctx || !tid || !sid) return { ok: false, task: null, needsOfflineAsr: false };
+    const session = this.backgroundSessions.get(sid);
+    if (!session || session.taskId !== tid) {
+      const fallbackTask = ctx.tasks.getTask(tid) ?? null;
+      return {
+        ok: false,
+        task: fallbackTask,
+        needsOfflineAsr: Boolean(fallbackTask && (fallbackTask.pendingAudioChunks ?? 0) > 0)
+      };
+    }
+    const reason = options.reason ?? 'ended';
+    session.stopped = true;
+    clearTimeout(session.timer);
+    session.stopRequestedAt = Date.now();
+    session.receptionClosed = true;
+    session.audioClosed = true;
+    this.notifyReception(session);
+    // Wait briefly for any in-flight captureTick to settle before finalizing counters.
+    const tickDeadline = Date.now() + 800;
+    while (session.inFlight && Date.now() < tickDeadline) {
+      await sleep(20);
+    }
+    // Wait for any already-queued audio persistence work.
+    await this.drainAudioQueue(session, Math.min(5000, this.computeAudioDrainTimeoutMs(session.audioPending)));
+    this.backgroundSessions.delete(sid);
+
+    if (reason === 'pause' || reason === 'yield') {
+      this.persistActiveSessionsAsInterrupted([session], 'window-close', {
+        tailConfirmed: options.tailConfirmed
+      });
+      if (options.note) {
+        const live = ctx.tasks.getTask(tid);
+        if (live && live.status === 'preparing') {
+          patchTask(ctx, tid, {
+            progressLabel: `${options.note}（保留 ${session.capturedFrames} 帧 / ${session.pendingAudioChunks} 段音频）`,
+            coverageNote: live.coverageNote
+              ? `${live.coverageNote} ${options.note}`
+              : options.note
+          });
+        }
+      }
+      if (this.sessionsByTask.get(tid) === session) this.sessionsByTask.delete(tid);
+      ctx.events.emit('tasks:changed', { taskId: tid });
+      return { ok: true, task: ctx.tasks.getTask(tid) ?? null, needsOfflineAsr: false };
+    }
+
+    if (reason === 'cancel') {
+      this.persistActiveSessionsAsInterrupted([session], 'window-close', {
+        tailConfirmed: options.tailConfirmed
+      });
+      if (this.sessionsByTask.get(tid) === session) this.sessionsByTask.delete(tid);
+      ctx.events.emit('tasks:changed', { taskId: tid });
+      return { ok: true, task: ctx.tasks.getTask(tid) ?? null, needsOfflineAsr: false };
+    }
+
+    if (reason === 'needs_action' || reason === 'error') {
+      if (session.capturedFrames > 0 || session.audioChunkCount > 0) {
+        this.persistActiveSessionsAsInterrupted([session], 'window-close', {
+          tailConfirmed: options.tailConfirmed
+        });
+        if (options.note || options.error) {
+          patchTask(ctx, tid, {
+            progressLabel: options.note ?? options.error ?? '后台网页备料已暂停，可重试'
+          });
+        }
+      } else {
+        patchTask(ctx, tid, {
+          status: 'failed',
+          progressLabel: options.error ?? options.note ?? '后台网页未录到素材',
+          error: options.error ?? options.note ?? '后台网页未录到素材'
+        });
+      }
+      if (this.sessionsByTask.get(tid) === session) this.sessionsByTask.delete(tid);
+      ctx.events.emit('tasks:changed', { taskId: tid });
+      return { ok: false, task: ctx.tasks.getTask(tid) ?? null, needsOfflineAsr: false };
+    }
+
+    // Natural `ended`: refuse to promote if audio tail write failed (#07).
+    if (session.captureAudio && options.tailConfirmed === false) {
+      this.persistActiveSessionsAsInterrupted([session], 'window-close', {
+        tailConfirmed: false
+      });
+      const tailError = options.error ?? options.note ?? '尾段音频落盘未确认，已保留可续录素材';
+      patchTask(ctx, tid, {
+        progressLabel: tailError,
+        error: tailError
+      });
+      if (this.sessionsByTask.get(tid) === session) this.sessionsByTask.delete(tid);
+      ctx.events.emit('tasks:changed', { taskId: tid });
+      return { ok: false, task: ctx.tasks.getTask(tid) ?? null, needsOfflineAsr: false };
+    }
+
+    // #10: In audio capture mode, refuse to promote a task that expected new
+    // audio yet captured zero audio chunks (while still allowing resumed tasks
+    // that already hold complete continuous audio coverage).
+    if (session.captureAudio) {
+      const newAudioChunks = session.audioChunkCount - session.baseAudioChunkCount;
+      const continuousCoveredEnd = computeContinuousAudioCoveredEnd(session.coveredAudioRanges);
+      const effectiveDuration = resolveAuthoritativeDurationSeconds([
+        session.lastDurationSeconds,
+        session.observedDurationSeconds,
+        ctx.tasks.getTask(tid)?.durationSeconds
+      ]);
+      const alreadyCompletelyCovered =
+        session.resumedFromInterruption &&
+        session.audioChunkCount > 0 &&
+        (effectiveDuration === null ||
+          effectiveDuration <= 0 ||
+          continuousCoveredEnd >= Math.max(0, effectiveDuration - 1.5));
+      if (newAudioChunks === 0 && !alreadyCompletelyCovered) {
+        const msg =
+          options.error ??
+          options.note ??
+          (session.audioChunkCount === 0
+            ? '未采集到任何音频样本（0 PCM），禁止跳过离线转写并标记完成'
+            : '未采集到新增音频覆盖缺口，已保留素材待续录');
+        if (session.capturedFrames > 0 || session.audioChunkCount > 0) {
+          this.persistActiveSessionsAsInterrupted([session], 'window-close', {
+            tailConfirmed: false
+          });
+          patchTask(ctx, tid, {
+            progressLabel: msg,
+            error: msg
+          });
+        } else {
+          patchTask(ctx, tid, {
+            status: 'failed',
+            progressLabel: msg,
+            error: msg
+          });
+        }
+        if (this.sessionsByTask.get(tid) === session) this.sessionsByTask.delete(tid);
+        ctx.events.emit('tasks:changed', { taskId: tid });
+        return { ok: false, task: ctx.tasks.getTask(tid) ?? null, needsOfflineAsr: false };
+      }
+    }
+
+    // Natural `ended`: finalize pack and clear interrupted marker.
+    // On a resumed background episode that already holds persisted frames/audio,
+    // reaching natural `ended` must still promote the task to `ready_for_agent`
+    // even if zero additional chunks landed after resume.
+    try {
+      ctx.tasks.updateTask({ id: tid, interruptedAt: null });
+    } catch {
+      // best effort
+    }
+    this.finalizeStoppedSession(ctx, session);
+    const afterFinalize = ctx.tasks.getTask(tid) ?? null;
+    if (
+      afterFinalize &&
+      afterFinalize.status === 'preparing' &&
+      (session.capturedFrames > 0 || session.audioChunkCount > 0 || (afterFinalize.pendingAudioChunks ?? 0) > 0)
+    ) {
+      patchTask(ctx, tid, {
+        status: 'ready_for_agent',
+        progress: 100,
+        progressLabel:
+          session.captureAudio && (Math.max(afterFinalize.pendingAudioChunks ?? 0, session.pendingAudioChunks) > 0)
+            ? '后台备料完成，等待离线转写 / 蒸馏'
+            : '后台备料完成，待蒸馏',
+        frameCount: Math.max(afterFinalize.frameCount, session.capturedFrames),
+        pendingAudioChunks: Math.max(afterFinalize.pendingAudioChunks ?? 0, session.pendingAudioChunks),
+        audioChunkCount: Math.max(afterFinalize.audioChunkCount ?? 0, session.audioChunkCount),
+        interruptedAt: null,
+        error: null
+      });
+    }
+    this.forgetSessionIfCurrent(session);
+    const finalTask = ctx.tasks.getTask(tid) ?? null;
+    const ok = Boolean(
+      finalTask && (finalTask.status === 'ready_for_agent' || finalTask.status === 'distilled')
+    );
+    const needsOfflineAsr = Boolean(
+      ok &&
+        finalTask &&
+        finalTask.captureAudio !== false &&
+        (finalTask.pendingAudioChunks ?? 0) > 0
+    );
+    ctx.events.emit('tasks:changed', { taskId: tid });
+    return { ok, task: finalTask, needsOfflineAsr };
+  }
+
+  /**
+   * Queue-facing URL download + split that explicitly sets `asrMode: 'offline'`
+   * and awaits the real `runDownloadAndSplit` promise before returning.
+   */
+  async prepareDownloadUrlForQueue(
+    input: StartWebDistillInput,
+    options: { signal?: AbortSignal; abortMode?: 'pause' | 'cancel' } = {}
+  ): Promise<QueuePreparedResult> {
+    if (options.signal?.aborted) {
+      return {
+        ok: false,
+        task: null,
+        needsOfflineAsr: false,
+        aborted: true,
+        reasonCode: options.abortMode === 'cancel' ? 'canceled_by_user' : 'paused_by_user',
+        reasonText: options.abortMode === 'cancel' ? '已取消' : '已暂停，点继续恢复',
+        rateLimited: false,
+        eligibleForWebFallback: false
+      };
+    }
+    const rawUrl = nonEmpty(input.url);
+    const parsed = parseHttpUrl(rawUrl);
+    if (!parsed) {
+      return {
+        ok: false,
+        task: null,
+        needsOfflineAsr: false,
+        aborted: false,
+        reasonCode: 'source_invalid',
+        reasonText: '链接格式无效 · 请检查原链接',
+        rateLimited: false,
+        eligibleForWebFallback: false
+      };
+    }
+    const url = parsed.toString();
+    const parsedSource = parseWebSource(url);
+    const sourceKey = parsedSource.ok ? parsedSource.sourceKey : `url:${url}`;
+    const queueInput: StartWebDistillInput = {
+      ...input,
+      mode: 'download_url',
+      url,
+      asrMode: 'offline'
+    };
+    let capturedOutcome: QueuePreparedResult | null = null;
+    const started = await this.withSourceStartLock(sourceKey, () =>
+      this.startDownloadUrlLocked(queueInput, url, sourceKey, {
+        awaitCompletion: true,
+        signal: options.signal,
+        abortMode: options.abortMode ?? 'cancel',
+        onOutcome: (outcome) => {
+          capturedOutcome = outcome;
+        }
+      })
+    );
+    if (capturedOutcome) return capturedOutcome;
+    if (!started.ok) {
+      const code = (started as { code?: string }).code;
+      const classification =
+        code === 'YTDLP_MISSING'
+          ? {
+              code: 'ytdlp_missing' as PrepareBatchReasonCode,
+              text: '未安装 yt-dlp · 在学习台打开',
+              rateLimited: false,
+              eligibleForWebFallback: true
+            }
+          : classifyDownloadFailure(started.error ?? '下载失败');
+      return {
+        ok: false,
+        task: started.task ?? null,
+        needsOfflineAsr: false,
+        aborted: false,
+        reasonCode: classification.code,
+        reasonText: classification.text,
+        rateLimited: classification.rateLimited,
+        eligibleForWebFallback: classification.eligibleForWebFallback
+      };
+    }
+    const ctx = this.requireContext();
+    const finalTask = started.task ? (ctx?.tasks.getTask(started.task.id) ?? started.task) : null;
+    const verifiedReady = Boolean(
+      finalTask && (finalTask.status === 'ready_for_agent' || finalTask.status === 'distilled')
+    );
+    const needsOfflineAsr = Boolean(
+      verifiedReady &&
+        finalTask &&
+        finalTask.asrMode === 'offline' &&
+        finalTask.captureAudio !== false &&
+        (finalTask.pendingAudioChunks ?? 0) > 0
+    );
+    return {
+      ok: verifiedReady,
+      task: finalTask,
+      needsOfflineAsr,
+      aborted: finalTask?.status === 'cancelled',
+      reasonCode: verifiedReady
+        ? null
+        : finalTask?.status === 'failed'
+          ? classifyDownloadFailure(finalTask.error ?? '').code
+          : 'download_failed',
+      reasonText: verifiedReady
+        ? null
+        : finalTask?.status === 'failed'
+          ? classifyDownloadFailure(finalTask.error ?? '').text
+          : (started.error ?? '下载任务未进入就绪态，请重试'),
+      rateLimited:
+        finalTask?.status === 'failed'
+          ? classifyDownloadFailure(finalTask.error ?? '').rateLimited
+          : false,
+      eligibleForWebFallback:
+        finalTask?.status === 'failed'
+          ? classifyDownloadFailure(finalTask.error ?? '').eligibleForWebFallback
+          : false
+    };
+  }
+
   private async startDownloadUrlLocked(
     input: StartWebDistillInput,
     url: string,
-    sourceKey: string
+    sourceKey: string,
+    queueOptions?: {
+      awaitCompletion?: boolean;
+      signal?: AbortSignal;
+      abortMode?: 'pause' | 'cancel';
+      onOutcome?: (outcome: QueuePreparedResult) => void;
+    }
   ): Promise<DistillTaskActionResult> {
     const ctx = this.requireContext();
     if (!ctx) return { ok: false, error: 'video-distill 插件尚未初始化' };
@@ -5953,30 +9088,40 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     if (rawFrameMode !== undefined && rawFrameMode !== null && !isFrameMode(rawFrameMode)) {
       return { ok: false, error: 'frameMode 必须是 scene / interval / hybrid 之一' };
     }
+    const rawDetectionMode: unknown = input.detectionMode;
+    if (
+      rawDetectionMode !== undefined &&
+      rawDetectionMode !== null &&
+      !isFrameMode(rawDetectionMode)
+    ) {
+      return { ok: false, error: 'detectionMode 必须是 scene / interval / hybrid 之一' };
+    }
+    const rawSensitivity: unknown = input.sensitivity;
+    if (
+      rawSensitivity !== undefined &&
+      rawSensitivity !== null &&
+      !isSceneSensitivityValue(rawSensitivity)
+    ) {
+      return { ok: false, error: 'sensitivity 必须是 low / medium / high 之一' };
+    }
     const profile = isDistillContentPresetId(input.contentProfile)
       ? input.contentProfile
       : undefined;
-    const preset = profile
-      ? resolveEffectiveDistillParams(
-          profile,
-          { useAdvanced: input.contentUseAdvanced },
-          {
-            detectionMode: input.detectionMode,
-            sensitivity: input.sensitivity,
-            intervalSeconds: input.intervalSeconds
-          }
-        )
-      : null;
-    const frameMode: FrameMode = isFrameMode(rawFrameMode)
-      ? rawFrameMode
-      : preset?.detectionMode === 'interval'
-        ? 'interval'
-        : preset?.detectionMode === 'scene'
-          ? 'scene'
-          : 'hybrid';
+    const hasCallerStrategy =
+      Boolean(profile) ||
+      input.contentUseAdvanced !== undefined ||
+      rawFrameMode != null ||
+      rawDetectionMode != null ||
+      rawSensitivity != null ||
+      input.intervalSeconds !== undefined;
+    if (profile === 'audio_only' && input.captureAudio === false) {
+      return { ok: false, error: 'audio_only 纯音频模式与 captureAudio=false 冲突' };
+    }
     const captureAudio = effectiveCaptureAudio(profile, input.captureAudio);
     const asrProvider = this.resolveAsrProvider(input.asrProvider);
     const explicitTitle = sanitizeSourceDisplayTitle(input.title);
+    const hasCustomExplicitTitle =
+      Boolean(explicitTitle) && !isPlaceholderDownloadTitle(explicitTitle, url);
     const title = explicitTitle || safeDownloadLabel(url);
     const course = sanitizeAsrCourseText(nonEmpty(input.course)) || title;
     const lesson = sanitizeSourceDisplayTitle(nonEmpty(input.lesson)) || title;
@@ -6000,8 +9145,16 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       );
     const emptyRetryable = (candidate: DistillTask): boolean =>
       sameSource(candidate) &&
-      (candidate.status === 'failed' || candidate.status === 'cancelled') &&
-      !taskHasMaterial(candidate);
+      !taskHasMaterial(candidate) &&
+      !isTaskAwaitingStrategy(candidate) &&
+      candidate.preview?.phase !== 'continuing' &&
+      !this.activeSplits.has(candidate.id) &&
+      !this.isTaskActivelyCapturing(candidate.id) &&
+      !isWebAutoCaptureTask(candidate) &&
+      (candidate.status === 'failed' ||
+        candidate.status === 'cancelled' ||
+        candidate.status === 'preparing' ||
+        candidate.status === 'queued');
     const exactRetryId = nonEmpty(input.resumeTaskId);
     const exactRetry = exactRetryId != null ? ctx.tasks.getTask(exactRetryId) : null;
     if (exactRetryId && exactRetry && !sameSource(exactRetry)) {
@@ -6022,11 +9175,49 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     const active = allTasks.find(
       (candidate) =>
         sameSource(candidate) &&
-        (candidate.status === 'queued' ||
-          candidate.status === 'preparing' ||
-          this.activeSplits.has(candidate.id))
+        (this.activeSplits.has(candidate.id) || this.isTaskActivelyCapturing(candidate.id))
     );
-    if (active) return { ok: true, task: active };
+    if (active) {
+      if (queueOptions?.awaitCompletion) {
+        const activePromise = this.activeSplitPromises.get(active.id);
+        if (activePromise) {
+          const outcome = await (queueOptions.signal
+            ? Promise.race([
+                activePromise,
+                new Promise<QueuePreparedResult>((resolve) => {
+                  const onAbort = (): void =>
+                    resolve({
+                      ok: false,
+                      task: ctx.tasks.getTask(active.id) ?? active,
+                      needsOfflineAsr: false,
+                      aborted: true,
+                      reasonCode:
+                        queueOptions.abortMode === 'cancel' ? 'canceled_by_user' : 'paused_by_user',
+                      reasonText:
+                        queueOptions.abortMode === 'cancel' ? '已取消' : '已暂停，点继续恢复',
+                      rateLimited: false,
+                      eligibleForWebFallback: false
+                    });
+                  if (queueOptions.signal!.aborted) onAbort();
+                  else queueOptions.signal!.addEventListener('abort', onAbort, { once: true });
+                })
+              ])
+            : activePromise);
+          queueOptions.onOutcome?.(outcome);
+          return {
+            ok: outcome.ok,
+            ...(outcome.task ? { task: outcome.task } : {}),
+            ...(!outcome.ok && outcome.reasonText ? { error: outcome.reasonText } : {})
+          };
+        }
+        return {
+          ok: false,
+          task: active,
+          error: '该任务正在其他流程中运行，暂不重复启动'
+        };
+      }
+      return { ok: true, task: active };
+    }
     const partial = !exactRetryId
       ? allTasks.find(
           (candidate) =>
@@ -6038,25 +9229,85 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     if (partial)
       return { ok: false, error: '原任务已有素材，请在任务详情中继续处理', task: partial };
     const prior = exactRetry ?? allTasks.find(emptyRetryable);
-    const effectiveCapture = exactRetry
+    const effectiveProfile =
+      profile ?? (!hasCallerStrategy && prior?.contentProfile ? prior.contentProfile : undefined);
+    const maxFramesResolution =
+      input.maxFrames !== undefined
+        ? this.resolveTaskMaxFrames(input.maxFrames, effectiveProfile)
+        : !hasCallerStrategy &&
+            prior?.maxFrames !== undefined &&
+            prior?.maxFrames !== null &&
+            effectiveProfile !== 'audio_only'
+          ? { ok: true as const, maxFrames: prior.maxFrames }
+          : this.resolveTaskMaxFrames(undefined, effectiveProfile);
+    if (!maxFramesResolution.ok) return { ok: false, error: maxFramesResolution.error };
+    const resolvedMaxFrames = maxFramesResolution.maxFrames;
+    const resolvedSplit = resolveLocalVideoSplitParams(
+      !hasCallerStrategy && prior
+        ? {
+            contentProfile: prior.contentProfile,
+            contentUseAdvanced: prior.contentUseAdvanced,
+            detectionMode: prior.detectionMode,
+            sensitivity: prior.sensitivity,
+            intervalSeconds: prior.intervalSeconds
+          }
+        : {
+            contentProfile: effectiveProfile,
+            contentUseAdvanced: input.contentUseAdvanced,
+            frameMode: rawFrameMode,
+            detectionMode: rawDetectionMode,
+            sensitivity: rawSensitivity,
+            intervalSeconds: input.intervalSeconds
+          }
+    );
+    const frameMode: FrameMode = resolvedSplit.frameMode;
+    const effectiveCapture = prior
       ? effectiveCaptureAudio(
-          exactRetry.contentProfile ?? profile,
-          exactRetry.captureAudio !== undefined ? exactRetry.captureAudio : captureAudio
+          hasCallerStrategy && profile ? profile : (prior.contentProfile ?? profile),
+          input.captureAudio !== undefined
+            ? input.captureAudio
+            : prior.captureAudio !== undefined
+              ? prior.captureAudio
+              : captureAudio
         )
       : captureAudio;
+    const preSample = input.preSample === true;
+    const initialPreSampleState: TaskPreviewState | null = preSample
+      ? {
+          phase: 'sampling',
+          targetSeconds: resolvePreSampleWindow(input.durationSeconds).targetSeconds,
+          sourceMode: 'download_url',
+          frameCount: 0,
+          transcriptReady: false,
+          updatedAt: new Date().toISOString()
+        }
+      : null;
     const created = prior
       ? ctx.tasks.updateTask({
           id: prior.id,
-          status: 'queued',
+          status: preSample ? 'preparing' : 'queued',
           error: null,
+          interruptedAt: null,
           progress: 0,
-          progressLabel: '排队下载视频（yt-dlp）',
+          progressLabel: preSample ? '预采样：排队下载视频（yt-dlp）' : '排队下载视频（yt-dlp）',
           source: 'download_url',
-          captureAudio: effectiveCapture
+          captureAudio: effectiveCapture,
+          ...(effectiveProfile ? { contentProfile: effectiveProfile } : {}),
+          contentUseAdvanced: resolvedSplit.contentUseAdvanced,
+          detectionMode: resolvedSplit.detectionMode ?? null,
+          sensitivity: resolvedSplit.sensitivity ?? null,
+          intervalSeconds: resolvedSplit.intervalSeconds,
+          maxFrames: resolvedMaxFrames,
+          preview: initialPreSampleState
         })!
       : ctx.tasks.createTask({
           kind: 'web_distill',
-          ...(profile ? { contentProfile: profile } : {}),
+          ...(effectiveProfile ? { contentProfile: effectiveProfile } : {}),
+          contentUseAdvanced: resolvedSplit.contentUseAdvanced,
+          ...(resolvedSplit.detectionMode ? { detectionMode: resolvedSplit.detectionMode } : {}),
+          ...(resolvedSplit.sensitivity ? { sensitivity: resolvedSplit.sensitivity } : {}),
+          intervalSeconds: resolvedSplit.intervalSeconds,
+          maxFrames: resolvedMaxFrames,
           status: 'preparing',
           title,
           subject,
@@ -6066,7 +9317,7 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
           localPath: null,
           day,
           progress: 0,
-          progressLabel: '排队下载视频（yt-dlp）',
+          progressLabel: preSample ? '预采样：排队下载视频（yt-dlp）' : '排队下载视频（yt-dlp）',
           asrMode,
           asrProvider,
           pendingAudioChunks: 0,
@@ -6074,43 +9325,154 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
           audioChunkCount: 0,
           frameLimitReached: false,
           captureAudio: effectiveCapture,
-          source: 'download_url'
+          source: 'download_url',
+          ...(initialPreSampleState ? { preview: initialPreSampleState } : {})
         } as Parameters<typeof ctx.tasks.createTask>[0]);
     const taskPackId =
       created.packId ?? this.allocatePackIdForTask(ctx, created.id, day, course, url);
     const task = ctx.tasks.updateTask({ id: created.id, packId: taskPackId }) ??
       ctx.tasks.getTask(created.id) ?? { ...created, packId: taskPackId };
     ctx.events.emit('tasks:changed', { taskId: task.id });
-    const intervalSeconds = profile
-      ? input.contentUseAdvanced
-        ? normalizeIntervalSeconds(
-            input.intervalSeconds,
-            preset?.intervalSeconds ?? DEFAULT_VIDEO_INTERVAL_SECONDS,
-            1
-          )
-        : (preset?.intervalSeconds ?? DEFAULT_VIDEO_INTERVAL_SECONDS)
-      : normalizeIntervalSeconds(input.intervalSeconds, DEFAULT_VIDEO_INTERVAL_SECONDS, 1);
+    const intervalSeconds = resolvedSplit.intervalSeconds;
     const controller = new AbortController();
+    const externalSignal = queueOptions?.signal;
+    const onExternalAbort = (): void => {
+      controller.abort();
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) controller.abort();
+      else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
     this.activeSplits.set(task.id, controller);
-    this.launchBackground(`download-url:${task.id}`, async () => {
+    const executeDownload = async (): Promise<QueuePreparedResult> => {
       try {
-        await this.runDownloadAndSplit(task, url, {
+        const dlOutcome = await this.runDownloadAndSplit(task, url, {
           day,
           title,
-          explicitTitle: Boolean(explicitTitle),
+          explicitTitle: hasCustomExplicitTitle,
           subject,
           course,
           lesson,
+          contentProfile: effectiveProfile,
+          contentUseAdvanced: resolvedSplit.contentUseAdvanced,
+          detectionMode: resolvedSplit.detectionMode,
+          sensitivity: resolvedSplit.sensitivity,
           intervalSeconds,
+          maxFrames: resolvedMaxFrames,
           frameMode,
           asrMode,
           asrProvider,
           captureAudio: effectiveCapture,
-          signal: controller.signal
+          preSample,
+          signal: controller.signal,
+          abortMode: queueOptions?.abortMode ?? 'cancel',
+          releaseActiveSplit: () => {
+            if (this.activeSplits.get(task.id) === controller) {
+              this.activeSplits.delete(task.id);
+              this.activeSplitPromises.delete(task.id);
+            }
+          }
         });
+        const liveTask = ctx.tasks.getTask(task.id) ?? task;
+        if (dlOutcome.aborted || controller.signal.aborted) {
+          return {
+            ok: false,
+            task: liveTask,
+            needsOfflineAsr: false,
+            aborted: true,
+            reasonCode:
+              queueOptions?.abortMode === 'cancel' ? 'canceled_by_user' : 'paused_by_user',
+            reasonText: queueOptions?.abortMode === 'cancel' ? '已取消' : '已暂停，点继续恢复',
+            rateLimited: false,
+            eligibleForWebFallback: false
+          };
+        }
+        if (dlOutcome.failed) {
+          return {
+            ok: false,
+            task: liveTask,
+            needsOfflineAsr: false,
+            aborted: false,
+            reasonCode: dlOutcome.code,
+            reasonText: dlOutcome.text,
+            rateLimited: dlOutcome.rateLimited,
+            eligibleForWebFallback: dlOutcome.eligibleForWebFallback
+          };
+        }
+        if (preSample && isTaskAwaitingStrategy(liveTask)) {
+          return {
+            ok: true,
+            task: liveTask,
+            needsOfflineAsr: false,
+            aborted: false,
+            reasonCode: 'awaiting_strategy',
+            reasonText: '预采样完成，等待选择蒸馏策略',
+            rateLimited: false,
+            eligibleForWebFallback: false
+          };
+        }
+        if (liveTask.status === 'failed') {
+          const classified = classifyDownloadFailure(liveTask.error ?? '下载或拆分失败');
+          return {
+            ok: false,
+            task: liveTask,
+            needsOfflineAsr: false,
+            aborted: false,
+            reasonCode: classified.code,
+            reasonText: classified.text,
+            rateLimited: classified.rateLimited,
+            eligibleForWebFallback: classified.eligibleForWebFallback
+          };
+        }
+        const verifiedReady =
+          liveTask.status === 'ready_for_agent' || liveTask.status === 'distilled';
+        if (!verifiedReady) {
+          return {
+            ok: false,
+            task: liveTask,
+            needsOfflineAsr: false,
+            aborted: false,
+            reasonCode: 'download_failed',
+            reasonText: '下载或拆分未进入就绪态，请重试',
+            rateLimited: false,
+            eligibleForWebFallback: false
+          };
+        }
+        const needsOfflineAsr =
+          liveTask.asrMode === 'offline' &&
+          liveTask.captureAudio !== false &&
+          (liveTask.pendingAudioChunks ?? 0) > 0;
+        return {
+          ok: true,
+          task: liveTask,
+          needsOfflineAsr,
+          aborted: false,
+          reasonCode: null,
+          reasonText: null,
+          rateLimited: false,
+          eligibleForWebFallback: false
+        };
       } finally {
-        if (this.activeSplits.get(task.id) === controller) this.activeSplits.delete(task.id);
+        externalSignal?.removeEventListener('abort', onExternalAbort);
+        if (this.activeSplits.get(task.id) === controller) {
+          this.activeSplits.delete(task.id);
+          this.activeSplitPromises.delete(task.id);
+        }
       }
+    };
+    const workPromise = executeDownload();
+    this.activeSplitPromises.set(task.id, workPromise);
+    if (queueOptions?.awaitCompletion) {
+      const outcome = await workPromise;
+      queueOptions.onOutcome?.(outcome);
+      return {
+        ok: outcome.ok,
+        ...(outcome.task ? { task: outcome.task } : {}),
+        ...(!outcome.ok && outcome.reasonText ? { error: outcome.reasonText } : {})
+      };
+    }
+    this.launchBackground(`download-url:${task.id}`, async () => {
+      await workPromise;
     });
     return { ok: true, task };
   }
@@ -6125,16 +9487,34 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       subject: string;
       course: string;
       lesson: string;
+      contentProfile?: DistillContentPresetId;
+      contentUseAdvanced?: boolean;
+      detectionMode?: WebDistillDetectionMode;
+      sensitivity?: SceneSensitivity;
       intervalSeconds: number;
+      maxFrames?: number;
       frameMode: FrameMode;
       asrMode: AsrMode;
       asrProvider: AsrProvider;
       captureAudio: boolean;
+      preSample?: boolean;
+      releaseActiveSplit?: () => void;
       signal: AbortSignal;
+      abortMode?: 'pause' | 'cancel';
     }
-  ): Promise<void> {
+  ): Promise<
+    | { failed: false; aborted: boolean }
+    | {
+        failed: true;
+        aborted: false;
+        code: PrepareBatchReasonCode;
+        text: string;
+        rateLimited: boolean;
+        eligibleForWebFallback: boolean;
+      }
+  > {
     const ctx = this.requireContext();
-    if (!ctx) return;
+    if (!ctx) return { failed: false, aborted: true };
     const downloadsRoot = path.join(ctx.userDataDir, 'store', 'downloads');
     try {
       fs.mkdirSync(downloadsRoot, { recursive: true });
@@ -6148,7 +9528,14 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         error: `无法创建视频下载目录：${message}`
       });
       ctx.log('video-distill-download-tempdir-error', { taskId: task.id, message });
-      return;
+      return {
+        failed: true,
+        aborted: false,
+        code: 'download_failed',
+        text: '无法创建下载临时目录',
+        rateLimited: false,
+        eligibleForWebFallback: false
+      };
     }
     // A16: per-download temp dir; cleaned up in finally (including .part fragments).
     let tempDir: string;
@@ -6164,7 +9551,14 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         error: `无法创建视频下载临时目录：${message}`
       });
       ctx.log('video-distill-download-tempdir-error', { taskId: task.id, message });
-      return;
+      return {
+        failed: true,
+        aborted: false,
+        code: 'download_failed',
+        text: '无法创建下载临时目录',
+        rateLimited: false,
+        eligibleForWebFallback: false
+      };
     }
     const safePatch = (patch: Omit<UpdateDistillTaskInput, 'id'>): DistillTask | null => {
       const live = ctx.tasks.getTask(task.id);
@@ -6180,7 +9574,7 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       const childEnv = ffmpegDir
         ? {
             ...process.env,
-            PATH: `${ffmpegDir}${path.delimiter}${process.env.PATH ?? ''}`
+            PATH: process.env.PATH ? `${process.env.PATH}${path.delimiter}${ffmpegDir}` : ffmpegDir
           }
         : undefined;
       let stdout: string;
@@ -6208,16 +9602,30 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         stdout = result.stdout;
       } catch (error) {
         if (context.signal.aborted || (error instanceof CommandError && error.kind === 'aborted')) {
-          return;
+          if (context.abortMode === 'pause') {
+            safePatch({
+              progressLabel: '已暂停，点继续恢复',
+              interruptedAt: new Date().toISOString()
+            });
+          }
+          return { failed: false, aborted: true };
         }
         const message = describeYtDlpFailure(error);
+        const classified = classifyDownloadFailure(error);
         safePatch({
           status: 'failed',
           progressLabel: '下载失败',
           error: message
         });
         ctx.log('video-distill-download-failed', { taskId: task.id, message });
-        return;
+        return {
+          failed: true,
+          aborted: false,
+          code: classified.code,
+          text: classified.text,
+          rateLimited: classified.rateLimited,
+          eligibleForWebFallback: classified.eligibleForWebFallback
+        };
       }
       const visible = fs.readdirSync(tempDir).filter((name) => !name.endsWith('.part'));
       const downloaded = visible
@@ -6245,7 +9653,14 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
           progressLabel: '下载失败',
           error: message
         });
-        return;
+        return {
+          failed: true,
+          aborted: false,
+          code: 'unsupported_direct_download',
+          text: '不支持直下 · 在学习台打开',
+          rateLimited: false,
+          eligibleForWebFallback: true
+        };
       }
       let metadataTitle = '';
       const infoFile = visible.find((name) => name.endsWith('.info.json'));
@@ -6261,46 +9676,237 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
           metadataTitle = '';
         }
       }
-      const resolvedTitle = context.explicitTitle ? context.title : metadataTitle || context.title;
+      const upgradedTitle = resolveDownloadTitleUpgrade({
+        url,
+        initialTitle: context.title,
+        explicitTitle: context.explicitTitle,
+        initialCourse: context.course,
+        initialLesson: context.lesson,
+        metadataTitle
+      });
+      const resolvedTitle = upgradedTitle.title;
+      const resolvedCourse = upgradedTitle.course;
+      const resolvedLesson = upgradedTitle.lesson;
       const filePath = downloaded[0]!;
+      const current = ctx.tasks.getTask(task.id);
+      if (!current || current.status === 'cancelled') return { failed: false, aborted: true };
+      if (context.preSample) {
+        let stagedSourcePath: string;
+        try {
+          stagedSourcePath = stageDownloadedSourceFile(ctx.userDataDir, task.id, filePath);
+        } catch (stageError) {
+          const message = sanitizeDownloadMessage(errorMessage(stageError), 240);
+          safePatch({
+            status: 'failed',
+            progressLabel: '预采样保存下载文件失败',
+            preview: null,
+            error: `保存预采样源文件失败：${message}`
+          });
+          return {
+            failed: true,
+            aborted: false,
+            code: 'download_failed',
+            text: '保存预采样源文件失败',
+            rateLimited: false,
+            eligibleForWebFallback: false
+          };
+        }
+        safePatch({
+          progress: 35,
+          progressLabel: '视频已下载，开始轻量预采样',
+          ...(resolvedTitle && resolvedTitle !== task.title ? { title: resolvedTitle } : {}),
+          ...(upgradedTitle.upgraded && resolvedCourse && resolvedCourse !== task.course
+            ? { course: resolvedCourse }
+            : {}),
+          ...(upgradedTitle.upgraded && resolvedLesson && resolvedLesson !== task.lesson
+            ? { lesson: resolvedLesson }
+            : {}),
+          preview: {
+            phase: 'sampling',
+            targetSeconds: current.preview?.targetSeconds ?? resolvePreSampleWindow(null).targetSeconds,
+            sourceMode: 'download_url',
+            stagedSourcePath,
+            frameCount: 0,
+            transcriptReady: false,
+            updatedAt: new Date().toISOString()
+          }
+        });
+        try {
+          const previewResult = await runPreviewSplit({
+            ctx,
+            task: ctx.tasks.getTask(task.id) ?? current,
+            filePath: stagedSourcePath,
+            userDataDir: ctx.userDataDir,
+            course: sanitizeAsrCourseText(context.course),
+            contentProfile: context.contentProfile ?? current.contentProfile,
+            captureAudio: context.captureAudio,
+            runAsr: context.captureAudio,
+            asrProvider: context.asrProvider,
+            signal: context.signal,
+            isCancelled: () => {
+              const live = ctx.tasks.getTask(task.id);
+              return !live || live.status === 'cancelled';
+            }
+          });
+          if (context.signal.aborted) {
+            const live = ctx.tasks.getTask(task.id);
+            if (live?.status === 'cancelled') {
+              cleanupPreviewArtifacts(ctx.userDataDir, task.id);
+            } else if (context.abortMode === 'pause') {
+              safePatch({
+                progressLabel: '已暂停，点继续恢复',
+                interruptedAt: new Date().toISOString()
+              });
+            }
+            return { failed: false, aborted: true };
+          }
+          // Release activeSplits BEFORE publishing awaiting_strategy.
+          context.releaseActiveSplit?.();
+          const liveAfter = ctx.tasks.getTask(task.id);
+          if (!liveAfter || liveAfter.status === 'cancelled') {
+            cleanupPreviewArtifacts(ctx.userDataDir, task.id);
+            return { failed: false, aborted: true };
+          }
+          safePatch({
+            status: 'preparing',
+            progress: 100,
+            progressLabel: '预采样完成，等待选择蒸馏策略',
+            durationSeconds: previewResult.durationSeconds ?? liveAfter.durationSeconds,
+            interruptedAt: null,
+            error: null,
+            preview: {
+              phase: 'awaiting_strategy',
+              targetSeconds: previewResult.targetSeconds,
+              capturedSeconds: previewResult.capturedSeconds,
+              sourceMode: 'download_url',
+              stagedSourcePath,
+              frameCount: previewResult.frameCount,
+              transcriptReady: previewResult.transcriptReady,
+              transcriptError: previewResult.transcriptError,
+              updatedAt: new Date().toISOString()
+            }
+          });
+          return { failed: false, aborted: false };
+        } catch (previewError) {
+          if (previewError instanceof SplitCancelledError || context.signal.aborted) {
+            const live = ctx.tasks.getTask(task.id);
+            if (live?.status === 'cancelled') {
+              cleanupPreviewArtifacts(ctx.userDataDir, task.id);
+            }
+            return { failed: false, aborted: true };
+          }
+          cleanupPreviewArtifacts(ctx.userDataDir, task.id);
+          const message = sanitizeDownloadMessage(errorMessage(previewError), 300);
+          safePatch({
+            status: 'failed',
+            progressLabel: '预采样失败',
+            preview: null,
+            error: message
+          });
+          ctx.log('video-distill-presample-failed', {
+            taskId: task.id,
+            sourceMode: 'download_url',
+            message
+          });
+          return {
+            failed: true,
+            aborted: false,
+            code: 'download_failed',
+            text: message || '预采样失败',
+            rateLimited: false,
+            eligibleForWebFallback: false
+          };
+        }
+      }
       safePatch({
         progress: 35,
         progressLabel: '视频已下载，开始 FFmpeg 抽帧与转写',
-        ...(resolvedTitle && resolvedTitle !== task.title ? { title: resolvedTitle } : {})
+        ...(resolvedTitle && resolvedTitle !== task.title ? { title: resolvedTitle } : {}),
+        ...(upgradedTitle.upgraded && resolvedCourse && resolvedCourse !== task.course
+          ? { course: resolvedCourse }
+          : {}),
+        ...(upgradedTitle.upgraded && resolvedLesson && resolvedLesson !== task.lesson
+          ? { lesson: resolvedLesson }
+          : {})
       });
-      const current = ctx.tasks.getTask(task.id);
-      if (!current || current.status === 'cancelled') return;
       await runLocalVideoSplitSafe({
         ctx,
-        task: { ...current, title: resolvedTitle || current.title },
+        task: {
+          ...current,
+          ...(context.contentProfile ? { contentProfile: context.contentProfile } : {}),
+          title: resolvedTitle || current.title,
+          ...(upgradedTitle.upgraded && resolvedCourse ? { course: resolvedCourse } : {}),
+          ...(upgradedTitle.upgraded && resolvedLesson ? { lesson: resolvedLesson } : {})
+        },
         filePath,
         sourceUrl: url,
         day: context.day,
         title: resolvedTitle || current.title,
         subject: context.subject,
+        // Keep the initial pack-allocation course on generated cards so
+        // packIdFor(day, card.course, card.courseUrl) always matches task.packId,
+        // while task.title / task.course / task.lesson carry the real metadata title.
         course: sanitizeAsrCourseText(context.course),
-        lesson: context.lesson,
+        lesson: resolvedLesson,
+        contentProfile: context.contentProfile ?? current.contentProfile,
+        contentUseAdvanced: context.contentUseAdvanced,
         frameMode: context.frameMode,
+        detectionMode: context.detectionMode,
+        sensitivity: context.sensitivity,
         intervalSeconds: context.intervalSeconds,
+        maxFrames:
+          context.maxFrames ??
+          (context.contentProfile === 'audio_only' ? 0 : this.resolveDefaultMaxFrames()),
         runAsr: context.captureAudio && context.asrMode === 'realtime',
         asrMode: context.asrMode,
         asrProvider: context.asrProvider,
+        ...(this.options.resolveLocalFallbackProvider
+          ? { resolveLocalFallbackProvider: this.options.resolveLocalFallbackProvider }
+          : {}),
         captureAudio: context.captureAudio,
+        origin: 'download_url',
         signal: context.signal,
         isCancelled: () => {
           const live = ctx.tasks.getTask(task.id);
           return !live || live.status === 'cancelled';
         }
       });
+      if (context.signal.aborted) {
+        if (context.abortMode === 'pause') {
+          safePatch({
+            progressLabel: '已暂停，点继续恢复',
+            interruptedAt: new Date().toISOString()
+          });
+        }
+        return { failed: false, aborted: true };
+      }
+      return { failed: false, aborted: false };
     } catch (error) {
-      if (context.signal.aborted) return;
+      if (context.signal.aborted) {
+        if (context.abortMode === 'pause') {
+          safePatch({
+            progressLabel: '已暂停，点继续恢复',
+            interruptedAt: new Date().toISOString()
+          });
+        }
+        return { failed: false, aborted: true };
+      }
       const message = sanitizeDownloadMessage(errorMessage(error), 300);
+      const classified = classifyDownloadFailure(error);
       safePatch({
         status: 'failed',
         progressLabel: '下载处理失败',
         error: message
       });
       ctx.log('video-distill-download-error', { taskId: task.id, message });
+      return {
+        failed: true,
+        aborted: false,
+        code: classified.code,
+        text: classified.text,
+        rateLimited: classified.rateLimited,
+        eligibleForWebFallback: classified.eligibleForWebFallback
+      };
     } finally {
       try {
         fs.rmSync(tempDir, { recursive: true, force: true });
@@ -6468,6 +10074,14 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         patchTask(ctx, session.taskId, {
           status: 'failed',
           progressLabel: '自动截屏结束但没有任何画面',
+          ...(session.tailUnconfirmedWarning
+            ? {
+                coverageNote: this.mergeCoverageNoteWarning(
+                  updatedTask.coverageNote,
+                  session.tailUnconfirmedWarning
+                )
+              }
+            : {}),
           error:
             '没有截到任何画面帧（captureFrame 返回 null 或连续画面全部被去重）；请确认课程页正在播放后重试'
         });
@@ -6484,6 +10098,14 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
             frames: session.capturedFrames,
             pendingAudioChunks: session.pendingAudioChunks
           }),
+          ...(session.tailUnconfirmedWarning
+            ? {
+                coverageNote: this.mergeCoverageNoteWarning(
+                  updatedTask.coverageNote,
+                  session.tailUnconfirmedWarning
+                )
+              }
+            : {}),
           error: null
         });
       }
@@ -6528,6 +10150,7 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         beforeRatio
       )} ${coverageNote}`;
     }
+    coverageNote = this.mergeCoverageNoteWarning(coverageNote, session.tailUnconfirmedWarning);
     const finalProgressLabel =
       tracker && tracker.autoStopTriggered
         ? '定向缺口补录已停止，等待核验排空与覆盖率'
@@ -6545,6 +10168,8 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       audioChunkCount: session.audioChunkCount,
       frameLimitReached: session.frameLimitReached,
       replacedFrames: session.replacedFrames,
+      maxFrames: session.framePolicy.kind === 'bounded' ? session.framePolicy.limit : 0,
+      samplingStats: this.buildSamplingSummary(session),
       ...(session.mediaKey ? { mediaKey: session.mediaKey } : {}),
       durationSeconds: finalDurationSeconds,
       coverageNote,
@@ -6706,12 +10331,75 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     return pending;
   }
 
-  async stopWebDistill(): Promise<{ ok: boolean; stoppedTaskId: string | null }> {
+  async stopWebDistill(options?: {
+    expectedTaskId?: string;
+    expectedCaptureSessionId?: string;
+    tailUnconfirmedWarning?: string;
+    stopReason?: string;
+  }): Promise<{ ok: boolean; stoppedTaskId: string | null }> {
     const ctx = this.ctx;
+    if (!ctx) return { ok: true, stoppedTaskId: null };
+    const expectedTaskId = nonEmpty(options?.expectedTaskId);
+    const expectedCaptureSessionId = nonEmpty(options?.expectedCaptureSessionId);
     const session = this.session;
-    if (!ctx || !session) return { ok: true, stoppedTaskId: null };
+    if (!session) {
+      // Idempotent finalizeOnce join: if the caller targets a session already
+      // draining/finalizing, await that exact finalizePromise instead of returning null.
+      const finalizing = expectedTaskId
+        ? this.finalizingSessions.get(expectedTaskId)
+        : this.finalizingSessions.size === 1
+          ? [...this.finalizingSessions.values()][0]
+          : undefined;
+      if (
+        finalizing &&
+        (!expectedCaptureSessionId || finalizing.captureSessionId === expectedCaptureSessionId)
+      ) {
+        if (finalizing.preSampleFinalizePromise) {
+          const pre = await finalizing.preSampleFinalizePromise;
+          return { ok: pre.ok, stoppedTaskId: pre.taskId };
+        }
+        if (finalizing.finalizePromise) return finalizing.finalizePromise;
+        const job = this.finalizingPromises.get(finalizing.taskId);
+        if (job) {
+          await job.catch(() => undefined);
+          return { ok: true, stoppedTaskId: finalizing.taskId };
+        }
+        return { ok: true, stoppedTaskId: finalizing.taskId };
+      }
+      return { ok: true, stoppedTaskId: null };
+    }
+    if (
+      (expectedTaskId && session.taskId !== expectedTaskId) ||
+      (expectedCaptureSessionId && session.captureSessionId !== expectedCaptureSessionId)
+    ) {
+      return { ok: false, stoppedTaskId: null };
+    }
+    if (session.preSample) {
+      const pre = await this.finalizePreSampleSession({
+        expectedTaskId: session.taskId,
+        expectedCaptureSessionId: session.captureSessionId,
+        stopReason: nonEmpty(options?.stopReason) || 'stop'
+      });
+      return { ok: pre.ok, stoppedTaskId: pre.taskId };
+    }
+    if (session.finalizePromise) return session.finalizePromise;
+    const tailWarning = nonEmpty(options?.tailUnconfirmedWarning);
+    if (tailWarning) {
+      session.tailUnconfirmedWarning = this.mergeCoverageNoteWarning(
+        session.tailUnconfirmedWarning,
+        tailWarning
+      );
+      session.tailConfirmed = false;
+    }
+    // Iron law #1: synchronously shut write gates and cancel timers BEFORE any await.
     this.session = null;
+    session.acceptingFrames = false;
     session.stopped = true;
+    session.stopReason = session.stopReason || nonEmpty(options?.stopReason) || 'stop';
+    if (session.visualProbe) {
+      session.visualProbe.reprobePending = false;
+      session.visualProbe.reprobeBaseCardId = null;
+    }
     clearTimeout(session.timer);
     session.stopRequestedAt = Date.now();
     session.lastChunkAt = session.lastChunkAt ?? session.stopRequestedAt;
@@ -6725,50 +10413,55 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     }
     this.finalizingSessions.set(stoppedTaskId, session);
     ctx.events.emit('tasks:changed', { taskId: stoppedTaskId });
-    let background = false;
-    try {
-      if (session.audioPending > 0 || session.inFlightChunks.size > 0) {
-        this.beginBackgroundFinalize(ctx, session);
-        background = true;
-        return { ok: true, stoppedTaskId };
-      }
-      // Keep the reception window open briefly for a final chunk in transit.
-      const graceMs = session.captureAudio
-        ? Math.max(0, this.options.finalChunkGraceMs ?? FINAL_CHUNK_GRACE_MS)
-        : 0;
-      if (graceMs > 0 && !session.receptionClosed && !session.finalChunkReceived) {
-        await this.waitForReceptionClose(session, graceMs);
-      }
-      if (session.audioPending > 0 || session.inFlightChunks.size > 0) {
-        this.beginBackgroundFinalize(ctx, session);
-        background = true;
-        return { ok: true, stoppedTaskId };
-      }
-      session.receptionClosed = true;
-      session.audioClosed = true;
-      if (this.finalizingSessions.get(stoppedTaskId) !== session)
-        return { ok: true, stoppedTaskId };
-      this.finalizingSessions.delete(stoppedTaskId);
-      // A deliberate stop (or a graceful window close routed through stop) is
-      // not a crash: clear the resume marker in the same task row.
+    const finalizeRun = async (): Promise<{ ok: boolean; stoppedTaskId: string | null }> => {
+      let background = false;
       try {
-        ctx.tasks.updateTask({ id: stoppedTaskId, interruptedAt: null });
-      } catch {
-        // Best effort only.
-      }
-      this.finalizeStoppedSession(ctx, session);
-      this.forgetSessionIfCurrent(session);
-      return { ok: true, stoppedTaskId };
-    } finally {
-      if (!background) {
-        if (this.finalizingSessions.get(stoppedTaskId) === session) {
-          session.audioClosed = true;
-          session.receptionClosed = true;
-          this.finalizingSessions.delete(stoppedTaskId);
+        if (session.audioPending > 0 || session.inFlightChunks.size > 0) {
+          this.beginBackgroundFinalize(ctx, session);
+          background = true;
+          return { ok: true, stoppedTaskId };
         }
-        if (session.backfillLease) releaseTaskOperationLease(session.backfillLease);
+        // Keep the reception window open briefly for a final chunk in transit.
+        const graceMs = session.captureAudio
+          ? Math.max(0, this.options.finalChunkGraceMs ?? FINAL_CHUNK_GRACE_MS)
+          : 0;
+        if (graceMs > 0 && !session.receptionClosed && !session.finalChunkReceived) {
+          await this.waitForReceptionClose(session, graceMs);
+        }
+        if (session.audioPending > 0 || session.inFlightChunks.size > 0) {
+          this.beginBackgroundFinalize(ctx, session);
+          background = true;
+          return { ok: true, stoppedTaskId };
+        }
+        session.receptionClosed = true;
+        session.audioClosed = true;
+        if (this.finalizingSessions.get(stoppedTaskId) !== session) {
+          return { ok: true, stoppedTaskId };
+        }
+        this.finalizingSessions.delete(stoppedTaskId);
+        // A deliberate stop (or a graceful window close routed through stop) is
+        // not a crash: clear the resume marker in the same task row.
+        try {
+          ctx.tasks.updateTask({ id: stoppedTaskId, interruptedAt: null });
+        } catch {
+          // Best effort only.
+        }
+        this.finalizeStoppedSession(ctx, session);
+        this.forgetSessionIfCurrent(session);
+        return { ok: true, stoppedTaskId };
+      } finally {
+        if (!background) {
+          if (this.finalizingSessions.get(stoppedTaskId) === session) {
+            session.audioClosed = true;
+            session.receptionClosed = true;
+            this.finalizingSessions.delete(stoppedTaskId);
+          }
+          if (session.backfillLease) releaseTaskOperationLease(session.backfillLease);
+        }
       }
-    }
+    };
+    session.finalizePromise = finalizeRun();
+    return session.finalizePromise;
   }
 
   /**
@@ -6884,7 +10577,11 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     this.startingAutoCapture = true;
     try {
       if (this.session && !this.session.stopped) {
-        await this.stopWebDistill();
+        await this.stopWebDistill({
+          expectedTaskId: this.session.taskId,
+          expectedCaptureSessionId: this.session.captureSessionId,
+          stopReason: 'backfill_replace'
+        });
       }
       // 同任务若仍有正在封口的旧会话，等它落盘后再改回 preparing，避免状态被回写覆盖。
       const priorDrain = await this.waitForSessionAudioDrain(task.id);
@@ -6950,6 +10647,15 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       const startedAt = new Date().toISOString();
       const session: AutoCaptureSession = {
         taskId: liveTask.id,
+        framePolicy: audioOnlyProfile ? { kind: 'none' } : { kind: 'bounded', limit: backfillFrameBudget },
+        manualFrames: 0,
+        sawPlayingOrProgress: false,
+        maxObservedAnchor: null,
+        endedArmed: false,
+        acceptingFrames: !audioOnlyProfile,
+        stopReason: null,
+        tailConfirmed: null,
+        finalizePromise: null,
         captureSessionId: this.allocateCaptureSessionId(),
         generation: this.nextSessionGeneration(liveTask.id),
         day: liveTask.day,
@@ -7018,6 +10724,7 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         lastCheckedAnchor: null,
         lastCheckWallMs: null,
         lastCaptureAnchor: null,
+        visualProbe: null,
         framePool: null,
         replacedFrames: liveTask.replacedFrames ?? 0,
         poolProbeSkips: 0,
@@ -7063,6 +10770,7 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         timer: setTimeout(() => undefined, 0),
         pollMs
       };
+      session.visualProbe = this.createVisualProbeSession(session);
       this.session = session;
       this.sessionsByTask.set(liveTask.id, session);
       this.sessionCardIndex.set(liveTask.id, session.cardIds);
@@ -7238,7 +10946,11 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
   ): Promise<void> {
     const tracker = session.backfillTarget;
     if (!tracker) return;
-    const stopped = await this.stopWebDistill();
+    const stopped = await this.stopWebDistill({
+      expectedTaskId: session.taskId,
+      expectedCaptureSessionId: session.captureSessionId,
+      stopReason: 'backfill_complete'
+    });
     if (stopped.stoppedTaskId !== session.taskId) return;
     let drain = await this.waitForSessionAudioDrain(session.taskId);
     // Astra #06 P2-03: a late generic finalizer must never overwrite the
@@ -8067,15 +11779,27 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         : Array.isArray(rawWav)
           ? Buffer.from(rawWav as number[])
           : null;
-    const receivedWavSha256 = wavSha256Of(
-      receivedWav && receivedWav.length >= 128 ? receivedWav : null
-    );
     const receivedDuration = Number(payload.durationSeconds);
+    // #11: Allow non-empty, non-silent short final tails (< 0.5s) from background
+    // recording to persist instead of being short-circuited as empty closure ACKs.
+    const isShortNonSilentBgFinal =
+      session.isBackground === true &&
+      payload.final === true &&
+      Number.isFinite(receivedDuration) &&
+      receivedDuration > 0 &&
+      receivedDuration < 0.5 &&
+      hasNonSilentPcmWav(receivedWav);
+    const receivedWavSha256 = wavSha256Of(
+      receivedWav && (isShortNonSilentBgFinal ? receivedWav.length > 44 : receivedWav.length >= 128)
+        ? receivedWav
+        : null
+    );
     const receivedStart = Number(payload.videoStartSeconds);
     const receivedEnd = Number(payload.videoEndSeconds);
     const receivedRate = Number(payload.playbackRate ?? 1);
     const emptyFinalTail =
       payload.final === true &&
+      !isShortNonSilentBgFinal &&
       (!receivedWav ||
         receivedWav.length < 128 ||
         !Number.isFinite(receivedDuration) ||
@@ -8196,6 +11920,108 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         };
       }
     }
+    if (
+      session.tailWindowOpen &&
+      typeof session.tailWindowDeadlineAt === 'number' &&
+      Date.now() > session.tailWindowDeadlineAt
+    ) {
+      session.tailWindowOpen = false;
+      session.tailWindowDeadlineAt = null;
+      session.audioClosed = true;
+      session.receptionClosed = true;
+      this.notifyReception(session);
+    }
+    const hasPayloadQuarantineEpoch = payload.quarantineEpoch !== undefined;
+    const payloadQuarantineEpoch =
+      typeof payload.quarantineEpoch === 'number' &&
+      Number.isInteger(payload.quarantineEpoch) &&
+      payload.quarantineEpoch >= 0
+        ? payload.quarantineEpoch
+        : undefined;
+    const sessionQuarantineEpoch = session.audioQuarantineEpoch ?? 0;
+    const isEmptyQuarantineClosure =
+      payload.final === true &&
+      (payload.splitReason === 'stop' ||
+        payload.splitReason === 'lesson_switch' ||
+        payload.splitReason === 'media_switch') &&
+      (!receivedWav ||
+        receivedWav.length < 128 ||
+        !Number.isFinite(receivedDuration) ||
+        receivedDuration < 0.5);
+    if (!isEmptyQuarantineClosure && hasPayloadQuarantineEpoch && payloadQuarantineEpoch === undefined) {
+      return {
+        ok: false,
+        persisted: false,
+        ...sessionEcho,
+        error: '检测到无效的隔离代次值（必须为非负整数），已拒绝混入当前任务'
+      };
+    }
+    if (session.audioQuarantined === true) {
+      if (!isEmptyQuarantineClosure) {
+        return {
+          ok: false,
+          persisted: false,
+          ...sessionEcho,
+          error: '检测到媒体身份冲突或待确认边界，已暂时冻结音频写入'
+        };
+      }
+    }
+    // Astra Final P1-1: for foreground audio-bearing packets, require an EXACT
+    // match against the current session's server-issued quarantine epoch so
+    // stale or cross-session epoch values can never bypass isolation.
+    const hasAudioBytes =
+      receivedWav !== null &&
+      receivedWav.length >= 128 &&
+      Number.isFinite(receivedDuration) &&
+      receivedDuration >= 0.5;
+    const isForegroundAudioPacket =
+      session.isBackground !== true && !isEmptyQuarantineClosure && hasAudioBytes;
+    if (
+      !isEmptyQuarantineClosure &&
+      ((payloadQuarantineEpoch !== undefined &&
+        payloadQuarantineEpoch !== sessionQuarantineEpoch) ||
+        (isForegroundAudioPacket &&
+          sessionQuarantineEpoch > 0 &&
+          payloadQuarantineEpoch === undefined))
+    ) {
+      return {
+        ok: false,
+        persisted: false,
+        ...sessionEcho,
+        error: '检测到跨隔离区间或代次不匹配的迟到音频分片，已拒绝混入当前任务'
+      };
+    }
+    if (session.writesFrozen === true && payload.final !== true) {
+      // P1-05: allow draining a pre-freeze queued tail packet ONLY when it matches
+      // this exact capture session, renderer generation, quarantine epoch, open
+      // bounded drain deadline, non-duplicate chunkSeq, and cutoff anchor.
+      const withinDrainWindow =
+        typeof session.frozenTailDeadlineAt === 'number' &&
+        Date.now() <= session.frozenTailDeadlineAt;
+      const validPreFreezeSeq =
+        chunkSeq !== null && chunkSeq > 0 && !session.seenChunkSeq.has(chunkSeq);
+      const validCutoffAnchor =
+        typeof session.frozenCutoffAnchorSeconds === 'number' &&
+        Number.isFinite(receivedEnd) &&
+        receivedEnd <= session.frozenCutoffAnchorSeconds + 0.5;
+      const canDrainPreFreezeTail =
+        sameCaptureSession &&
+        !session.finalChunkReceived &&
+        !session.audioClosed &&
+        !session.receptionClosed &&
+        session.rendererReloadedAt === null &&
+        withinDrainWindow &&
+        validPreFreezeSeq &&
+        validCutoffAnchor;
+      if (!canDrainPreFreezeTail) {
+        return {
+          ok: false,
+          persisted: false,
+          ...sessionEcho,
+          error: '会话正在收尾封口，已拒绝新音频分片写入'
+        };
+      }
+    }
     if (session.audioClosed || session.receptionClosed) {
       // R6 P1-2: the same session can legitimately send a second final (the
       // renderer's own lesson-switch flush followed by the main-requested
@@ -8204,10 +12030,11 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       // final with fresh audio after reload must never be confirmed as the old
       // tail; it is rejected instead of silently dropped-and-ACKed.
       const emptyClosureAck =
-        !receivedWav ||
-        receivedWav.length < 128 ||
-        !Number.isFinite(receivedDuration) ||
-        receivedDuration < 0.5;
+        !isShortNonSilentBgFinal &&
+        (!receivedWav ||
+          receivedWav.length < 128 ||
+          !Number.isFinite(receivedDuration) ||
+          receivedDuration < 0.5);
       if (
         payload.final === true &&
         sameCaptureSession &&
@@ -8237,6 +12064,7 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     const durationSeconds = Number(payload.durationSeconds);
     if (
       payload.final === true &&
+      !isShortNonSilentBgFinal &&
       (!wav || wav.length < 128 || !Number.isFinite(durationSeconds) || durationSeconds < 0.5)
     ) {
       if (session.rendererReloadedAt !== null) {
@@ -8285,18 +12113,25 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         ...sessionEcho
       };
     }
-    if (!wav || wav.length < 128) {
+    if (!wav || (isShortNonSilentBgFinal ? wav.length <= 44 : wav.length < 128)) {
       return {
         ok: false,
         ...sessionEcho,
-        error: '音频分片无效：WAV 数据至少需要 128 字节'
+        error: isShortNonSilentBgFinal
+          ? '音频分片无效：WAV 数据不能为空'
+          : '音频分片无效：WAV 数据至少需要 128 字节'
       };
     }
-    if (!Number.isFinite(durationSeconds) || durationSeconds < 0.5) {
+    if (
+      !Number.isFinite(durationSeconds) ||
+      (isShortNonSilentBgFinal ? durationSeconds <= 0 : durationSeconds < 0.5)
+    ) {
       return {
         ok: false,
         ...sessionEcho,
-        error: '音频分片无效：durationSeconds 必须 ≥ 0.5'
+        error: isShortNonSilentBgFinal
+          ? '音频分片无效：durationSeconds 必须 > 0'
+          : '音频分片无效：durationSeconds 必须 ≥ 0.5'
       };
     }
     const windowEndRaw = Number(payload.windowEndSeconds);
@@ -8375,6 +12210,62 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         ok: false,
         ...sessionEcho,
         error: '任务已取消，音频分片未写入'
+      };
+    }
+
+    if (session.preSample) {
+      const chunks = session.preSampleAudioChunks ?? [];
+      session.preSampleAudioChunks = chunks;
+      const maxPreSampleBytes = 4 * 1024 * 1024;
+      const nextBytes = (session.preSampleAudioBytes ?? 0) + wav.length;
+      if (nextBytes <= maxPreSampleBytes) {
+        chunks.push({
+          wav: Buffer.from(wav),
+          startSeconds: videoStartSeconds,
+          endSeconds: videoEndSeconds,
+          durationSeconds,
+          chunkSeq
+        });
+        session.preSampleAudioBytes = nextBytes;
+      }
+      session.preSampleAudioSeconds = round2((session.preSampleAudioSeconds ?? 0) + durationSeconds);
+      session.preSampleCapturedSeconds = Math.max(
+        session.preSampleCapturedSeconds ?? 0,
+        videoEndSeconds
+      );
+      if (chunkSeq !== null && sameCaptureSession) {
+        session.seenChunkSeq.add(chunkSeq);
+        session.acceptedChunkFingerprints.set(chunkSeq, {
+          videoStartSeconds,
+          videoEndSeconds,
+          durationSeconds,
+          playbackRate,
+          wavSha256: wavSha256Of(wav),
+          final: payload.final === true
+        });
+      }
+      session.lastChunkAt = Date.now();
+      session.coveredAudioRanges = mergeTimeRanges([
+        ...session.coveredAudioRanges,
+        [videoStartSeconds, videoEndSeconds]
+      ]);
+      if (payload.final === true) {
+        this.sealFinalTailChunk(session, payload, {
+          payloadFlushRequestId,
+          chunkSeq: null,
+          sameCaptureSession
+        });
+      }
+      const targetSec = session.preSampleTargetSeconds ?? resolvePreSampleWindow(session.observedDurationSeconds).targetSeconds;
+      if (videoEndSeconds >= targetSec && !session.preSampleFinalized && !session.preSampleFinalizePromise) {
+        this.triggerPreSampleBoundary(session, 'pre_sample_target', videoEndSeconds);
+      }
+      return {
+        ok: true,
+        persisted: true,
+        segments: 0,
+        audioSeconds: session.preSampleAudioSeconds,
+        ...sessionEcho
       };
     }
 
@@ -8512,6 +12403,8 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     taskId: string,
     captureSessionId: string
   ): AutoCaptureSession | null {
+    const bg = this.backgroundSessions.get(captureSessionId);
+    if (bg && bg.taskId === taskId) return bg;
     if (
       this.session &&
       this.session.taskId === taskId &&
@@ -8593,6 +12486,9 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     singleVideoUrl?: string | null;
     durationSeconds?: number | null;
     pageUrl?: string | null;
+    titleVerified?: boolean;
+    titleOwnerId?: string | null;
+    identityConflict?: boolean;
   }): boolean {
     const ctx = this.ctx;
     const session = this.session;
@@ -8616,7 +12512,67 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       session.mediaKey = incomingKey;
       changed = true;
     }
-    const title = normalizeMediaTitle(media.title);
+    if (media.identityConflict === false && session.boundaryQuarantined) {
+      session.boundaryQuarantined = false;
+      session.boundaryQuarantineReason = null;
+      session.audioQuarantined = false;
+      session.mediaIdentityConflict = false;
+      changed = true;
+    } else if (
+      media.identityConflict === undefined &&
+      session.boundaryQuarantined &&
+      session.boundaryQuarantineReason === 'src_duration_jump' &&
+      (!session.mediaKey || !incomingKey || session.mediaKey === incomingKey)
+    ) {
+      session.boundaryQuarantined = false;
+      session.boundaryQuarantineReason = null;
+      session.audioQuarantined = false;
+      session.mediaIdentityConflict = false;
+      changed = true;
+    }
+    const titleBlocked = media.titleVerified === false || media.identityConflict === true;
+    if (media.identityConflict === true) {
+      // P1-02: quarantine frame/audio writes while DOM identity conflicts with page URL.
+      session.boundaryQuarantined = true;
+      session.boundaryQuarantineReason = 'identity_conflict';
+      if (session.audioQuarantined !== true) {
+        session.audioQuarantineEpoch = (session.audioQuarantineEpoch ?? 0) + 1;
+      }
+      session.audioQuarantined = true;
+      if (session.mediaIdentityConflict !== true) {
+        session.mediaIdentityConflict = true;
+        changed = true;
+      }
+      if (session.mediaTitleVerified !== false) {
+        session.mediaTitleVerified = false;
+        changed = true;
+      }
+      return changed;
+    } else if (media.titleVerified === false) {
+      if (session.mediaTitleVerified !== false) {
+        session.mediaTitleVerified = false;
+        changed = true;
+      }
+      if (media.identityConflict === false && session.mediaIdentityConflict !== false) {
+        session.mediaIdentityConflict = false;
+        changed = true;
+      }
+    } else if (media.titleVerified === true) {
+      if (session.mediaTitleVerified !== true) {
+        session.mediaTitleVerified = true;
+        changed = true;
+      }
+      if (media.identityConflict === false && session.mediaIdentityConflict !== false) {
+        session.mediaIdentityConflict = false;
+        changed = true;
+      }
+      const ownerId = nonEmpty(media.titleOwnerId);
+      if (ownerId && ownerId !== session.mediaTitleOwnerId) {
+        session.mediaTitleOwnerId = ownerId;
+        changed = true;
+      }
+    }
+    const title = titleBlocked ? null : normalizeMediaTitle(media.title);
     if (title && title !== session.mediaTitle) {
       session.mediaTitle = title;
       if (
@@ -8751,7 +12707,9 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     if (!card) return;
     if (card.taskId && card.taskId !== task.id) return;
     if (row.source === 'local-video-split' && chunkStore) {
-      const okRows = chunkStore.listAudioChunks(task.id, { statuses: ['ok'] });
+      const okRows = chunkStore
+        .listAudioChunks(task.id, { statuses: ['ok'] })
+        .filter((item) => item.cardId === card.id);
       const merged = mergeChunkTranscripts(
         okRows.map((okRow) => ({
           index: okRow.chunkIndex,
@@ -8761,7 +12719,7 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         }))
       );
       ctx.store.setTranscript(card.day, card.id, merged, card.audio, {
-        audioWindowStart: card.audioWindowStart ?? 0,
+        audioWindowStart: card.audio ? (card.audioWindowStart ?? 0) : null,
         audioDurationSeconds: card.audioDurationSeconds,
         transcriptSource,
         transcriptTimeBase: 'course_absolute'
@@ -8835,52 +12793,145 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       const sourceAbs = sourceRel ? ctx.store.resolveAsset(sourceRel) : '';
       const startSec = row.startSec;
       const endSec = row.endSec;
-      const hasExactSpan =
+      const hasNumericBounds =
         typeof startSec === 'number' &&
         typeof endSec === 'number' &&
         Number.isFinite(startSec) &&
-        Number.isFinite(endSec) &&
-        endSec > startSec + 0.01;
-      let sliceMatchesSpan = false;
-      if (audioAbs && hasExactSpan) {
-        const sliceDuration = wavDurationSeconds(audioAbs);
-        if (sliceDuration !== null) {
-          const spanSec = (endSec as number) - (startSec as number);
-          sliceMatchesSpan = Math.abs(sliceDuration - spanSec) <= (spanSec < 5 ? 0.2 : 0.5);
-        }
+        Number.isFinite(endSec);
+      const rawSpanSec = hasNumericBounds ? (endSec as number) - (startSec as number) : 0;
+      const requestedMs =
+        hasNumericBounds && Number.isFinite(rawSpanSec) ? Math.round(rawSpanSec * 1000) : 0;
+      const hasExactSpan = hasNumericBounds && Number.isFinite(rawSpanSec) && requestedMs > 10;
+      const sliceDuration = audioAbs ? wavDurationSeconds(audioAbs) : null;
+      const rowMeta = audioRel ? this.readAudioChunkMeta(ctx, audioRel) : null;
+      const isNamedFullSource = isFullSourceWavRel(audioRel) || rowMeta?.fullSource === true;
+      const spanSec = hasExactSpan ? rawSpanSec : 0;
+      const tolerance = spanSec < 5 ? 0.2 : 0.5;
+      const sliceMatchesSpan =
+        hasExactSpan && sliceDuration !== null && Math.abs(sliceDuration - spanSec) <= tolerance;
+      const sliceExceedsSpan =
+        hasExactSpan && sliceDuration !== null && sliceDuration > spanSec + tolerance;
+      const pointsAtSource = Boolean(sourceRel && (!audioRel || audioRel === sourceRel));
+      // Issue #26 (Astra R2 P1-1): never return an explicit full-source WAV or
+      // a file significantly longer than the chunk span directly — even when
+      // the interval is <= 10ms, zero, inverted, or missing.
+      const rawSpanTolerance = rawSpanSec > 0 && rawSpanSec < 5 ? 0.2 : 0.5;
+      const fileExceedsRawSpan =
+        sliceDuration !== null &&
+        hasNumericBounds &&
+        sliceDuration > Math.max(0, rawSpanSec) + rawSpanTolerance;
+      if (!hasExactSpan && (isNamedFullSource || fileExceedsRawSpan)) {
+        return {
+          ok: false,
+          error: '音频分块区间无效或过短，禁止使用整片源音频替代该子区间'
+        };
       }
-      if (hasExactSpan && !sliceMatchesSpan) {
-        const sourceDuration = wavDurationSeconds(sourceAbs);
-        const pointsAtSource = !audioRel || audioRel === sourceRel;
-        const spanLength = (endSec as number) - (startSec as number);
-        const sourceDurationSpanDiff =
-          sourceDuration !== null ? Math.abs(sourceDuration - spanLength) : 0;
-        const sliceIsChunkSized =
-          audioAbs !== null &&
+      const fullSourceMismatch =
+        hasExactSpan && isNamedFullSource && ((startSec as number) > 0.05 || !sliceMatchesSpan);
+      const mustRecut =
+        hasExactSpan &&
+        (audioAbs === null ||
+          fullSourceMismatch ||
+          sliceExceedsSpan ||
+          (pointsAtSource && !sliceMatchesSpan));
+      if (mustRecut) {
+        type CutCandidate =
+          | { kind: 'wav'; abs: string; baseOffset: number; duration: number | null }
+          | { kind: 'video'; abs: string; baseOffset: number; duration: number | null };
+        const candidates: CutCandidate[] = [];
+        const addCandidate = (candidate: CutCandidate): void => {
+          if (candidates.some((item) => item.kind === candidate.kind && item.abs === candidate.abs)) {
+            return;
+          }
+          candidates.push(candidate);
+        };
+        const sourceDuration = sourceAbs && fs.existsSync(sourceAbs) ? wavDurationSeconds(sourceAbs) : null;
+        const cardWindowStart =
+          typeof card?.audioWindowStart === 'number' &&
+          Number.isFinite(card.audioWindowStart) &&
+          card.audioWindowStart >= 0
+            ? card.audioWindowStart
+            : 0;
+        // Prefer an explicit full-source WAV (or a distinct row WAV) only when
+        // it actually covers the requested [0, endSec] span (or its duration is
+        // unknown, in which case the post-cut check still validates full length).
+        if (
+          audioAbs &&
+          ((isNamedFullSource &&
+            (sliceDuration === null || sliceDuration >= (endSec as number) - tolerance)) ||
+            (!pointsAtSource &&
+              (rowMeta?.videoStartSeconds ?? 0) <= 0.05 &&
+              sliceDuration !== null &&
+              sliceDuration >= (endSec as number) - tolerance))
+        ) {
+          addCandidate({
+            kind: 'wav',
+            abs: audioAbs,
+            baseOffset: 0,
+            duration: sliceDuration
+          });
+        }
+        // Card WAV may represent the whole source audio (offset 0, e.g. when saveCards()
+        // stored wavBuffer directly on a card whose window starts after 0) or a
+        // card-scoped sub-interval [cardWindowStart, cardWindowStart + cardSpanDuration].
+        const cardSpanDuration =
+          typeof card?.audioDurationSeconds === 'number' &&
+          Number.isFinite(card.audioDurationSeconds) &&
+          card.audioDurationSeconds > 0
+            ? card.audioDurationSeconds
+            : null;
+        const cardAudioIsFullSource =
           sourceDuration !== null &&
-          (startSec as number) <= 0.05 &&
-          sourceDurationSpanDiff <= (spanLength < 5 ? 0.2 : 0.5);
-        if (audioAbs === null || (!sliceIsChunkSized && (pointsAtSource || !sourceAbs))) {
-          // Re-cut from card source WAV first, then the original video file.
-          const tmpRoot = path.join(ctx.store.root, 'tmp');
-          fs.mkdirSync(tmpRoot, { recursive: true });
-          const workDir = fs.mkdtempSync(path.join(tmpRoot, 'asr-recut-'));
-          try {
-            const recutAbs = path.join(
-              workDir,
-              `asr-chunk-${String(row.chunkIndex).padStart(3, '0')}.wav`
-            );
-            let cutOk = false;
-            if (sourceAbs && fs.existsSync(sourceAbs)) {
-              try {
-                await cutAudioWavChunk(sourceAbs, recutAbs, startSec as number, endSec as number);
-                cutOk = fs.existsSync(recutAbs) && fs.statSync(recutAbs).size > 44;
-              } catch {
-                cutOk = false;
-              }
+          cardSpanDuration !== null &&
+          cardWindowStart > 0.05 &&
+          sourceDuration > cardSpanDuration + tolerance &&
+          sourceDuration >= (endSec as number) - tolerance;
+        const cardBaseOffset = cardAudioIsFullSource ? 0 : cardWindowStart;
+        if (
+          sourceAbs &&
+          fs.existsSync(sourceAbs) &&
+          sourceDuration !== null &&
+          (startSec as number) >= cardBaseOffset - 0.05 &&
+          (endSec as number) <= cardBaseOffset + sourceDuration + tolerance
+        ) {
+          addCandidate({
+            kind: 'wav',
+            abs: sourceAbs,
+            baseOffset: cardBaseOffset,
+            duration: sourceDuration
+          });
+        }
+        if (task.localPath && fs.existsSync(task.localPath)) {
+          addCandidate({
+            kind: 'video',
+            abs: task.localPath,
+            baseOffset: 0,
+            duration: positiveNumber(task.durationSeconds)
+          });
+        }
+        const tmpRoot = path.join(ctx.store.root, 'tmp');
+        fs.mkdirSync(tmpRoot, { recursive: true });
+        const workDir = fs.mkdtempSync(path.join(tmpRoot, 'asr-recut-'));
+        let recutReadyAbs: string | null = null;
+        try {
+          const recutAbs = path.join(
+            workDir,
+            `asr-chunk-${String(row.chunkIndex).padStart(3, '0')}.wav`
+          );
+          let cutOk = false;
+          for (const candidate of candidates) {
+            try {
+              fs.rmSync(recutAbs, { force: true });
+            } catch {
+              // best effort
             }
-            if (!cutOk && task.localPath && fs.existsSync(task.localPath)) {
-              try {
+            const relStart = Math.max(0, (startSec as number) - candidate.baseOffset);
+            const relEnd = Math.max(relStart, (endSec as number) - candidate.baseOffset);
+            if (relEnd <= relStart + 0.01) continue;
+            try {
+              if (candidate.kind === 'wav') {
+                await cutAudioWavChunk(candidate.abs, recutAbs, relStart, relEnd);
+              } else {
                 await runCommand(
                   'ffmpeg',
                   [
@@ -8890,11 +12941,11 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
                     '-nostdin',
                     '-y',
                     '-ss',
-                    String(startSec),
+                    String(relStart),
                     '-t',
-                    String(Math.max(0.05, (endSec as number) - (startSec as number))),
+                    String(Math.max(0.05, relEnd - relStart)),
                     '-i',
-                    task.localPath,
+                    candidate.abs,
                     '-vn',
                     '-map',
                     '0:a:0',
@@ -8908,19 +12959,53 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
                   ],
                   { timeoutMs: 45_000 }
                 );
-                cutOk = fs.existsSync(recutAbs) && fs.statSync(recutAbs).size > 44;
-              } catch {
-                cutOk = false;
               }
+            } catch {
+              continue;
             }
-            if (cutOk) {
-              const newRel = ctx.store.writeAudio(
-                task.day,
-                `${task.id}-asr-${String(row.chunkIndex).padStart(3, '0')}`,
-                fs.readFileSync(recutAbs),
-                'wav'
-              );
-              audioAbs = ctx.store.resolveAsset(newRel);
+            const requestedDuration = spanSec;
+            const recutDuration =
+              fs.existsSync(recutAbs) && fs.statSync(recutAbs).size > 44
+                ? wavDurationSeconds(recutAbs)
+                : null;
+            // Issue #26 (Astra R2 P1-1): always validate against the requested
+            // chunk span — never lower the bar for a truncated source file.
+            if (
+              recutDuration !== null &&
+              recutDuration > 0.01 &&
+              recutDuration <= requestedDuration + tolerance &&
+              Math.abs(recutDuration - requestedDuration) <= tolerance
+            ) {
+              cutOk = true;
+              break;
+            }
+          }
+          if (cutOk) {
+            const newRel = ctx.store.writeAudio(
+              task.day,
+              `${task.id}-asr-${String(row.chunkIndex).padStart(3, '0')}`,
+              fs.readFileSync(recutAbs),
+              'wav'
+            );
+            recutReadyAbs = ctx.store.resolveAsset(newRel);
+            const wroteRecutMeta = writeAsrChunkWavMetaAtomic(recutReadyAbs, {
+              taskId: task.id,
+              cardId: row.cardId || '',
+              playbackRate: 1,
+              rawDurationSeconds: spanSec,
+              videoStartSeconds: startSec as number,
+              videoEndSeconds: endSec as number,
+              normalized: true,
+              asrProvider: parseAsrProvider(row.asrProvider) ?? undefined
+            });
+            if (!wroteRecutMeta) {
+              try {
+                fs.rmSync(recutReadyAbs, { force: true });
+              } catch {
+                // ignore
+              }
+              recutReadyAbs = null;
+            } else {
               row = { ...row, audioRelPath: newRel };
               if (chunkStore) {
                 try {
@@ -8930,14 +13015,21 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
                 }
               }
             }
-          } finally {
-            try {
-              fs.rmSync(workDir, { recursive: true, force: true });
-            } catch {
-              // best effort temp cleanup
-            }
+          }
+        } finally {
+          try {
+            fs.rmSync(workDir, { recursive: true, force: true });
+          } catch {
+            // best effort temp cleanup
           }
         }
+        if (!recutReadyAbs) {
+          return {
+            ok: false,
+            error: '音频分块重切失败或时长不匹配，禁止使用整片源音频替代该子区间'
+          };
+        }
+        audioAbs = recutReadyAbs;
       }
     }
     if (!audioAbs) {
@@ -9192,7 +13284,11 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
    */
   async runOfflineAsr(
     taskId: string,
-    options: { overrideProvider?: AsrProvider; allowRemoteOverride?: boolean } = {}
+    options: {
+      overrideProvider?: AsrProvider;
+      allowRemoteOverride?: boolean;
+      signal?: AbortSignal;
+    } = {}
   ): Promise<DistillTaskActionResult> {
     if (options.overrideProvider !== undefined && !parseAsrProvider(options.overrideProvider)) {
       return { ok: false, error: '无效的 ASR 引擎' };
@@ -9208,6 +13304,9 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     if (task.status === 'cancelled') {
       return { ok: false, task, error: `任务已取消：${id}` };
     }
+    if (options.signal?.aborted) {
+      return { ok: false, task, error: '已取消离线转写' };
+    }
     const gate = enterTaskOperationGate('video-distill-task', id, 'runOfflineAsr', 'asr');
     if (!gate.ok) {
       return {
@@ -9215,19 +13314,29 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         error: `该任务的离线 ASR 正在运行或与另一流水线/草稿操作互斥：${gate.error}`
       };
     }
-    return gate.run(() => this.runOfflineAsrExclusive(ctx, id, task, options.overrideProvider));
+    return gate.run(() =>
+      this.runOfflineAsrExclusive(ctx, id, task, options.overrideProvider, options.signal)
+    );
   }
 
   private async runOfflineAsrExclusive(
     ctx: PluginKernelContext,
     id: string,
     task: DistillTask,
-    overrideProvider?: AsrProvider
+    overrideProvider?: AsrProvider,
+    signal?: AbortSignal
   ): Promise<DistillTaskActionResult> {
     if (this.runningOfflineAsr.has(id)) {
       return { ok: false, error: '该任务的离线 ASR 正在运行，请稍候' };
     }
-    const token = { cancelled: false };
+    const abortController = new AbortController();
+    if (signal?.aborted) abortController.abort();
+    const token = { cancelled: Boolean(signal?.aborted), abortController };
+    const onSignalAbort = (): void => {
+      token.cancelled = true;
+      abortController.abort();
+    };
+    signal?.addEventListener('abort', onSignalAbort, { once: true });
     this.runningOfflineAsr.set(id, token);
     let runWorkDir: string | null = null;
     try {
@@ -9486,7 +13595,8 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
                 status: 'ok',
                 segments: card.transcript.map((segment) => ({ ...segment })),
                 error: null,
-                asrProvider: row.asrProvider ?? requestedProvider
+                asrProvider: row.asrProvider ?? requestedProvider,
+                asrPartsJson: null
               });
               reconciledChunks += 1;
             } catch {
@@ -9722,6 +13832,8 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       let succeededChunks = 0;
       let failedThisRun = 0;
       let supersededChunks = 0;
+      let fallbackChunksTotal = 0;
+      const fallbackEnginesUsed = new Set<'local-whisper' | 'macos-speech'>();
       const processed = runRows.length + legacyCards.length;
       let step = 0;
       // Astra R2 P1-3: allocate generation fences for ALL candidate cards BEFORE
@@ -9733,7 +13845,9 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         if (row.cardId && !batchCardGens.has(row.cardId)) {
           batchCardGens.set(row.cardId, beginCardTranscribe(row.cardId));
           const live = readLiveCardStrict(row.cardId);
-          batchCardAudioRel.set(row.cardId, live.ok && live.card?.audio ? live.card.audio : '');
+          if (live.ok && live.card) {
+            batchCardAudioRel.set(row.cardId, live.card.audio ?? '');
+          }
         }
       }
       for (const card of legacyCards) {
@@ -9744,10 +13858,18 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       }
       const isCardAudioCompatible = (
         cardId: string,
-        liveAudio: string | null | undefined
+        liveAudio: string | null | undefined,
+        rowSource?: TaskAudioChunkRecord['source']
       ): boolean => {
         // Astra R3 B1: never treat a missing initial audio snapshot as compatible.
-        const initial = batchCardAudioRel.get(cardId);
+        if (!batchCardAudioRel.has(cardId)) return false;
+        const initial = batchCardAudioRel.get(cardId) ?? '';
+        if (!initial && !liveAudio) {
+          // Multi-chunk local-video-split cards whose card-level WAV synthesis
+          // failed intentionally leave card.audio unset while retaining valid
+          // per-chunk WAVs in task_audio_chunks.
+          return rowSource === 'local-video-split';
+        }
         if (!initial || !liveAudio) return false;
         return audioPathsMatchVersion(initial, liveAudio);
       };
@@ -9855,7 +13977,12 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         };
       };
 
-      const failRow = (row: TaskAudioChunkRecord, message: string, cardGen = 0): void => {
+      const failRow = (
+        row: TaskAudioChunkRecord,
+        message: string,
+        cardGen = 0,
+        asrPartsJson?: string | null
+      ): void => {
         if (row.cardId && cardGen > 0 && !isCurrentCardTranscribe(row.cardId, cardGen)) {
           supersededChunks += 1;
           reconcileSupersededRow(row);
@@ -9871,14 +13998,14 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
               failedThisRun += 1;
               errors.push(
                 sanitizeUserErrorSummary(
-                  `${row.cardId || row.id}: 读取卡片状态失败（${ownership.error ?? 'DB error'}）`
+                  `${row.id}: 读取卡片状态失败（${ownership.error ?? 'DB error'}）`
                 )
               );
             }
             return;
           }
           if (
-            !isCardAudioCompatible(row.cardId, ownership.card.audio) ||
+            !isCardAudioCompatible(row.cardId, ownership.card.audio, row.source) ||
             !isRowAudioCompatibleWithCard(row, ownership.card)
           ) {
             supersededChunks += 1;
@@ -9888,13 +14015,16 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         }
         const safeMessage = sanitizeUserErrorSummary(message) || '转写失败';
         failedThisRun += 1;
-        errors.push(`${row.cardId || row.id}: ${safeMessage}`);
+        // Astra Final P2-5: aggregate failure stats by stable chunkId so
+        // multiple chunks sharing one card never collapse into one card bucket.
+        errors.push(`${row.id}: ${safeMessage}`);
         if (chunkStore) {
           try {
             chunkStore.updateAudioChunk(row.id, {
               status: 'failed',
               error: safeMessage,
-              asrProvider: overrideProvider ?? row.asrProvider ?? requestedProvider
+              asrProvider: overrideProvider ?? row.asrProvider ?? requestedProvider,
+              ...(asrPartsJson !== undefined ? { asrPartsJson } : {})
             });
           } catch {
             // keep the previous row state; task counts still reflect the failure
@@ -9964,12 +14094,12 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
           };
         }
         const uniformRate = uniformConstantRateFromSegments(meta);
-        const playbackRate = uniformRate?.playbackRate ?? meta?.playbackRate ?? row.playbackRate ?? 1;
-        const normalizedTo1x = meta
-          ? meta.normalized === true || normalizedThisAttempt
-          : row.source === 'extension-audio'
-            ? false
-            : true;
+        const playbackRate =
+          uniformRate?.playbackRate ??
+          clampPlaybackRate(meta?.playbackRate ?? row.playbackRate ?? 1);
+        // Issue #28 (P1-3): determine 1x normalization strictly from this attempt's
+        // ffmpeg atempo result or explicit on-disk metadata — never hardcode by source.
+        const normalizedTo1x = normalizedThisAttempt === true || meta?.normalized === true;
         return {
           segments: remapSegmentsPreservingFlags(rawSegments, {
             playbackRate,
@@ -9977,6 +14107,75 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
           }),
           timeBase: 'window_relative'
         };
+      };
+
+      const refreshLocalCardCoverageSidecar = (
+        localCard: CardWithMeta,
+        cardRows: ReadonlyArray<TaskAudioChunkRecord>,
+        allowOverwriteExisting: boolean
+      ): void => {
+        if (!localCard.audio) return;
+        const videoDuration = positiveNumber(task.durationSeconds);
+        const ranges = cardRows.flatMap((item): TimeRange[] => {
+          if (item.status !== 'ok' || item.startSec === null || item.endSec === null) return [];
+          if (
+            !Number.isFinite(item.startSec) ||
+            !Number.isFinite(item.endSec) ||
+            item.endSec <= item.startSec
+          ) {
+            return [];
+          }
+          return [[item.startSec, item.endSec]];
+        });
+        const validStarts = cardRows.flatMap((item) =>
+          typeof item.startSec === 'number' && Number.isFinite(item.startSec) && item.startSec >= 0
+            ? [item.startSec]
+            : []
+        );
+        const validEnds = cardRows.flatMap((item) =>
+          typeof item.endSec === 'number' && Number.isFinite(item.endSec) && item.endSec > 0
+            ? [item.endSec]
+            : []
+        );
+        const videoStart =
+          validStarts.length > 0
+            ? roundTo2(Math.min(...validStarts))
+            : (positiveNumber(localCard.audioWindowStart) ?? 0);
+        const rawVideoEnd =
+          validEnds.length > 0
+            ? Math.max(videoStart, roundTo2(Math.max(...validEnds)))
+            : Math.max(
+                videoStart,
+                ranges.reduce((max, [, end]) => Math.max(max, end), 0)
+              );
+        const videoEnd =
+          videoDuration !== null
+            ? Math.max(videoStart, Math.min(rawVideoEnd, videoDuration))
+            : rawVideoEnd;
+        const audioDuration = positiveNumber(localCard.audioDurationSeconds);
+        const spanDuration = Math.max(0, roundTo2(videoEnd - videoStart));
+        const duration = audioDuration ?? spanDuration;
+        const sidecarAbs = `${ctx.store.resolveAsset(localCard.audio)}.meta.json`;
+        const sidecarExists = fs.existsSync(sidecarAbs);
+        if (!sidecarExists || allowOverwriteExisting) {
+          const wrote = writeLocalVideoCoverageSidecar(ctx.store.resolveAsset(localCard.audio), {
+            taskId: id,
+            cardId: localCard.id,
+            durationSeconds: duration,
+            videoStartSeconds: videoStart,
+            videoEndSeconds: videoEnd,
+            coverageRanges: ranges,
+            chunkCount: cardRows.length,
+            failedChunks: cardRows.filter((item) => item.status === 'failed').length,
+            pendingChunks: cardRows.filter((item) => item.status === 'pending').length
+          });
+          if (!wrote) {
+            ctx.log('video-distill-offline-coverage-meta-error', {
+              taskId: id,
+              cardId: localCard.id
+            });
+          }
+        }
       };
 
       const inferFailedProvider = (outcomeSource: string | null | undefined): AsrProvider => {
@@ -10003,14 +14202,14 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
               failedThisRun += 1;
               errors.push(
                 sanitizeUserErrorSummary(
-                  `${row.cardId || row.id}: 读取卡片失败（${ownership.error ?? 'DB error'}）`
+                  `${row.id}: 读取卡片失败（${ownership.error ?? 'DB error'}）`
                 )
               );
             }
             continue;
           }
           if (
-            !isCardAudioCompatible(row.cardId, ownership.card.audio) ||
+            !isCardAudioCompatible(row.cardId, ownership.card.audio, row.source) ||
             !isRowAudioCompatibleWithCard(row, ownership.card)
           ) {
             supersededChunks += 1;
@@ -10062,7 +14261,7 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
               const check = verifyCardOwnedByTask(row.cardId, { requireStrictOwner: true });
               if (!check.ok) return { ok: false, reason: check.reason };
               if (
-                !isCardAudioCompatible(row.cardId, check.card.audio) ||
+                !isCardAudioCompatible(row.cardId, check.card.audio, row.source) ||
                 !isRowAudioCompatibleWithCard(row, check.card)
               ) {
                 return { ok: false, reason: 'audio_version_changed' };
@@ -10078,7 +14277,7 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
               reconcileSupersededRow(row);
             } else if (preCheck.reason === 'read_error') {
               failedThisRun += 1;
-              errors.push(`${row.cardId || row.id}: 转写前读取卡片失败`);
+              errors.push(`${row.id}: 转写前读取卡片失败`);
             }
             continue;
           }
@@ -10089,17 +14288,64 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
             (requestedProvider !== 'openai-api'
               ? requestedProvider
               : (parseAsrProvider(row.asrProvider) ?? requestedProvider));
+          const getFingerprintFor = (targetProvider: AsrProvider): string => {
+            const custom = this.options.getAsrConfigFingerprint?.(targetProvider);
+            if (custom) return computeAsrConfigFingerprintValue(custom);
+            return computeAsrConfigFingerprintValue({
+              provider: targetProvider,
+              normalizedBase: '',
+              model: ctx.transcriber.detail ?? '',
+              language: ''
+            });
+          };
+          // P1-11: snapshot config fingerprints at round start BEFORE async ASR
+          // so live settings edits during execution never mislabel failed checkpoints.
+          const fingerprintSnapshots = new Map<AsrProvider, string>([
+            [rowProvider, getFingerprintFor(rowProvider)],
+            ['local-whisper', getFingerprintFor('local-whisper')],
+            ['macos-speech', getFingerprintFor('macos-speech')],
+            ['openai-api', getFingerprintFor('openai-api')]
+          ]);
+          const getSnapshottedFingerprintFor = (targetProvider: AsrProvider): string =>
+            fingerprintSnapshots.get(targetProvider) ?? getFingerprintFor(targetProvider);
+          const audioIdentity = computeAudioFileIdentity(
+            materialized.audioAbs,
+            row.playbackRate
+          );
+          const rowConfigFingerprint = getSnapshottedFingerprintFor(rowProvider);
+          const parsedCheckpoints = parseAsrPartCheckpoints(row.asrPartsJson, {
+            provider: rowProvider,
+            audioIdentity,
+            configFingerprint: rowConfigFingerprint
+          });
+          if (parsedCheckpoints.invalidated && chunkStore) {
+            try {
+              chunkStore.updateAudioChunk(row.id, { asrPartsJson: null });
+            } catch {
+              // best effort cleanup of stale/mismatched checkpoint
+            }
+          }
+          const resumePartCheckpoints = parsedCheckpoints.checkpoints;
           const outcome = await transcribeWavChunked(ctx, transcodable.audioAbs, {
             course: sanitizeAsrCourseText(task.course || card?.course || ''),
             provider: rowProvider,
             workDir: stepChunkDir,
+            signal: abortController.signal,
             isCancelled,
             beforeChunkTranscribe: verifyPreProvider,
             enforcePhysicalBounds: row.source === 'local-video-split',
+            ...(this.options.resolveLocalFallbackProvider
+              ? { resolveLocalFallbackProvider: this.options.resolveLocalFallbackProvider }
+              : {}),
+            ...(resumePartCheckpoints.length > 0 ? { resumePartCheckpoints } : {}),
             ...(row.source === 'local-video-split'
               ? { maxChunkSeconds: localVideoAsrMaxSeconds(rowProvider) }
               : {})
           });
+          if (outcome.fallbackChunks && outcome.fallbackChunks > 0) {
+            fallbackChunksTotal += outcome.fallbackChunks;
+            for (const fb of outcome.fallbackEngines ?? []) fallbackEnginesUsed.add(fb);
+          }
           if (isCancelled()) return cancelledResult();
           if (row.cardId && cardGen > 0 && !isCurrentCardTranscribe(row.cardId, cardGen)) {
             supersededChunks += 1;
@@ -10110,10 +14356,23 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
             outcome.failedChunks > 0 ||
             (outcome.segments.length === 0 && outcome.errors.length > 0)
           ) {
-            // Astra R2 P1-4: infer the REAL engine executed BEFORE recording failure on the chunk!
+            // Astra R2 P1-4: infer the REAL engine executed for task reporting,
+            // while Astra Final P2-7 keeps the checkpoint envelope keyed to the
+            // REQUESTED engine & config fingerprint (per-leaf fallbackEngine and
+            // per-segment source stay preserved inside each checkpoint entry).
             const executedProvider = inferFailedProvider(outcome.source);
             actualProvider = executedProvider;
-            failRow(row, outcome.errors.join('；') || '转写失败', cardGen);
+            const serializedCheckpoints = serializeAsrPartCheckpoints(outcome.partCheckpoints, {
+              provider: rowProvider,
+              audioIdentity,
+              configFingerprint: rowConfigFingerprint
+            });
+            failRow(
+              row,
+              outcome.errors.join('；') || '转写失败',
+              cardGen,
+              serializedCheckpoints
+            );
             continue;
           }
           // Astra R1/R2 P1-4: infer the REAL engine executed from outcome.source.
@@ -10159,14 +14418,14 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
                 failedThisRun += 1;
                 errors.push(
                   sanitizeUserErrorSummary(
-                    `${row.cardId || row.id}: 写入前读取卡片失败（${postAsr.error ?? 'DB error'}）`
+                    `${row.id}: 写入前读取卡片失败（${postAsr.error ?? 'DB error'}）`
                   )
                 );
               }
               continue;
             }
             if (
-              !isCardAudioCompatible(row.cardId, postAsr.card.audio) ||
+              !isCardAudioCompatible(row.cardId, postAsr.card.audio, row.source) ||
               !isRowAudioCompatibleWithCard(row, postAsr.card)
             ) {
               supersededChunks += 1;
@@ -10180,7 +14439,8 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
               status: 'ok',
               segments,
               error: null,
-              asrProvider: overrideProvider ?? row.asrProvider ?? requestedProvider
+              asrProvider: overrideProvider ?? row.asrProvider ?? requestedProvider,
+              asrPartsJson: null
             });
           }
           const updatedRow: TaskAudioChunkRecord = {
@@ -10202,6 +14462,60 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
             convertedDuration,
             remappedOutcome.timeBase
           );
+          // Issue #26 (P2-2): refresh the owning card's coverage sidecar immediately
+          // after committing a local-video-split chunk so resume/cancel after card 1
+          // never leaves a stale empty transcriptCoverageRanges: [].
+          if (row.source === 'local-video-split' && commitCard?.audio && chunkStore) {
+            try {
+              const cardRows = chunkStore
+                .listAudioChunks(task.id)
+                .filter(
+                  (item) => item.source === 'local-video-split' && item.cardId === commitCard!.id
+                );
+              if (cardRows.length > 0) {
+                refreshLocalCardCoverageSidecar(commitCard, cardRows, true);
+              }
+            } catch {
+              // Final reconciliation and VPM ledger fallback remain as safety nets.
+            }
+          }
+          // Issue #28 (P2-7): persist the truthful asrNormalizedTo1x boolean for this
+          // successful ASR replacement without mutating `normalized` (disk WAV stays
+          // accelerated). Clearing stale `true` -> `false` when a retry falls back to
+          // raw speed keeps sidecar and VPM honest; failed ASR runs never reach here.
+          const nextAsrNormalized = Boolean(transcodable.normalizedTo1x);
+          if (
+            row.source !== 'local-video-split' &&
+            (nextAsrNormalized ||
+              (meta?.normalized !== true &&
+                (meta?.asrNormalizedTo1x === true ||
+                  (meta !== null && Math.abs(clampPlaybackRate(meta.playbackRate) - 1) > 0.05))))
+          ) {
+            const metaWriteRel = row.audioRelPath || audioRel;
+            if (metaWriteRel) {
+              const nextMeta: AudioChunkMetaRecord = meta
+                ? {
+                    ...meta,
+                    normalized: meta.normalized === true,
+                    asrNormalizedTo1x: nextAsrNormalized
+                  }
+                : {
+                    version: 1,
+                    taskId: id,
+                    cardId: row.cardId,
+                    playbackRate: clampPlaybackRate(effectiveRow.playbackRate),
+                    rawDurationSeconds:
+                      positiveNumber(wavDurationSeconds(materialized.audioAbs)) ?? 0,
+                    videoStartSeconds: effectiveRow.startSec ?? 0,
+                    videoEndSeconds: effectiveRow.endSec ?? effectiveRow.startSec ?? 0,
+                    normalized: false,
+                    asrNormalizedTo1x: nextAsrNormalized,
+                    asrProvider:
+                      overrideProvider ?? parseAsrProvider(row.asrProvider) ?? requestedProvider
+                  };
+              this.writeAudioChunkMeta(ctx, metaWriteRel, nextMeta);
+            }
+          }
           try {
             if (row.cardId && commitCard) {
               const stillIncomplete = chunkStore
@@ -10331,10 +14645,18 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
             course: sanitizeAsrCourseText(task.course || card.course),
             provider: requestedProvider,
             workDir: stepChunkDir,
+            signal: abortController.signal,
             isCancelled,
             beforeChunkTranscribe: verifyLegacyPreProvider,
-            enforcePhysicalBounds: task.kind === 'local_video'
+            enforcePhysicalBounds: task.kind === 'local_video',
+            ...(this.options.resolveLocalFallbackProvider
+              ? { resolveLocalFallbackProvider: this.options.resolveLocalFallbackProvider }
+              : {})
           });
+          if (outcome.fallbackChunks && outcome.fallbackChunks > 0) {
+            fallbackChunksTotal += outcome.fallbackChunks;
+            for (const fb of outcome.fallbackEngines ?? []) fallbackEnginesUsed.add(fb);
+          }
           if (isCancelled()) return cancelledResult();
           if (cardGen > 0 && !isCurrentCardTranscribe(card.id, cardGen)) {
             supersededChunks += 1;
@@ -10391,6 +14713,21 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
             ...(remappedOutcome.timeBase ? { transcriptTimeBase: remappedOutcome.timeBase } : {})
           });
           ctx.store.setTranscriptStatus?.(postAsr.card.day, card.id, 'ok', null);
+          const legacyNextAsrNormalized = Boolean(transcodable.normalizedTo1x);
+          if (
+            meta &&
+            task.kind !== 'local_video' &&
+            (legacyNextAsrNormalized ||
+              (meta.normalized !== true &&
+                (meta.asrNormalizedTo1x === true ||
+                  Math.abs(clampPlaybackRate(meta.playbackRate) - 1) > 0.05)))
+          ) {
+            this.writeAudioChunkMeta(ctx, audioRel, {
+              ...meta,
+              normalized: meta.normalized === true,
+              asrNormalizedTo1x: legacyNextAsrNormalized
+            });
+          }
           newSegments += remapped.length;
           succeededChunks += 1;
         } catch (error) {
@@ -10437,46 +14774,27 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       });
       const localVideoRows = updatedRows.filter((row) => row.source === 'local-video-split');
       if (localVideoRows.length > 0) {
-        const localCardId = localVideoRows.find((row) => row.cardId)?.cardId ?? '';
-        const localLookup = localCardId ? readLiveCardStrict(localCardId) : null;
-        const localCard = localLookup && localLookup.ok ? localLookup.card : null;
-        if (localCard?.audio) {
-          const ranges = localVideoRows.flatMap((row): TimeRange[] => {
-            if (row.status !== 'ok' || row.startSec === null || row.endSec === null) return [];
-            if (
-              !Number.isFinite(row.startSec) ||
-              !Number.isFinite(row.endSec) ||
-              row.endSec <= row.startSec
-            ) {
-              return [];
-            }
-            return [[row.startSec, row.endSec]];
-          });
-          const videoDuration = positiveNumber(task.durationSeconds);
-          const audioDuration = positiveNumber(localCard.audioDurationSeconds);
-          const duration = Math.min(
-            videoDuration ??
-              audioDuration ??
-              ranges.reduce((max, [, end]) => Math.max(max, end), 0),
-            audioDuration ?? Infinity
+        const rowsByCard = new Map<string, TaskAudioChunkRecord[]>();
+        for (const localRow of localVideoRows) {
+          if (!localRow.cardId) continue;
+          const list = rowsByCard.get(localRow.cardId);
+          if (list) list.push(localRow);
+          else rowsByCard.set(localRow.cardId, [localRow]);
+        }
+        for (const [localCardId, cardRows] of rowsByCard) {
+          const localLookup = readLiveCardStrict(localCardId);
+          const localCard = localLookup.ok ? localLookup.card : null;
+          if (!localCard?.audio) continue;
+          // Only update an existing coverage sidecar when this run produced a
+          // new/reconciled transcript result; an all-failed retry leaves existing
+          // transcript text untouched and must not erase previously valid ranges.
+          refreshLocalCardCoverageSidecar(
+            localCard,
+            cardRows,
+            succeededChunks > 0 || reconciledChunks > 0
           );
-          const wrote = writeLocalVideoCoverageSidecar(ctx.store.resolveAsset(localCard.audio), {
-            taskId: id,
-            cardId: localCard.id,
-            durationSeconds: duration,
-            coverageRanges: ranges,
-            chunkCount: localVideoRows.length,
-            failedChunks: localVideoRows.filter((row) => row.status === 'failed').length,
-            pendingChunks: localVideoRows.filter((row) => row.status === 'pending').length
-          });
-          if (!wrote) {
-            ctx.log('video-distill-offline-coverage-meta-error', {
-              taskId: id,
-              cardId: localCard.id
-            });
-          }
           try {
-            const stillIncomplete = localVideoRows.some(
+            const stillIncomplete = cardRows.some(
               (row) => row.status === 'failed' || row.status === 'pending'
             );
             ctx.store.setTranscriptStatus?.(
@@ -10543,11 +14861,73 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         preservedAudioSeconds > 0 ||
         updatedRows.length > 0 ||
         memberCardsForStats.some((card) => Boolean(card.audio));
+      const playbackRateStats: PlaybackRateChunkStat[] =
+        updatedRows.length > 0
+          ? updatedRows.map((row) => {
+              const meta = row.audioRelPath ? this.readAudioChunkMeta(ctx, row.audioRelPath) : null;
+              const uniformRate = uniformConstantRateFromSegments(meta);
+              const playbackRate =
+                uniformRate?.playbackRate ??
+                clampPlaybackRate(meta?.playbackRate ?? row.playbackRate ?? 1);
+              const startSec =
+                meta &&
+                Number.isFinite(meta.videoStartSeconds) &&
+                Number.isFinite(meta.videoEndSeconds) &&
+                meta.videoEndSeconds > meta.videoStartSeconds
+                  ? meta.videoStartSeconds
+                  : row.startSec;
+              const endSec =
+                meta &&
+                Number.isFinite(meta.videoStartSeconds) &&
+                Number.isFinite(meta.videoEndSeconds) &&
+                meta.videoEndSeconds > meta.videoStartSeconds
+                  ? meta.videoEndSeconds
+                  : row.endSec;
+              const fallbackVideoSpanSeconds =
+                meta && Number.isFinite(meta.rawDurationSeconds) && meta.rawDurationSeconds > 0
+                  ? meta.rawDurationSeconds * playbackRate
+                  : undefined;
+              return { playbackRate, startSec, endSec, fallbackVideoSpanSeconds };
+            })
+          : memberCardsForStats
+              .filter((card) => Boolean(card.audio))
+              .map((card) => {
+                const meta = card.audio ? this.readAudioChunkMeta(ctx, card.audio) : null;
+                const uniformRate = uniformConstantRateFromSegments(meta);
+                const playbackRate =
+                  uniformRate?.playbackRate ?? clampPlaybackRate(meta?.playbackRate ?? 1);
+                const startSec =
+                  meta &&
+                  Number.isFinite(meta.videoStartSeconds) &&
+                  Number.isFinite(meta.videoEndSeconds) &&
+                  meta.videoEndSeconds > meta.videoStartSeconds
+                    ? meta.videoStartSeconds
+                    : card.audioWindowStart;
+                const endSec =
+                  meta &&
+                  Number.isFinite(meta.videoStartSeconds) &&
+                  Number.isFinite(meta.videoEndSeconds) &&
+                  meta.videoEndSeconds > meta.videoStartSeconds
+                    ? meta.videoEndSeconds
+                    : card.audioWindowStart !== null && card.audioDurationSeconds !== null
+                      ? card.audioWindowStart + card.audioDurationSeconds
+                      : null;
+                const fallbackVideoSpanSeconds =
+                  meta && Number.isFinite(meta.rawDurationSeconds) && meta.rawDurationSeconds > 0
+                    ? meta.rawDurationSeconds * playbackRate
+                    : (positiveNumber(card.audioDurationSeconds) ?? undefined);
+                return { playbackRate, startSec, endSec, fallbackVideoSpanSeconds };
+              });
+      const rateClause = buildPlaybackRateClause(playbackRateStats);
       const audioClause =
         preservedAudioSeconds > 0
-          ? `已录制 ${preservedAudioSeconds}s`
+          ? rateClause
+            ? `已录制 ${preservedAudioSeconds}s（${rateClause}）`
+            : `已录制 ${preservedAudioSeconds}s`
           : hasAudio
-            ? '有录音（时长未知）'
+            ? rateClause
+              ? `有录音（时长未知；${rateClause}）`
+              : '有录音（时长未知）'
             : '';
       const effectiveProcessed = Math.max(0, processed - supersededChunks);
       const supersededOnly =
@@ -10558,18 +14938,43 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       const reconciledOnly = effectiveProcessed === 0 && reconciledChunks > 0 && !supersededOnly;
       const allAttemptsFailed =
         effectiveProcessed > 0 && failedThisRun > 0 && succeededChunks === 0;
-      const partialErrorSummary =
+      const { baseNote, priorAsrSection } = stripOfflineAsrCoverageSection(task.coverageNote);
+      const aggregatedStats = mergeAsrErrorsIntoAggregatedStats(
+        task.asrErrorStatsJson,
+        priorAsrSection,
+        errors
+      );
+      const serializedAsrErrorStats = serializeAsrErrorStats(aggregatedStats);
+      const aggregatedErrorSummary = formatAggregatedAsrErrors(aggregatedStats, 240);
+      const rawPartialErrorSummary =
         errors.length > 0 ? sanitizeUserErrorSummary(errors.slice(0, 3).join('；'), 300) : '';
+      const coverageErrorSummary = aggregatedErrorSummary || rawPartialErrorSummary;
       const fullSanitizedError =
         errors.length > 0 ? sanitizeUserErrorSummary(errors.join('；'), 1000) : '';
-      const coverageNote =
+      const fallbackClause =
+        fallbackChunksTotal > 0
+          ? `；其中 ${fallbackChunksTotal} 段已自动由本机引擎${
+              fallbackEnginesUsed.size > 0
+                ? `（${[...fallbackEnginesUsed].map((e) => asrProviderLabel(e)).join('、')}）`
+                : ''
+            }兜底转写`
+          : '';
+      const notePrefix =
+        !allAttemptsFailed && audioClause
+          ? audioClause
+          : baseNote || audioClause;
+      const rawCoverageNote =
         supersededOnly || reconciledOnly
           ? task.coverageNote
           : allAttemptsFailed
-            ? `${task.coverageNote?.trim() ? `${task.coverageNote.trim()}；` : audioClause ? `${audioClause}；` : ''}离线 ASR 失败（${providerLabel}）：处理 ${effectiveProcessed} 段音频均未成功。${partialErrorSummary}`
+            ? `${notePrefix ? `${notePrefix}；` : ''}离线 ASR 失败（${providerLabel}）：处理 ${effectiveProcessed} 段音频均未成功。${coverageErrorSummary}`
             : errors.length === 0
-              ? `${audioClause ? `${audioClause}；` : ''}离线 ASR 完成（${providerLabel}）：处理 ${effectiveProcessed} 段音频，新增 ${newSegments} 段转写；本讲共 ${segmentCount} 段转写。`
-              : `${audioClause ? `${audioClause}；` : ''}离线 ASR 部分完成（${providerLabel}）：处理 ${effectiveProcessed} 段音频，成功 ${succeededChunks} 段、失败 ${failedThisRun} 段，新增 ${newSegments} 段转写；仍有 ${outstanding} 段未完成（可再次重试）；本讲共 ${segmentCount} 段转写。失败 ${failedThisRun} 段：${partialErrorSummary}`;
+              ? `${notePrefix ? `${notePrefix}；` : ''}离线 ASR 完成（${providerLabel}）：处理 ${effectiveProcessed} 段音频，新增 ${newSegments} 段转写${fallbackClause}；本讲共 ${segmentCount} 段转写。`
+              : `${notePrefix ? `${notePrefix}；` : ''}离线 ASR 部分完成（${providerLabel}）：处理 ${effectiveProcessed} 段音频，成功 ${succeededChunks} 段、失败 ${failedThisRun} 段，新增 ${newSegments} 段转写${fallbackClause}；仍有 ${outstanding} 段未完成（可再次重试）；本讲共 ${segmentCount} 段转写。失败 ${failedThisRun} 段：${coverageErrorSummary}`;
+      const coverageNote =
+        typeof rawCoverageNote === 'string' && rawCoverageNote.length > 600
+          ? `${rawCoverageNote.slice(0, 597)}…`
+          : rawCoverageNote;
       const progressLabel = supersededOnly
         ? '离线 ASR：已有更新的单卡转写，已跳过过期批次'
         : reconciledOnly
@@ -10601,11 +15006,14 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         failedAudioChunks: failedCount,
         audioChunkCount: chunkStore ? updatedRows.length : (task.audioChunkCount ?? 0),
         frameCount: frameCountForCounts,
-        segmentCount,
+        segmentCount: allAttemptsFailed ? task.segmentCount : segmentCount,
         audioRecordedSeconds:
           preservedAudioSeconds > 0 ? preservedAudioSeconds : (task.audioRecordedSeconds ?? null),
         hasAudio,
         coverageNote,
+        ...(serializedAsrErrorStats !== null
+          ? { asrErrorStatsJson: serializedAsrErrorStats }
+          : {}),
         error: fullSanitizedError || null
       });
       if (this.session && this.session.taskId === id) {
@@ -10649,7 +15057,7 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         ? `离线转写（${providerLabel}）：已同步 ${reconciledChunks} 段既有转写。`
         : errors.length === 0
           ? `离线转写完成（${providerLabel}）：处理 ${effectiveProcessed} 段音频，新增 ${newSegments} 句转写${preservedAudioSeconds > 0 ? `，录音时长 ${preservedAudioSeconds}s` : ''}。`
-          : `离线转写部分完成（${providerLabel}）：处理 ${effectiveProcessed} 段音频，成功 ${succeededChunks} 段、失败 ${failedThisRun} 段，新增 ${newSegments} 句转写；仍有 ${outstanding} 段待重试（${partialErrorSummary}）。`;
+          : `离线转写部分完成（${providerLabel}）：处理 ${effectiveProcessed} 段音频，成功 ${succeededChunks} 段、失败 ${failedThisRun} 段，新增 ${newSegments} 句转写；仍有 ${outstanding} 段待重试（${rawPartialErrorSummary}）。`;
       return {
         ok: true,
         task: updated,
@@ -10659,10 +15067,11 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
         newSegments,
         usedProvider: provider,
         usedProviderLabel: providerLabel,
-        ...(errors.length > 0 ? { error: partialErrorSummary } : {}),
+        ...(errors.length > 0 ? { error: rawPartialErrorSummary } : {}),
         message
       };
     } finally {
+      signal?.removeEventListener('abort', onSignalAbort);
       if (runWorkDir) {
         try {
           fs.rmSync(runWorkDir, { recursive: true, force: true });
@@ -11502,15 +15911,99 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
   }
 
   /**
+   * Synchronously freezes new frame/audio writes on the active session before
+   * an async finalizer awaits player pause or audio drain (P1-06).
+   */
+  freezeSessionWrites(
+    taskId: string,
+    captureSessionId?: string | null,
+    options?: { cutoffAnchorSeconds?: number | null }
+  ): boolean {
+    const tid = nonEmpty(taskId);
+    const sid = nonEmpty(captureSessionId);
+    const session = sid ? this.findCaptureSessionById(tid, sid) : this.session;
+    if (!session || session.taskId !== tid) return false;
+    if (sid && session.captureSessionId !== sid) return false;
+    session.acceptingFrames = false;
+    session.writesFrozen = true;
+    const explicitCutoff =
+      typeof options?.cutoffAnchorSeconds === 'number' &&
+      Number.isFinite(options.cutoffAnchorSeconds) &&
+      options.cutoffAnchorSeconds >= 0
+        ? options.cutoffAnchorSeconds
+        : null;
+    const sessionCutoff =
+      typeof session.maxObservedAnchor === 'number' && Number.isFinite(session.maxObservedAnchor)
+        ? session.maxObservedAnchor
+        : typeof session.lastObservedAnchor === 'number' && Number.isFinite(session.lastObservedAnchor)
+          ? session.lastObservedAnchor
+          : null;
+    session.frozenCutoffAnchorSeconds = explicitCutoff ?? sessionCutoff;
+    const tailWindowMs = Math.max(
+      FINAL_CHUNK_GRACE_MS,
+      this.options.windowCloseDrainTimeoutMs ?? 4_500,
+      10_000
+    );
+    session.frozenTailDeadlineAt = Date.now() + tailWindowMs;
+    clearTimeout(session.timer);
+    if (session.visualProbe) {
+      session.visualProbe.reprobePending = false;
+      session.visualProbe.reprobeBaseCardId = null;
+    }
+    return true;
+  }
+
+  /**
+   * Registers the live abort/cleanup handle for a background web prepare runner
+   * as soon as a taskId is bound (P1-08). Returns an identity-checked unregister fn.
+   */
+  registerBackgroundCancelHandle(
+    taskId: string,
+    captureSessionId: string,
+    cancel: () => void | Promise<void>
+  ): () => void {
+    const tid = nonEmpty(taskId);
+    const sid = nonEmpty(captureSessionId);
+    if (!tid || !sid) return () => undefined;
+    let map = this.backgroundCancelHandles.get(tid);
+    if (!map) {
+      map = new Map();
+      this.backgroundCancelHandles.set(tid, map);
+    }
+    const entry = { cancel };
+    map.set(sid, entry);
+    return () => {
+      const current = this.backgroundCancelHandles.get(tid);
+      if (current?.get(sid) === entry) {
+        current.delete(sid);
+        if (current.size === 0) this.backgroundCancelHandles.delete(tid);
+      }
+    };
+  }
+
+  /**
    * Stops the active auto-capture session when the course page moved to a
-   * different canonical lesson. Never captures a frame from the new page.
+   * different canonical lesson. Always checks the caller's snapshotted
+   * expected task/session so a delayed callback can never seal a newer task C.
    */
   async finalizeIfLessonSwitched(
     newUrl: string,
-    newMediaKey?: string | null
+    newMediaKey?: string | null,
+    expected?: {
+      expectedTaskId?: string | null;
+      expectedCaptureSessionId?: string | null;
+    }
   ): Promise<{ stopped: boolean; taskId: string | null; title: string | null }> {
     const session = this.session;
     if (!session) return { stopped: false, taskId: null, title: null };
+    const expectedTaskId = nonEmpty(expected?.expectedTaskId);
+    const expectedCaptureSessionId = nonEmpty(expected?.expectedCaptureSessionId);
+    if (
+      (expectedTaskId && session.taskId !== expectedTaskId) ||
+      (expectedCaptureSessionId && session.captureSessionId !== expectedCaptureSessionId)
+    ) {
+      return { stopped: false, taskId: null, title: null };
+    }
     const oldCanonical = canonicalizeLessonUrl(session.url);
     const newCanonical = canonicalizeLessonUrl(newUrl);
     const sessionMediaKey = nonEmpty(session.mediaKey);
@@ -11521,9 +16014,14 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     if ((!oldCanonical || !newCanonical || oldCanonical === newCanonical) && !mediaChanged) {
       return { stopped: false, taskId: null, title: null };
     }
-    const taskId = session.taskId;
+    const taskId = expectedTaskId || session.taskId;
+    const captureSessionId = expectedCaptureSessionId || session.captureSessionId;
     const title = session.title;
-    const result = await this.stopWebDistill();
+    const result = await this.stopWebDistill({
+      expectedTaskId: taskId,
+      expectedCaptureSessionId: captureSessionId,
+      stopReason: mediaChanged ? 'media_switch' : 'lesson_switch'
+    });
     if (result.stoppedTaskId) {
       const drain = await this.waitForSessionAudioDrain(result.stoppedTaskId);
       if (!drain.drained) {
@@ -12570,30 +17068,69 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       : { ok: true, task: primary };
   }
 
-  cancelTask(id: string): DistillTaskActionResult {
+  private cancelTaskInternal(id: string): {
+    result: DistillTaskActionResult;
+    cleanupPromises: Promise<unknown>[];
+  } {
     const ctx = this.requireContext();
-    if (!ctx) return { ok: false, error: 'video-distill 插件尚未初始化' };
+    if (!ctx) return { result: { ok: false, error: 'video-distill 插件尚未初始化' }, cleanupPromises: [] };
     if (this.session && this.session.taskId === id) {
-      this.session.stopped = true;
-      this.session.audioClosed = true;
-      this.session.receptionClosed = true;
-      this.notifyReception(this.session);
-      clearTimeout(this.session.timer);
-      if (this.session.backfillLease) releaseTaskOperationLease(this.session.backfillLease);
-      this.session = null;
+      const fg = this.session;
+      fg.acceptingFrames = false;
+      fg.stopped = true;
+      fg.stopReason = fg.stopReason ?? 'cancelled';
+      fg.audioClosed = true;
+      fg.receptionClosed = true;
+      this.notifyReception(fg);
+      clearTimeout(fg.timer);
+      if (fg.backfillLease) releaseTaskOperationLease(fg.backfillLease);
+      this.forgetSessionIfCurrent(fg);
+    }
+    for (const [sid, bg] of this.backgroundSessions) {
+      if (bg.taskId !== id) continue;
+      bg.acceptingFrames = false;
+      bg.stopped = true;
+      bg.stopReason = bg.stopReason ?? 'cancelled';
+      bg.audioClosed = true;
+      bg.receptionClosed = true;
+      this.notifyReception(bg);
+      clearTimeout(bg.timer);
+      if (bg.backfillLease) releaseTaskOperationLease(bg.backfillLease);
+      this.backgroundSessions.delete(sid);
+      this.forgetSessionIfCurrent(bg);
     }
     const finalizing = this.finalizingSessions.get(id);
     if (finalizing) {
+      finalizing.acceptingFrames = false;
       finalizing.stopped = true;
+      finalizing.stopReason = finalizing.stopReason ?? 'cancelled';
       finalizing.audioClosed = true;
       finalizing.receptionClosed = true;
       this.notifyReception(finalizing);
       if (finalizing.backfillLease) releaseTaskOperationLease(finalizing.backfillLease);
       this.finalizingSessions.delete(id);
       this.finalizingPromises.delete(id);
+      this.forgetSessionIfCurrent(finalizing);
+    }
+    const cleanupPromises: Promise<unknown>[] = [];
+    const handles = this.backgroundCancelHandles.get(id);
+    if (handles) {
+      for (const entry of handles.values()) {
+        try {
+          const maybePromise = entry.cancel();
+          if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
+            cleanupPromises.push(maybePromise as Promise<unknown>);
+          }
+        } catch {
+          // Best effort; still cancel task state.
+        }
+      }
     }
     const offlineRun = this.runningOfflineAsr.get(id);
-    if (offlineRun) offlineRun.cancelled = true;
+    if (offlineRun) {
+      offlineRun.cancelled = true;
+      offlineRun.abortController.abort();
+    }
     const controller = this.activeSplits.get(id);
     if (controller) {
       controller.abort();
@@ -12616,24 +17153,46 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       });
     }
     const task = ctx.tasks.getTask(id);
-    if (!task) return { ok: false, error: `任务不存在：${id}` };
+    if (!task) return { result: { ok: false, error: `任务不存在：${id}` }, cleanupPromises };
+    if (task.preview) {
+      cleanupPreviewArtifacts(ctx.userDataDir, id);
+    }
     const updated = patchTask(ctx, id, {
       status: 'cancelled',
       progressLabel: '已取消',
+      ...(task.preview ? { preview: null } : {}),
       draftGenerationSeq: (task.draftGenerationSeq ?? 0) + 1
     });
-    if (!updated) return { ok: false, error: `取消任务失败：${id}` };
-    return { ok: true, task: updated };
+    if (!updated) return { result: { ok: false, error: `取消任务失败：${id}` }, cleanupPromises };
+    return { result: { ok: true, task: updated }, cleanupPromises };
+  }
+
+  cancelTask(id: string): DistillTaskActionResult {
+    return this.cancelTaskInternal(id).result;
+  }
+
+  async cancelTaskAsync(id: string): Promise<DistillTaskActionResult> {
+    const { result, cleanupPromises } = this.cancelTaskInternal(id);
+    if (cleanupPromises.length > 0) {
+      await Promise.allSettled(cleanupPromises);
+    }
+    return result;
   }
 
   /** Issue #23: true when this task currently owns a download/split/ASR run. */
   isRunningTask(id: string): boolean {
-    return (
+    if (
       this.activeSplits.has(id) ||
       this.runningOfflineAsr.has(id) ||
       this.finalizingSessions.has(id) ||
       Boolean(this.session?.taskId === id && !this.session.stopped)
-    );
+    ) {
+      return true;
+    }
+    for (const bg of this.backgroundSessions.values()) {
+      if (bg.taskId === id && !bg.stopped) return true;
+    }
+    return false;
   }
 
   isOfflineAsrRunning(id: string): boolean {
@@ -12738,12 +17297,261 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       subject: task.subject,
       course: sanitizeAsrCourseText(task.course),
       lesson: task.lesson,
-      contentProfile: task.contentProfile,
+      ...(task.contentProfile ? { contentProfile: task.contentProfile } : {}),
+      ...(task.contentUseAdvanced !== undefined
+        ? { contentUseAdvanced: task.contentUseAdvanced }
+        : {}),
+      ...(task.detectionMode
+        ? { frameMode: task.detectionMode, detectionMode: task.detectionMode }
+        : {}),
+      ...(task.sensitivity ? { sensitivity: task.sensitivity } : {}),
+      ...(task.intervalSeconds !== undefined ? { intervalSeconds: task.intervalSeconds } : {}),
+      ...(task.maxFrames !== undefined && task.maxFrames !== null
+        ? { maxFrames: task.maxFrames }
+        : {}),
       asrMode: task.asrMode === 'offline' ? 'offline' : 'realtime',
       captureAudio,
       ...(provider ? { asrProvider: provider } : {}),
       resumeTaskId: id
     });
+  }
+
+  /**
+   * Unified read-only capture lifecycle projection across foreground,
+   * background, finalizing, offline ASR, active splits, and persisted tasks.
+   */
+  getCaptureLifecycle(taskId?: string): CaptureLifecycle {
+    const requestedId = nonEmpty(taskId);
+    const mediaOf = (session: AutoCaptureSession) => ({
+      mediaKey: session.mediaKey,
+      videoId: session.videoId,
+      url: session.url || null,
+      title: session.mediaTitle ?? (session.title || null),
+      durationSeconds: session.observedDurationSeconds ?? session.lastDurationSeconds
+    });
+
+    const projectSession = (
+      kind: 'foreground' | 'background',
+      session: AutoCaptureSession,
+      forceDraining = false
+    ): CaptureLifecycle => {
+      const draining =
+        forceDraining ||
+        this.finalizingSessions.get(session.taskId) === session ||
+        this.finalizingPromises.has(session.taskId) ||
+        Boolean(session.finalizePromise);
+      const isLive = !session.stopped && !session.finalized && !draining;
+      const phase: CaptureLifecyclePhase = draining
+        ? 'draining'
+        : session.finalized
+          ? 'sealed'
+          : session.stopped
+            ? session.stopReason === 'cancelled'
+              ? 'cancelled'
+              : 'sealed'
+            : session.suspendedForLessonSwitch
+              ? 'suspended'
+              : session.awaitingMediaOwner || session.awaitingLessonOwner
+                ? 'boundary_pending'
+                : session.lastObservedPaused
+                  ? 'paused'
+                  : 'capturing';
+      const acceptingFrames =
+        isLive &&
+        session.acceptingFrames !== false &&
+        session.contentProfile !== 'audio_only' &&
+        !session.suspendedForLessonSwitch &&
+        !session.awaitingMediaOwner &&
+        !session.awaitingLessonOwner;
+      const acceptingAudio =
+        isLive &&
+        session.captureAudio &&
+        !session.audioClosed &&
+        !session.receptionClosed &&
+        !session.suspendedForLessonSwitch &&
+        !session.awaitingMediaOwner &&
+        !session.awaitingLessonOwner;
+      const allowedActions =
+        phase === 'draining'
+          ? ['stop', 'cancel', 'get_task']
+          : phase === 'capturing' || phase === 'paused' || phase === 'boundary_pending' || phase === 'suspended'
+            ? kind === 'foreground'
+              ? ['update', 'play', 'pause', 'stop', 'finish_preparation', 'cancel', 'get_task']
+              : ['cancel', 'get_task']
+            : ['get_task'];
+      return {
+        kind,
+        taskId: session.taskId,
+        captureSessionId: session.captureSessionId,
+        generation: session.generation,
+        phase,
+        boundMedia: mediaOf(session),
+        acceptingFrames,
+        acceptingAudio,
+        stopReason: session.stopReason ?? null,
+        tailConfirmed:
+          session.tailConfirmed !== undefined && session.tailConfirmed !== null
+            ? session.tailConfirmed
+            : session.drainTimedOut
+              ? false
+              : session.finalized
+                ? true
+                : null,
+        allowedActions
+      };
+    };
+
+    if (requestedId) {
+      if (this.session && this.session.taskId === requestedId) {
+        return projectSession('foreground', this.session);
+      }
+      const finalizing = this.finalizingSessions.get(requestedId);
+      if (finalizing) {
+        return projectSession(finalizing.isBackground ? 'background' : 'foreground', finalizing, true);
+      }
+      for (const bg of this.backgroundSessions.values()) {
+        if (bg.taskId === requestedId) return projectSession('background', bg);
+      }
+      if (this.runningOfflineAsr.has(requestedId)) {
+        const task = this.ctx?.tasks.getTask(requestedId) ?? null;
+        return {
+          kind: 'offline_asr',
+          taskId: requestedId,
+          captureSessionId: this.sessionsByTask.get(requestedId)?.captureSessionId ?? null,
+          generation: this.latestSessionGenerationByTask.get(requestedId) ?? 0,
+          phase: 'asr',
+          boundMedia: task
+            ? {
+                mediaKey: task.mediaKey ?? null,
+                videoId: null,
+                url: task.sourceUrl || null,
+                title: task.title || null,
+                durationSeconds: task.durationSeconds
+              }
+            : null,
+          acceptingFrames: false,
+          acceptingAudio: false,
+          stopReason: null,
+          tailConfirmed: null,
+          allowedActions: ['cancel', 'get_task']
+        };
+      }
+      if (this.finalizingPromises.has(requestedId)) {
+        const tracked = this.sessionsByTask.get(requestedId) ?? null;
+        return {
+          kind: tracked?.isBackground ? 'background' : 'foreground',
+          taskId: requestedId,
+          captureSessionId: tracked?.captureSessionId ?? null,
+          generation: tracked?.generation ?? (this.latestSessionGenerationByTask.get(requestedId) ?? 0),
+          phase: 'draining',
+          boundMedia: tracked ? mediaOf(tracked) : null,
+          acceptingFrames: false,
+          acceptingAudio: false,
+          stopReason: tracked?.stopReason ?? null,
+          tailConfirmed: tracked?.tailConfirmed ?? null,
+          allowedActions: ['stop', 'cancel', 'get_task']
+        };
+      }
+      if (this.activeSplits.has(requestedId)) {
+        const task = this.ctx?.tasks.getTask(requestedId) ?? null;
+        return {
+          kind: 'split',
+          taskId: requestedId,
+          captureSessionId: null,
+          generation: 0,
+          phase: 'capturing',
+          boundMedia: task
+            ? {
+                mediaKey: task.mediaKey ?? null,
+                videoId: null,
+                url: task.sourceUrl || null,
+                title: task.title || null,
+                durationSeconds: task.durationSeconds
+              }
+            : null,
+          acceptingFrames: false,
+          acceptingAudio: false,
+          stopReason: null,
+          tailConfirmed: null,
+          allowedActions: ['cancel', 'get_task']
+        };
+      }
+      const tracked = this.sessionsByTask.get(requestedId) ?? null;
+      const task = this.ctx?.tasks.getTask(requestedId) ?? null;
+      if (task) {
+        const phase: CaptureLifecyclePhase =
+          task.status === 'cancelled'
+            ? 'cancelled'
+            : task.status === 'failed'
+              ? 'failed'
+              : task.status === 'ready_for_agent' || task.status === 'distilled'
+                ? 'ready'
+                : isTaskAwaitingStrategy(task)
+                  ? 'awaiting_strategy'
+                  : task.interruptedAt
+                    ? 'paused'
+                    : 'idle';
+        return {
+          kind: 'task',
+          taskId: requestedId,
+          captureSessionId: tracked?.captureSessionId ?? null,
+          generation: tracked?.generation ?? (this.latestSessionGenerationByTask.get(requestedId) ?? 0),
+          phase,
+          boundMedia: {
+            mediaKey: task.mediaKey ?? tracked?.mediaKey ?? null,
+            videoId: tracked?.videoId ?? null,
+            url: task.sourceUrl || null,
+            title: task.title || null,
+            durationSeconds: task.durationSeconds
+          },
+          acceptingFrames: false,
+          acceptingAudio: false,
+          stopReason: tracked?.stopReason ?? null,
+          tailConfirmed: tracked?.tailConfirmed ?? null,
+          allowedActions: isTaskAwaitingStrategy(task)
+            ? ['continue_capture', 'cancel', 'get_task']
+            : task.status === 'preparing' && task.interruptedAt
+              ? ['finish_preparation', 'get_task']
+              : ['get_task']
+        };
+      }
+      return {
+        kind: 'none',
+        taskId: requestedId,
+        captureSessionId: null,
+        generation: 0,
+        phase: 'idle',
+        boundMedia: null,
+        acceptingFrames: false,
+        acceptingAudio: false,
+        stopReason: null,
+        tailConfirmed: null,
+        allowedActions: []
+      };
+    }
+
+    if (this.session) return projectSession('foreground', this.session);
+    if (this.finalizingSessions.size > 0) {
+      const first = [...this.finalizingSessions.values()][0]!;
+      return projectSession(first.isBackground ? 'background' : 'foreground', first, true);
+    }
+    if (this.backgroundSessions.size > 0) {
+      const first = [...this.backgroundSessions.values()][0]!;
+      return projectSession('background', first);
+    }
+    return {
+      kind: 'none',
+      taskId: null,
+      captureSessionId: null,
+      generation: 0,
+      phase: 'idle',
+      boundMedia: null,
+      acceptingFrames: false,
+      acceptingAudio: false,
+      stopReason: null,
+      tailConfirmed: null,
+      allowedActions: []
+    };
   }
 
   getAutoCaptureState(): WebAutoCaptureState {
@@ -12759,10 +17567,18 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       day?: string;
       sourceUrl?: string;
       captureSessionId?: string;
+      preSample?: boolean;
+      preSampleTargetSeconds?: number | null;
     } = {
       active: !session.stopped,
       taskId: session.taskId,
       captureSessionId: session.captureSessionId,
+      ...(session.preSample
+        ? {
+            preSample: true,
+            preSampleTargetSeconds: session.preSampleTargetSeconds ?? null
+          }
+        : {}),
       day: session.day,
       sourceUrl: session.url,
       intervalSeconds: session.intervalSeconds,
@@ -12784,7 +17600,7 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
             poolSize: session.framePool.pool.getStats().size,
             replacedFrames: session.replacedFrames
           }
-        : {}),
+        : { replacedFrames: session.replacedFrames }),
       observedDurationSeconds: session.observedDurationSeconds ?? session.lastDurationSeconds,
       ...(session.contentProfile ? { contentProfile: session.contentProfile } : {}),
       mediaKey: session.mediaKey,
@@ -12793,6 +17609,9 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       singleVideoUrl: session.singleVideoUrl,
       pageUrl: session.pageUrl,
       awaitingMediaOwner: session.awaitingMediaOwner,
+      suspendedForLessonSwitch: session.suspendedForLessonSwitch,
+      audioQuarantined: session.audioQuarantined === true || session.boundaryQuarantined === true,
+      audioQuarantineEpoch: session.audioQuarantineEpoch ?? 0,
       pendingMediaSwitchKey: session.pendingMediaSwitch?.mediaKey ?? null,
       audioSeconds: session.audioSeconds,
       audioChunks: session.audioChunks,
@@ -12835,6 +17654,15 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       this.notifyReception(session);
       sessions.push(session);
     }
+    for (const bg of this.backgroundSessions.values()) {
+      bg.stopped = true;
+      bg.audioClosed = true;
+      bg.receptionClosed = true;
+      this.notifyReception(bg);
+      clearTimeout(bg.timer);
+      sessions.push(bg);
+    }
+    this.backgroundSessions.clear();
     this.finalizingSessions.clear();
     this.finalizingPromises.clear();
     if (ctx) {
@@ -12887,6 +17715,16 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
       if (session.backfillLease) releaseTaskOperationLease(session.backfillLease);
       interrupted.push(session);
     }
+    for (const bg of this.backgroundSessions.values()) {
+      bg.stopped = true;
+      bg.audioClosed = true;
+      bg.receptionClosed = true;
+      this.notifyReception(bg);
+      clearTimeout(bg.timer);
+      if (bg.backfillLease) releaseTaskOperationLease(bg.backfillLease);
+      interrupted.push(bg);
+    }
+    this.backgroundSessions.clear();
     this.finalizingSessions.clear();
     this.finalizingPromises.clear();
     // Kernel stop() runs before dispose(); persist the last live counters here
@@ -12915,5 +17753,1052 @@ export class VideoDistillServiceImpl implements VideoDistillServiceApi {
     }
     if (session.backfillLease) releaseTaskOperationLease(session.backfillLease);
     ctx.events.emit('tasks:changed', { taskId: session.taskId });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Stage 2A: Lightweight pre-sample lifecycle + continuePreSample +补帧接口
+  // ---------------------------------------------------------------------------
+
+  private collectPreSampleFrame(
+    ctx: PluginKernelContext,
+    session: AutoCaptureSession,
+    frame: CapturedCourseFrame
+  ): void {
+    if (!frame.png || frame.png.length === 0) return;
+    if (
+      typeof frame.durationSeconds === 'number' &&
+      Number.isFinite(frame.durationSeconds) &&
+      frame.durationSeconds > 0
+    ) {
+      const updatedWin = resolvePreSampleWindow(frame.durationSeconds);
+      session.preSampleTargetSeconds = updatedWin.targetSeconds;
+      session.preSampleShortFull = updatedWin.shortFull;
+    }
+    const anchorSeconds = Math.max(0, Number(frame.anchorSeconds) || 0);
+    session.preSampleCapturedSeconds = Math.max(
+      session.preSampleCapturedSeconds ?? 0,
+      anchorSeconds
+    );
+    const digest = crypto.createHash('sha256').update(frame.png).digest('hex');
+    const frames = session.preSampleFrames ?? [];
+    session.preSampleFrames = frames;
+    if (digest !== session.preSampleLastDigest) {
+      session.preSampleLastDigest = digest;
+      try {
+        const jpg = encodePreviewJpeg(frame.png);
+        if (frames.length < MAX_PREVIEW_FRAMES) {
+          frames.push({ timeSeconds: anchorSeconds, buffer: jpg });
+        } else {
+          // Keep the opening frame and latest frame while maintaining <= 8 entries.
+          frames.splice(1, 1);
+          frames.push({ timeSeconds: anchorSeconds, buffer: jpg });
+        }
+        const live = ctx.tasks.getTask(session.taskId);
+        if (live && live.preview?.phase === 'sampling') {
+          this.patchSessionTask(ctx, session, {
+            progressLabel: `预采样中：已采 ${frames.length} 张预览帧（目标 ${Math.round(session.preSampleTargetSeconds ?? 20)}s）`,
+            preview: {
+              ...live.preview,
+              targetSeconds: session.preSampleTargetSeconds ?? live.preview.targetSeconds,
+              capturedSeconds: session.preSampleCapturedSeconds,
+              frameCount: frames.length,
+              updatedAt: new Date().toISOString()
+            }
+          });
+        }
+      } catch (error) {
+        ctx.log('video-distill-presample-frame-error', {
+          taskId: session.taskId,
+          message: errorMessage(error)
+        });
+      }
+    }
+    const targetSec =
+      session.preSampleTargetSeconds ??
+      resolvePreSampleWindow(session.observedDurationSeconds).targetSeconds;
+    if (frame.ended === true || anchorSeconds >= targetSec) {
+      this.triggerPreSampleBoundary(
+        session,
+        frame.ended === true ? 'ended' : 'pre_sample_target',
+        anchorSeconds
+      );
+    }
+  }
+
+  private triggerPreSampleBoundary(
+    session: AutoCaptureSession,
+    reason: string,
+    cutoffAnchorSeconds: number | null
+  ): void {
+    if (!session.preSample || session.preSampleFinalized || session.preSampleFinalizePromise) return;
+    session.acceptingFrames = false;
+    clearTimeout(session.timer);
+    if (cutoffAnchorSeconds !== null && Number.isFinite(cutoffAnchorSeconds)) {
+      session.preSampleCapturedSeconds = Math.max(
+        session.preSampleCapturedSeconds ?? 0,
+        Math.max(0, cutoffAnchorSeconds)
+      );
+    }
+    if (!session.isBackground && this.options.onPreSampleBoundary) {
+      this.options.onPreSampleBoundary({
+        taskId: session.taskId,
+        captureSessionId: session.captureSessionId,
+        reason,
+        capturedSeconds: session.preSampleCapturedSeconds ?? cutoffAnchorSeconds
+      });
+      return;
+    }
+    void this.finalizePreSampleSession({
+      expectedTaskId: session.taskId,
+      expectedCaptureSessionId: session.captureSessionId,
+      stopReason: reason,
+      capturedSeconds: session.preSampleCapturedSeconds ?? cutoffAnchorSeconds
+    });
+  }
+
+  /**
+   * Dedicated pre-sample finalizer for `auto_capture`. Never invokes
+   * `finalizeStoppedSession` and never marks the task `ready_for_agent`.
+   * Writes preview frames + single opening transcript pass to `previewStore`,
+   * releases the session/finalizing map, then atomically publishes
+   * `preview.phase = 'awaiting_strategy'`.
+   */
+  async finalizePreSampleSession(options?: {
+    expectedTaskId?: string;
+    expectedCaptureSessionId?: string;
+    stopReason?: string;
+    capturedSeconds?: number | null;
+  }): Promise<FinalizePreSampleResult> {
+    const ctx = this.ctx;
+    if (!ctx) {
+      return {
+        ok: false,
+        taskId: null,
+        awaitingStrategy: false,
+        transcriptReady: false,
+        transcriptError: 'video-distill 插件尚未初始化',
+        frameCount: 0
+      };
+    }
+    const expectedTaskId = nonEmpty(options?.expectedTaskId);
+    const expectedCaptureSessionId = nonEmpty(options?.expectedCaptureSessionId);
+    let session: AutoCaptureSession | null =
+      this.session && this.session.preSample ? this.session : null;
+    if (!session && expectedTaskId) {
+      const candidate = this.finalizingSessions.get(expectedTaskId);
+      if (candidate?.preSample) session = candidate;
+    }
+    if (!session) {
+      if (expectedTaskId) {
+        const task = ctx.tasks.getTask(expectedTaskId);
+        if (task && isTaskAwaitingStrategy(task)) {
+          return {
+            ok: true,
+            taskId: expectedTaskId,
+            awaitingStrategy: true,
+            transcriptReady: task.preview?.transcriptReady === true,
+            transcriptError: task.preview?.transcriptError ?? null,
+            frameCount: task.preview?.frameCount ?? 0
+          };
+        }
+      }
+      return {
+        ok: false,
+        taskId: expectedTaskId || null,
+        awaitingStrategy: false,
+        transcriptReady: false,
+        transcriptError: null,
+        frameCount: 0
+      };
+    }
+    if (
+      (expectedTaskId && session.taskId !== expectedTaskId) ||
+      (expectedCaptureSessionId && session.captureSessionId !== expectedCaptureSessionId)
+    ) {
+      return {
+        ok: false,
+        taskId: null,
+        awaitingStrategy: false,
+        transcriptReady: false,
+        transcriptError: '会话身份不匹配',
+        frameCount: 0
+      };
+    }
+    if (session.preSampleFinalizePromise) return session.preSampleFinalizePromise;
+
+    const targetSession = session;
+    const taskId = targetSession.taskId;
+    if (this.session === targetSession) this.session = null;
+    targetSession.acceptingFrames = false;
+    targetSession.stopped = true;
+    targetSession.stopReason = targetSession.stopReason || nonEmpty(options?.stopReason) || 'pre_sample';
+    clearTimeout(targetSession.timer);
+    targetSession.stopRequestedAt = Date.now();
+    targetSession.lastChunkAt = targetSession.lastChunkAt ?? targetSession.stopRequestedAt;
+    this.finalizingSessions.set(taskId, targetSession);
+
+    const run = async (): Promise<FinalizePreSampleResult> => {
+      let tmpDir: string | null = null;
+      try {
+        const liveBefore = ctx.tasks.getTask(taskId);
+        if (!liveBefore || liveBefore.status === 'cancelled') {
+          cleanupPreviewArtifacts(ctx.userDataDir, taskId);
+          return {
+            ok: false,
+            taskId,
+            awaitingStrategy: false,
+            transcriptReady: false,
+            transcriptError: null,
+            frameCount: 0
+          };
+        }
+        const targetWindow = resolvePreSampleWindow(
+          targetSession.observedDurationSeconds ?? liveBefore.durationSeconds
+        );
+        const targetSeconds = targetSession.preSampleTargetSeconds ?? targetWindow.targetSeconds;
+        const shortFull = targetSession.preSampleShortFull ?? targetWindow.shortFull;
+
+        patchTask(ctx, taskId, {
+          progressLabel: '预采样：整理预览帧与前段转写',
+          preview: {
+            phase: 'draining_preview',
+            targetSeconds,
+            capturedSeconds: Math.max(
+              targetSession.preSampleCapturedSeconds ?? 0,
+              typeof options?.capturedSeconds === 'number' && Number.isFinite(options.capturedSeconds)
+                ? Math.max(0, options.capturedSeconds)
+                : 0
+            ),
+            sourceMode: 'auto_capture',
+            frameCount: (targetSession.preSampleFrames ?? []).length,
+            transcriptReady: false,
+            updatedAt: new Date().toISOString()
+          }
+        });
+
+        const graceMs = targetSession.captureAudio
+          ? Math.max(0, this.options.finalChunkGraceMs ?? FINAL_CHUNK_GRACE_MS)
+          : 0;
+        if (graceMs > 0 && !targetSession.receptionClosed && !targetSession.finalChunkReceived) {
+          await this.waitForReceptionClose(targetSession, graceMs);
+        }
+        targetSession.receptionClosed = true;
+        targetSession.audioClosed = true;
+        this.notifyReception(targetSession);
+
+        const audioChunks = targetSession.preSampleAudioChunks ?? [];
+        let transcriptText = '';
+        let transcriptSegments: PreviewTranscriptSegment[] = [];
+        let transcriptReady = false;
+        let transcriptError: string | null = null;
+        if (targetSession.captureAudio && audioChunks.length > 0) {
+          const wavBuffers = audioChunks.map((chunk) => chunk.wav);
+          const mergedWav = mergePcmWavBuffers(wavBuffers) ?? wavBuffers[0]!;
+          const tmpRoot = path.join(ctx.store.root, 'tmp');
+          fs.mkdirSync(tmpRoot, { recursive: true });
+          tmpDir = fs.mkdtempSync(path.join(tmpRoot, 'preview-fg-'));
+          const wavPath = path.join(tmpDir, 'preview-audio.wav');
+          fs.writeFileSync(wavPath, mergedWav);
+          try {
+            const outcome = await transcribeWavChunked(ctx, wavPath, {
+              course: targetSession.course,
+              provider: targetSession.asrProvider,
+              maxChunkSeconds: Math.min(
+                Math.max(1, targetSeconds),
+                localVideoAsrMaxSeconds(targetSession.asrProvider)
+              ),
+              workDir: tmpDir
+            });
+            const merged = mergeChunkTranscripts(
+              outcome.chunks
+                .filter((chunk) => chunk.status === 'ok')
+                .map((chunk) => ({
+                  index: chunk.index,
+                  startSec: chunk.startSec,
+                  endSec: chunk.endSec,
+                  segments: chunk.segments
+                }))
+            );
+            transcriptSegments = merged.map((seg) => ({
+              time: seg.time,
+              text: seg.text
+            }));
+            transcriptText = transcriptSegments.map((seg) => seg.text).join('\n');
+            if (outcome.failedChunks > 0) {
+              transcriptReady = transcriptSegments.length > 0;
+              transcriptError = outcome.errors.join('；') || '预采样前段转写失败';
+            } else {
+              transcriptReady = true;
+              transcriptError = null;
+            }
+          } catch (error) {
+            transcriptReady = false;
+            transcriptError = errorMessage(error);
+          }
+        }
+
+        const liveAfterDrain = ctx.tasks.getTask(taskId);
+        if (!liveAfterDrain || liveAfterDrain.status === 'cancelled') {
+          cleanupPreviewArtifacts(ctx.userDataDir, taskId);
+          return {
+            ok: false,
+            taskId,
+            awaitingStrategy: false,
+            transcriptReady: false,
+            transcriptError: null,
+            frameCount: 0
+          };
+        }
+
+        const maxFrameTime = (targetSession.preSampleFrames ?? []).reduce(
+          (best, entry) => Math.max(best, entry.timeSeconds),
+          0
+        );
+        const capturedSeconds = Math.max(
+          maxFrameTime,
+          targetSession.preSampleCapturedSeconds ?? 0,
+          typeof options?.capturedSeconds === 'number' && Number.isFinite(options.capturedSeconds)
+            ? Math.max(0, options.capturedSeconds)
+            : 0
+        );
+
+        const manifest = writePreviewArtifacts(ctx.userDataDir, taskId, {
+          frames: targetSession.preSampleFrames ?? [],
+          transcriptText,
+          transcriptSegments,
+          transcriptError,
+          capturedSeconds,
+          targetSeconds,
+          shortFull
+        });
+
+        // Release session & finalizing markers BEFORE publishing awaiting_strategy.
+        targetSession.preSampleFinalized = true;
+        targetSession.finalized = true;
+        if (this.finalizingSessions.get(taskId) === targetSession) {
+          this.finalizingSessions.delete(taskId);
+        }
+        this.forgetSessionIfCurrent(targetSession);
+        if (targetSession.backfillLease) releaseTaskOperationLease(targetSession.backfillLease);
+
+        patchTask(ctx, taskId, {
+          status: 'preparing',
+          progress: 100,
+          progressLabel: '预采样完成，等待选择蒸馏策略',
+          durationSeconds:
+            targetSession.observedDurationSeconds ?? liveAfterDrain.durationSeconds,
+          interruptedAt: null,
+          error: null,
+          preview: {
+            phase: 'awaiting_strategy',
+            targetSeconds: manifest.targetSeconds,
+            capturedSeconds: manifest.capturedSeconds,
+            sourceMode: 'auto_capture',
+            frameCount: manifest.frames.length,
+            transcriptReady,
+            transcriptError: manifest.transcriptError,
+            updatedAt: new Date().toISOString()
+          }
+        });
+        ctx.events.emit('tasks:changed', { taskId });
+        return {
+          ok: true,
+          taskId,
+          awaitingStrategy: true,
+          transcriptReady,
+          transcriptError: manifest.transcriptError,
+          frameCount: manifest.frames.length
+        };
+      } finally {
+        if (tmpDir) {
+          try {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+          } catch {
+            // Best effort cleanup.
+          }
+        }
+        if (this.finalizingSessions.get(taskId) === targetSession) {
+          this.finalizingSessions.delete(taskId);
+        }
+        this.forgetSessionIfCurrent(targetSession);
+      }
+    };
+    targetSession.preSampleFinalizePromise = run();
+    return targetSession.preSampleFinalizePromise;
+  }
+
+  /**
+   * Transitions a task from `awaiting_strategy` into formal full capture/split
+   * under the caller-selected strategy without re-downloading `download_url`
+   * media and while keeping the same `taskId` / `packId`.
+   */
+  async continuePreSample(
+    taskId: string,
+    strategy: PreSampleStrategy = {}
+  ): Promise<DistillTaskActionResult & { code?: string }> {
+    const ctx = this.requireContext();
+    if (!ctx) return { ok: false, code: 'FEATURE_UNAVAILABLE', error: 'video-distill 插件尚未初始化' };
+    if (this.disposing || this.shutdownTailFlush) {
+      return { ok: false, code: 'FEATURE_UNAVAILABLE', error: '应用正在退出，暂不接受新任务' };
+    }
+    const id = nonEmpty(taskId);
+    if (!id) return { ok: false, code: 'INVALID_ARGUMENT', error: '缺少任务 ID' };
+
+    const leaseResult = acquireTaskOperationLease(
+      'video-distill-task',
+      id,
+      `continue-presample:${crypto.randomUUID()}`,
+      'continue_presample'
+    );
+    if (!leaseResult.ok) {
+      return {
+        ok: false,
+        code: 'TASK_BUSY',
+        error: '该任务正在继续启动或其他操作中，请稍候再试'
+      };
+    }
+    let leaseReleased = false;
+    const releaseLeaseOnce = (): void => {
+      if (leaseReleased) return;
+      leaseReleased = true;
+      releaseTaskOperationLease(leaseResult.lease);
+    };
+
+    try {
+      const task = ctx.tasks.getTask(id);
+      if (!task) return { ok: false, code: 'TASK_NOT_FOUND', error: `任务不存在：${id}` };
+      if (task.preview?.phase === 'continuing') {
+        return {
+          ok: false,
+          task,
+          code: 'TASK_BUSY',
+          error: '该任务正在切换至正式采集，请勿重复提交'
+        };
+      }
+      if (!task.preview || task.preview.phase !== 'awaiting_strategy') {
+        return {
+          ok: false,
+          task,
+          code: 'INVALID_STATE',
+          error: '该任务当前未处于预采样等待态（awaiting_strategy）'
+        };
+      }
+      if (
+        this.activeSplits.has(id) ||
+        this.isTaskActivelyCapturing(id) ||
+        this.runningOfflineAsr.has(id) ||
+        this.finalizingSessions.has(id)
+      ) {
+        return {
+          ok: false,
+          task,
+          code: 'TASK_BUSY',
+          error: '该任务仍有活跃流程正在运行，请稍候再试'
+        };
+      }
+
+      if (
+        strategy.contentProfile !== undefined &&
+        !isDistillContentPresetId(strategy.contentProfile)
+      ) {
+        return { ok: false, task, code: 'INVALID_ARGUMENT', error: '无效的 contentProfile 预设' };
+      }
+      if (strategy.detectionMode !== undefined && !isFrameMode(strategy.detectionMode)) {
+        return {
+          ok: false,
+          task,
+          code: 'INVALID_ARGUMENT',
+          error: 'detectionMode 必须是 scene / hybrid / interval 之一'
+        };
+      }
+      if (strategy.sensitivity !== undefined && !isSceneSensitivityValue(strategy.sensitivity)) {
+        return {
+          ok: false,
+          task,
+          code: 'INVALID_ARGUMENT',
+          error: 'sensitivity 必须是 low / medium / high 之一'
+        };
+      }
+      if (
+        strategy.intervalSeconds !== undefined &&
+        (typeof strategy.intervalSeconds !== 'number' ||
+          !Number.isFinite(strategy.intervalSeconds) ||
+          strategy.intervalSeconds <= 0)
+      ) {
+        return {
+          ok: false,
+          task,
+          code: 'INVALID_ARGUMENT',
+          error: 'intervalSeconds 必须是正数'
+        };
+      }
+      if (
+        strategy.asrMode !== undefined &&
+        strategy.asrMode !== 'realtime' &&
+        strategy.asrMode !== 'offline'
+      ) {
+        return {
+          ok: false,
+          task,
+          code: 'INVALID_ARGUMENT',
+          error: 'asrMode 必须是 realtime / offline 之一'
+        };
+      }
+      if (
+        strategy.asrProvider !== undefined &&
+        strategy.asrProvider !== 'local-whisper' &&
+        strategy.asrProvider !== 'macos-speech' &&
+        strategy.asrProvider !== 'openai-api'
+      ) {
+        return {
+          ok: false,
+          task,
+          code: 'INVALID_ARGUMENT',
+          error: 'asrProvider 必须是 local-whisper / macos-speech / openai-api 之一'
+        };
+      }
+
+      const effectiveProfile = strategy.contentProfile ?? task.contentProfile;
+      if (effectiveProfile === 'audio_only' && strategy.captureAudio === false) {
+        return {
+          ok: false,
+          task,
+          code: 'INVALID_ARGUMENT',
+          error: 'audio_only 纯音频模式与 captureAudio=false 冲突'
+        };
+      }
+      const hasDetectionOverride =
+        strategy.detectionMode !== undefined ||
+        strategy.sensitivity !== undefined ||
+        strategy.intervalSeconds !== undefined;
+      const contentUseAdvanced =
+        strategy.contentUseAdvanced !== undefined
+          ? strategy.contentUseAdvanced
+          : hasDetectionOverride
+            ? true
+            : Boolean(task.contentUseAdvanced);
+      const maxFramesResolution =
+        strategy.maxFrames !== undefined
+          ? this.resolveTaskMaxFrames(strategy.maxFrames, effectiveProfile)
+          : task.maxFrames !== undefined && task.maxFrames !== null && effectiveProfile !== 'audio_only'
+            ? { ok: true as const, maxFrames: task.maxFrames }
+            : this.resolveTaskMaxFrames(undefined, effectiveProfile);
+      if (!maxFramesResolution.ok) {
+        return { ok: false, task, code: 'INVALID_ARGUMENT', error: maxFramesResolution.error };
+      }
+      const resolvedMaxFrames = maxFramesResolution.maxFrames;
+      const effectiveCapture = effectiveCaptureAudio(
+        effectiveProfile,
+        strategy.captureAudio !== undefined
+          ? strategy.captureAudio
+          : task.captureAudio !== undefined
+            ? task.captureAudio
+            : true
+      );
+      const asrMode: AsrMode =
+        strategy.asrMode ?? (task.asrMode === 'offline' ? 'offline' : 'realtime');
+      const asrProvider = this.resolveAsrProvider(strategy.asrProvider ?? parseAsrProvider(task.asrProvider));
+
+      const prevPreview = task.preview;
+      const restoreAwaiting = (message: string): DistillTask | null =>
+        patchTask(ctx, id, {
+          status: 'preparing',
+          progressLabel: '预采样完成，等待选择蒸馏策略',
+          error: message,
+          preview: {
+            ...prevPreview,
+            phase: 'awaiting_strategy',
+            updatedAt: new Date().toISOString()
+          }
+        });
+
+      // Atomically lock into `continuing` before touching resources or awaiting.
+      runWithTaskOperationLease(leaseResult.lease, () => {
+        patchTask(ctx, id, {
+          progressLabel: '正在按新策略启动正式采集',
+          error: null,
+          preview: {
+            ...prevPreview,
+            phase: 'continuing',
+            updatedAt: new Date().toISOString()
+          }
+        });
+      });
+
+      if (prevPreview.sourceMode === 'auto_capture') {
+        if (typeof this.options.continueForegroundPreSample !== 'function') {
+          const restored = runWithTaskOperationLease(leaseResult.lease, () =>
+            restoreAwaiting('当前环境未挂载前台继续采集回调')
+          );
+          return {
+            ok: false,
+            task: restored ?? task,
+            code: 'FEATURE_UNAVAILABLE',
+            error: '当前环境未挂载前台继续采集回调'
+          };
+        }
+        const effectiveStrategy: PreSampleStrategy = {
+          ...(effectiveProfile ? { contentProfile: effectiveProfile } : {}),
+          contentUseAdvanced,
+          ...(strategy.detectionMode ?? task.detectionMode
+            ? { detectionMode: strategy.detectionMode ?? task.detectionMode }
+            : {}),
+          ...(strategy.sensitivity ?? task.sensitivity
+            ? { sensitivity: strategy.sensitivity ?? task.sensitivity }
+            : {}),
+          ...(strategy.intervalSeconds ?? task.intervalSeconds
+            ? { intervalSeconds: strategy.intervalSeconds ?? task.intervalSeconds }
+            : {}),
+          maxFrames: resolvedMaxFrames,
+          captureAudio: effectiveCapture,
+          asrMode,
+          asrProvider
+        };
+        const currentForHook = ctx.tasks.getTask(id) ?? task;
+        let hookResult: DistillTaskActionResult;
+        try {
+          hookResult = await runWithTaskOperationLease(leaseResult.lease, () =>
+            this.options.continueForegroundPreSample!({
+              taskId: id,
+              task: currentForHook,
+              strategy: effectiveStrategy
+            })
+          );
+        } catch (error) {
+          const message = errorMessage(error);
+          const restored = runWithTaskOperationLease(leaseResult.lease, () =>
+            restoreAwaiting(message)
+          );
+          return { ok: false, task: restored ?? task, code: 'START_FAILED', error: message };
+        }
+        if (!hookResult.ok) {
+          const message = hookResult.error ?? '前台正式采集启动失败';
+          const hookCode =
+            (hookResult as DistillTaskActionResult & { code?: string }).code ?? 'START_FAILED';
+          const restored = runWithTaskOperationLease(leaseResult.lease, () =>
+            restoreAwaiting(message)
+          );
+          return { ok: false, task: restored ?? task, code: hookCode, error: message };
+        }
+        if (!hookResult.task || hookResult.task.id !== id) {
+          const mismatchedId = hookResult.task?.id ?? 'unknown';
+          const message = `前台返回的采集任务（${mismatchedId}）与目标预采样任务（${id}）不一致，已恢复等待态并拒绝误报成功`;
+          const restored = runWithTaskOperationLease(leaseResult.lease, () =>
+            restoreAwaiting(message)
+          );
+          return { ok: false, task: restored ?? task, code: 'TASK_BUSY', error: message };
+        }
+        return hookResult;
+      }
+
+      const sourcePath =
+        prevPreview.sourceMode === 'download_url'
+          ? prevPreview.stagedSourcePath ?? null
+          : prevPreview.sourceRef ?? task.localPath ?? null;
+      if (
+        prevPreview.sourceMode === 'download_url' &&
+        !isOwnedStagedSourcePath(ctx.userDataDir, id, sourcePath)
+      ) {
+        const message = '预采样保留的下载源文件无效或已丢失';
+        const restored = runWithTaskOperationLease(leaseResult.lease, () => restoreAwaiting(message));
+        return { ok: false, task: restored ?? task, code: 'SOURCE_MISSING', error: message };
+      }
+      if (!sourcePath) {
+        const message = '找不到预采样对应的源视频文件';
+        const restored = runWithTaskOperationLease(leaseResult.lease, () => restoreAwaiting(message));
+        return { ok: false, task: restored ?? task, code: 'SOURCE_MISSING', error: message };
+      }
+      try {
+        const stat = fs.statSync(sourcePath);
+        if (!stat.isFile()) throw new Error('source is not a regular file');
+        fs.accessSync(sourcePath, fs.constants.R_OK);
+      } catch {
+        const message =
+          prevPreview.sourceMode === 'download_url'
+            ? '预采样保留的下载源文件已丢失'
+            : '本地视频原文件已不可访问';
+        const restored = runWithTaskOperationLease(leaseResult.lease, () => restoreAwaiting(message));
+        return { ok: false, task: restored ?? task, code: 'SOURCE_MISSING', error: message };
+      }
+
+      const resolvedSplit = resolveLocalVideoSplitParams({
+        contentProfile: effectiveProfile,
+        contentUseAdvanced,
+        detectionMode: strategy.detectionMode ?? task.detectionMode,
+        sensitivity: strategy.sensitivity ?? task.sensitivity,
+        intervalSeconds: strategy.intervalSeconds ?? task.intervalSeconds
+      });
+      const updated = runWithTaskOperationLease(leaseResult.lease, () =>
+        patchTask(ctx, id, {
+          status: 'preparing',
+          progress: prevPreview.sourceMode === 'download_url' ? 35 : 0,
+          progressLabel:
+            prevPreview.sourceMode === 'download_url'
+              ? '复用预采样已下载文件，开始正式拆分与转写'
+              : '预采样完成，开始正式拆分与转写',
+          ...(effectiveProfile ? { contentProfile: effectiveProfile } : {}),
+          contentUseAdvanced: resolvedSplit.contentUseAdvanced,
+          detectionMode: resolvedSplit.detectionMode ?? null,
+          sensitivity: resolvedSplit.sensitivity ?? null,
+          intervalSeconds: resolvedSplit.intervalSeconds,
+          maxFrames: resolvedMaxFrames,
+          captureAudio: effectiveCapture,
+          asrMode,
+          asrProvider,
+          interruptedAt: null,
+          error: null,
+          preview: null
+        })
+      );
+      const startedTask = updated ?? ctx.tasks.getTask(id) ?? task;
+      const isDownloadSource = prevPreview.sourceMode === 'download_url';
+      cleanupPreviewArtifacts(ctx.userDataDir, id, { keepStagedSource: isDownloadSource });
+
+      const controller = new AbortController();
+      this.activeSplits.set(id, controller);
+      const work = async (): Promise<void> => {
+        try {
+          await runLocalVideoSplitSafe({
+            ctx,
+            task: {
+              ...startedTask,
+              ...(effectiveProfile ? { contentProfile: effectiveProfile } : {})
+            },
+            filePath: sourcePath,
+            sourceUrl: startedTask.sourceUrl,
+            day: startedTask.day,
+            title: startedTask.title,
+            subject: startedTask.subject,
+            course: sanitizeAsrCourseText(startedTask.course),
+            lesson: startedTask.lesson,
+            contentProfile: effectiveProfile,
+            contentUseAdvanced: resolvedSplit.contentUseAdvanced,
+            frameMode: resolvedSplit.frameMode,
+            detectionMode: resolvedSplit.detectionMode,
+            sensitivity: resolvedSplit.sensitivity,
+            intervalSeconds: resolvedSplit.intervalSeconds,
+            maxFrames: resolvedMaxFrames,
+            runAsr: effectiveCapture && asrMode === 'realtime',
+            asrMode,
+            asrProvider,
+            captureAudio: effectiveCapture,
+            ...(this.options.resolveLocalFallbackProvider
+              ? { resolveLocalFallbackProvider: this.options.resolveLocalFallbackProvider }
+              : {}),
+            origin: isDownloadSource ? 'download_url' : 'local_video',
+            signal: controller.signal,
+            isCancelled: () => {
+              const live = ctx.tasks.getTask(id);
+              return !live || live.status === 'cancelled';
+            }
+          });
+        } finally {
+          if (this.activeSplits.get(id) === controller) this.activeSplits.delete(id);
+          if (isDownloadSource) {
+            cleanupPreviewArtifacts(ctx.userDataDir, id);
+          }
+        }
+      };
+      this.launchBackground(`continue-presample:${id}`, work);
+      releaseLeaseOnce();
+      return { ok: true, task: startedTask };
+    } finally {
+      releaseLeaseOnce();
+    }
+  }
+
+  /**
+   * Appends a single JPEG supplemental frame directly to an existing task
+   * without entering the automatic `BoundedFramePool` eviction pool or adding
+   * manual feedback training tags.
+   */
+  async appendSupplementalFrame(
+    input: AppendSupplementalFrameInput
+  ): Promise<AppendSupplementalFrameResult> {
+    const ctx = this.requireContext();
+    if (!ctx) {
+      return { ok: false, code: 'FEATURE_UNAVAILABLE', error: 'video-distill 插件尚未初始化' };
+    }
+    if (this.disposing || this.shutdownTailFlush) {
+      return { ok: false, code: 'FEATURE_UNAVAILABLE', error: '应用正在退出，暂不接受补帧' };
+    }
+    const taskId = nonEmpty(input?.taskId);
+    if (!taskId) {
+      return { ok: false, code: 'INVALID_ARGUMENT', error: '缺少 taskId' };
+    }
+    const anchorSeconds = Number(input?.anchorSeconds);
+    if (!Number.isFinite(anchorSeconds) || anchorSeconds < 0) {
+      return { ok: false, code: 'INVALID_ARGUMENT', error: 'anchorSeconds 必须为非负有限数字' };
+    }
+    const jpegBuf = Buffer.isBuffer(input?.jpeg) ? input.jpeg : null;
+    if (
+      !jpegBuf ||
+      jpegBuf.length < 4 ||
+      jpegBuf[0] !== 0xff ||
+      jpegBuf[1] !== 0xd8 ||
+      jpegBuf[2] !== 0xff
+    ) {
+      return { ok: false, code: 'INVALID_ARGUMENT', error: 'jpeg 必须是有效的 JPEG 字节数据' };
+    }
+    let width = 0;
+    let height = 0;
+    try {
+      const decoded = jpeg.decode(jpegBuf, { useTArray: true });
+      width = decoded.width;
+      height = decoded.height;
+    } catch {
+      return { ok: false, code: 'INVALID_ARGUMENT', error: 'jpeg 数据无法解码' };
+    }
+    if (!(width > 0 && height > 0)) {
+      return { ok: false, code: 'INVALID_ARGUMENT', error: 'jpeg 尺寸无效' };
+    }
+
+    const task = ctx.tasks.getTask(taskId);
+    if (!task) {
+      return { ok: false, code: 'TASK_NOT_FOUND', error: `任务不存在：${taskId}` };
+    }
+    if (task.kind !== 'web_distill' && task.kind !== 'local_video') {
+      return {
+        ok: false,
+        code: 'INVALID_TASK_KIND',
+        error: '仅支持向视频蒸馏任务（web_distill / local_video）追加补帧，已拒绝非视频任务'
+      };
+    }
+    if (task.status === 'distilled') {
+      return { ok: false, code: 'ALREADY_DISTILLED', error: '任务已成稿，禁止继续补帧' };
+    }
+    if (task.status === 'cancelled') {
+      return { ok: false, code: 'TASK_CANCELLED', error: '任务已取消，禁止继续补帧' };
+    }
+    if (isTaskAwaitingStrategy(task)) {
+      return { ok: false, code: 'AWAITING_STRATEGY', error: '任务正在预采样等待态，请先正式开采后再补帧' };
+    }
+    if (task.preview) {
+      return { ok: false, code: 'TASK_BUSY', error: '任务仍在预采样阶段，暂不支持补帧' };
+    }
+    if (
+      this.activeSplits.has(taskId) ||
+      this.runningOfflineAsr.has(taskId) ||
+      this.finalizingSessions.has(taskId) ||
+      getActiveTaskOperation('video-distill-task', taskId)
+    ) {
+      return { ok: false, code: 'TASK_BUSY', error: '任务正在拆分、转写或处理中，请稍候再补帧' };
+    }
+
+    // Strict media source attribution check: prevent cross-video frame injection.
+    const identity = input.mediaIdentity ?? null;
+    if (identity?.identityConflict === true) {
+      return {
+        ok: false,
+        code: 'MEDIA_MISMATCH',
+        error: '补帧来源存在媒体身份冲突（URL 与 DOM 视频不一致），已拒绝落盘'
+      };
+    }
+    const taskMediaKey = nonEmpty(task.mediaKey);
+    const suppliedKey = nonEmpty(identity?.mediaKey);
+    if (taskMediaKey) {
+      if (!suppliedKey || suppliedKey !== taskMediaKey) {
+        return {
+          ok: false,
+          code: 'MEDIA_MISMATCH',
+          error: '补帧来源 mediaKey 与目标任务不一致，已拒绝跨视频塞图'
+        };
+      }
+    } else if (task.kind === 'local_video') {
+      return {
+        ok: false,
+        code: 'MEDIA_MISMATCH',
+        error: '无法证明当前网页视频与本地视频任务同源（缺少匹配 mediaKey），已拒绝追加网页截图'
+      };
+    } else {
+      const suppliedPageUrl = nonEmpty(identity?.pageUrl);
+      if (
+        !suppliedPageUrl ||
+        !task.sourceUrl ||
+        !isHttpSourceUrl(task.sourceUrl) ||
+        !isSameLessonUrl(suppliedPageUrl, task.sourceUrl)
+      ) {
+        return {
+          ok: false,
+          code: 'MEDIA_MISMATCH',
+          error: '补帧来源页面与目标任务不一致或缺失，已拒绝跨视频塞图'
+        };
+      }
+    }
+
+    const now = new Date();
+    const cardId = cardIdFor(now, `sup-${crypto.randomBytes(4).toString('hex')}`);
+    const day = task.day || ctx.getDay();
+    const imageRel = `assets/${day}/${cardId}.jpg`;
+    const storeRoot = path.resolve(ctx.store.root);
+    const imageAbs = path.resolve(ctx.store.resolveAsset(imageRel));
+    if (imageAbs === storeRoot || !imageAbs.startsWith(storeRoot + path.sep)) {
+      return { ok: false, code: 'INVALID_PATH', error: '补帧目标路径越界' };
+    }
+    const noteInput = nonEmpty(input.note);
+    const cleanNote = noteInput
+      ? sanitizeUserErrorSummary(noteInput, 200)
+      : `补帧 · t=${formatAnchor(anchorSeconds)}`;
+    const packId =
+      task.packId ??
+      this.allocatePackIdForTask(
+        ctx,
+        task.id,
+        day,
+        task.course,
+        task.sourceUrl,
+        task.mediaKey ?? null
+      );
+
+    // Atomic image write to task assets directory (temp file -> fsync -> rename).
+    const imageDir = path.dirname(imageAbs);
+    fs.mkdirSync(imageDir, { recursive: true });
+    const tmpImage = path.join(
+      imageDir,
+      `.tmp-${cardId}-${process.pid}-${crypto.randomBytes(4).toString('hex')}.jpg`
+    );
+    try {
+      const fd = fs.openSync(tmpImage, 'w', 0o600);
+      try {
+        fs.writeFileSync(fd, jpegBuf);
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmpImage, imageAbs);
+    } catch (error) {
+      try {
+        fs.rmSync(tmpImage, { force: true });
+      } catch {
+        // ignore
+      }
+      return { ok: false, code: 'WRITE_FAILED', error: `写入补帧图片失败：${errorMessage(error)}` };
+    }
+
+    const removeImageRollback = (): void => {
+      try {
+        fs.rmSync(imageAbs, { force: true });
+      } catch {
+        // Best effort rollback.
+      }
+    };
+
+    const taskStoreCandidate = ctx.tasks as unknown as Partial<TaskStore> & { dbPath?: string };
+    const storeDbPath = (ctx.store as unknown as { dbPath?: string }).dbPath;
+    const sharesSqliteDb =
+      typeof taskStoreCandidate.insertSupplementalCardAndIncrementTask === 'function' &&
+      typeof taskStoreCandidate.dbPath === 'string' &&
+      typeof storeDbPath === 'string' &&
+      taskStoreCandidate.dbPath !== ':memory:' &&
+      path.resolve(taskStoreCandidate.dbPath) === path.resolve(storeDbPath);
+
+    let frameCount = task.frameCount + 1;
+    let resolvedPackId: string | null = packId;
+    if (sharesSqliteDb) {
+      try {
+        const txResult = taskStoreCandidate.insertSupplementalCardAndIncrementTask!({
+          taskId: task.id,
+          packId,
+          expectedMediaKey: taskMediaKey || undefined,
+          card: {
+            id: cardId,
+            day,
+            created: formatLocalIso(now),
+            course: task.course,
+            courseUrl: task.sourceUrl,
+            anchor: formatAnchor(anchorSeconds),
+            anchorSeconds,
+            image: imageRel,
+            width,
+            height,
+            note: cleanNote,
+            durationSeconds: task.durationSeconds
+          }
+        });
+        if (!txResult.ok) {
+          removeImageRollback();
+          return { ok: false, code: txResult.code, error: txResult.error };
+        }
+        frameCount = txResult.frameCount;
+        resolvedPackId = txResult.packId;
+      } catch (error) {
+        removeImageRollback();
+        return {
+          ok: false,
+          code: 'WRITE_FAILED',
+          error: `落库补帧失败：${errorMessage(error)}`
+        };
+      }
+    } else {
+      try {
+        ctx.store.saveCard({
+          id: cardId,
+          day,
+          created: formatLocalIso(now),
+          source: 'webview',
+          track: 'distill',
+          course: task.course,
+          courseUrl: task.sourceUrl,
+          anchorSeconds,
+          image: imageRel,
+          imageExtension: 'jpg',
+          sharedImageRel: imageRel,
+          audio: null,
+          captions: [],
+          transcript: [],
+          note: cleanNote,
+          width,
+          height,
+          png: jpegBuf,
+          durationSeconds: task.durationSeconds,
+          captureSource: 'supplemental_frame',
+          taskId: task.id,
+          autoFrameMeta: null
+        });
+        const nextCardIds = [...new Set([...(task.cardIds ?? []), cardId])];
+        ctx.tasks.updateTask({
+          id: task.id,
+          packId,
+          frameCount,
+          cardIds: nextCardIds
+        });
+      } catch (error) {
+        try {
+          ctx.store.deleteCard?.(day, cardId);
+        } catch {
+          // ignore
+        }
+        removeImageRollback();
+        return {
+          ok: false,
+          code: 'WRITE_FAILED',
+          error: `落库补帧失败：${errorMessage(error)}`
+        };
+      }
+    }
+
+    // Keep any live foreground session's card list/count from overwriting this append.
+    if (this.session && this.session.taskId === task.id && !this.session.stopped) {
+      if (!this.session.cardIds.includes(cardId)) this.session.cardIds.push(cardId);
+      this.sessionCardIndex.set(task.id, [...this.session.cardIds]);
+      this.session.capturedFrames = Math.max(this.session.capturedFrames + 1, frameCount);
+    }
+
+    // Recompute live material state & emit events so list_scenes/get_frame_at/UI refresh immediately.
+    const latestTask = ctx.tasks.getTask(task.id);
+    if (latestTask) {
+      this.buildTaskPack(ctx, latestTask);
+      await this.draftMaterialVersion(ctx, latestTask).catch(() => undefined);
+    }
+    ctx.events.emit('cards:changed', { day });
+    ctx.events.emit('tasks:changed', { taskId: task.id });
+    return {
+      ok: true,
+      cardId,
+      taskId: task.id,
+      packId: resolvedPackId,
+      anchorSeconds,
+      frameCount
+    };
   }
 }

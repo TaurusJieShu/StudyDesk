@@ -508,9 +508,9 @@ describe('v0.4 Paper UI 与四刀全链路', () => {
       await page.getByTestId('agent-run-check').click();
       const checkResult = page.getByTestId('agent-check-output');
       await expect(checkResult).toContainText('连接自检通过', { timeout: 30_000 });
-      await expect(checkResult).toContainText('MCP 工具：52 个', { timeout: 30_000 });
+      await expect(checkResult).toContainText('MCP 工具：56 个', { timeout: 30_000 });
       const checkText = await checkResult.innerText();
-      expect(checkText).toContain('MCP 工具：52 个');
+      expect(checkText).toContain('MCP 工具：56 个');
       expect(checkText).toContain('list_distill_tasks');
       expect(checkText).toContain('mark_task_distilled');
       expect(checkText).toContain('search_knowledge_base');

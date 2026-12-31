@@ -82,7 +82,8 @@ describe('Settings navigation & real-time search model', () => {
     expect(ids('ASR')).toContain('asr');
     expect(ids('Vault')).toEqual(expect.arrayContaining(['system']));
     expect(ids('样本')).toContain('samples');
-    expect(ids('52')).toContain('connections');
+    expect(ids('53')).toContain('connections');
+    expect(ids('55')).toContain('connections');
     expect(ids('MCP')).toContain('connections');
     expect(ids('Embedding')).toContain('kb');
     expect(ids('Obsidian')).toEqual(expect.arrayContaining(['system']));

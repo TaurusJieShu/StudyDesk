@@ -3,13 +3,30 @@ export type AsrErrorKind =
   | 'invalid-config'
   | 'input-error'
   | 'timeout'
+  | 'cancelled'
   | 'spawn-failed'
   | 'process-exit'
   | 'invalid-output'
   | 'no-speech'
   | 'http-error'
+  | 'http-4xx'
+  | 'http-5xx'
   | 'request-failed'
   | 'unexpected';
+
+export interface AsrAttemptDiagnostic {
+  format: string;
+  status?: number;
+  elapsedMs: number;
+  kind:
+    | 'ok'
+    | 'http-error'
+    | 'redirect'
+    | 'timeout'
+    | 'cancelled'
+    | 'invalid-output'
+    | 'request-failed';
+}
 
 export interface AsrFailure {
   ok: false;
@@ -18,6 +35,8 @@ export interface AsrFailure {
   detail?: string;
   timedOut?: boolean;
   errorKind?: AsrErrorKind;
+  attempts?: AsrAttemptDiagnostic[];
+  chunkDurationSeconds?: number;
   exitCode?: number;
   signal?: NodeJS.Signals;
   /** Redacted and bounded diagnostic text from a local child process. */

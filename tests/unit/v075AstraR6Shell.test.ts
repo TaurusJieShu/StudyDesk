@@ -343,10 +343,14 @@ describe('P1-2 flush waiter binds (taskId, captureSessionId, flushRequestId)', (
     expect(DISTILL_TAIL_CONFIRM_TIMEOUT_TEXT).not.toContain('已保留在本地');
     expect(MAIN_SOURCE).not.toContain('已保留在本地');
     expect(MAIN_SOURCE).toContain("toast('info', DISTILL_TAIL_CONFIRM_TIMEOUT_TEXT)");
-    // Both production flush call sites bind the active capture session.
-    expect(MAIN_SOURCE).toContain("requestRendererAudioFlush(state.taskId, 'lesson_switch', {");
+    // Both production flush call sites bind the snapshotted capture session.
+    expect(MAIN_SOURCE).toContain('const expectedTaskId = state.taskId;');
+    expect(MAIN_SOURCE).toContain(
+      'const expectedCaptureSessionId = autoCaptureSessionIdOf(state);'
+    );
+    expect(MAIN_SOURCE).toContain("requestRendererAudioFlush(expectedTaskId, 'lesson_switch', {");
     expect(MAIN_SOURCE).toContain("requestRendererAudioFlush(state.taskId, 'stop', {");
-    expect(MAIN_SOURCE).toContain('captureSessionId: autoCaptureSessionIdOf(state)');
+    expect(MAIN_SOURCE).toContain('captureSessionId: expectedCaptureSessionId');
     // Renderer echoes flushRequestId + captureSessionId onto the final chunk.
     expect(RENDERER_AUDIO_SOURCE).toMatch(
       /flushOptions\?\.captureSessionId\s*\?\?\s*captureSessionIdRef\.current/

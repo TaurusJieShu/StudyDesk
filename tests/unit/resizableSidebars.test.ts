@@ -319,8 +319,8 @@ describe('resizable sidebar styling & integration wiring', () => {
     expect(workbench).toContain('const MAIN_SIDEBAR_MIN_WIDTH = 176;');
     expect(workbench).toContain('const MAIN_SIDEBAR_MAX_WIDTH = 320;');
     expect(workbench).toContain("cssVariable: '--sidebar-width'");
-    expect(workbench).toContain(
-      "style={{ '--sidebar-width': `${mainSidebar.width}px` } as CSSProperties}"
+    expect(workbench).toMatch(
+      /style=\{\{\s*'--sidebar-width':\s*`\$\{mainSidebar\.width\}px`[^}]*\}\s*as\s*CSSProperties\}/
     );
     expect(workbench).toContain('resizeHandleProps={mainSidebar.handleProps}');
   });

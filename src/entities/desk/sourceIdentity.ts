@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { hasNoteContent } from '../notes/notesVault';
 import { splitDocument } from '../notes/frontmatterCodec';
+import { normalizeFrontmatterKey, resolveAlignedDistillPairs } from '../notes/notesVault';
 import { hasControlCharacters } from '../notes/obsidianUri';
 import { computeVideoFileSha256, isAllowedVideoExtension } from '../notes/vaultVideoStorage';
 import { canonicalizeLessonUrl, normalizeCourseUrl } from '../../shared/url';
@@ -138,6 +139,9 @@ export interface VaultDistillNoteBinding {
   relPath: string;
   taskId: string | null;
   packId: string | null;
+  taskIds?: string[];
+  packIds?: string[];
+  sourceUrls?: string[];
   bytes: number;
   mtimeMs: number;
 }
@@ -873,21 +877,59 @@ export async function resolveLocalVideoIdentities(
 }
 
 function uniqueFrontmatterValues(
-  properties: ReadonlyArray<{ key: string; displayValue: string }>
+  properties: ReadonlyArray<{ key: string; displayValue: string; readonlyReason?: string }>
 ): Map<string, { value: string | null; conflict: boolean }> {
-  const grouped = new Map<string, string[]>();
+  const grouped = new Map<string, Array<{ value: string; duplicate: boolean }>>();
   for (const property of properties) {
-    const key = property.key.trim().toLowerCase();
+    const key = normalizeFrontmatterKey(property.key);
     if (!key) continue;
     const list = grouped.get(key) ?? [];
-    list.push(property.displayValue.trim());
+    list.push({
+      value: property.displayValue.trim(),
+      duplicate: property.readonlyReason === 'Duplicate key'
+    });
     grouped.set(key, list);
   }
   const out = new Map<string, { value: string | null; conflict: boolean }>();
   for (const [key, values] of grouped.entries()) {
-    const first = values[0] ?? '';
-    const conflict = values.some((value) => value !== first);
+    const first = values[0]?.value ?? '';
+    const conflict = values.length > 1 || values.some((entry) => entry.duplicate || entry.value !== first);
     out.set(key, { value: first || null, conflict });
+  }
+  return out;
+}
+
+function frontmatterPositionalListValues(
+  properties: ReadonlyArray<{ key: string; valueType: string; items?: string[] }>,
+  key: string
+): { present: boolean; valid: boolean; items: string[] } {
+  const target = normalizeFrontmatterKey(key);
+  const matches = properties.filter((property) => normalizeFrontmatterKey(property.key) === target);
+  if (matches.length === 0) return { present: false, valid: true, items: [] };
+  if (matches.length > 1) return { present: true, valid: false, items: [] };
+  const property = matches[0]!;
+  if (property.valueType !== 'list' || !Array.isArray(property.items)) {
+    return { present: true, valid: false, items: [] };
+  }
+  return {
+    present: true,
+    valid: true,
+    items: property.items.map((item) => item.trim())
+  };
+}
+
+function frontmatterListValues(
+  properties: ReadonlyArray<{ key: string; valueType: string; items?: string[] }>,
+  key: string
+): string[] {
+  const parsed = frontmatterPositionalListValues(properties, key);
+  if (!parsed.present || !parsed.valid) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const trimmed of parsed.items) {
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
   }
   return out;
 }
@@ -1035,33 +1077,55 @@ export function scanVaultDistillNotes(vaultRoot: string | null | undefined): Vau
       if (
         fields.get('studydesk')?.conflict ||
         fields.get('distill_task_id')?.conflict ||
-        fields.get('distill_pack_id')?.conflict
+        fields.get('distill_pack_id')?.conflict ||
+        fields.get('distill_task_ids')?.conflict ||
+        fields.get('distill_pack_ids')?.conflict ||
+        fields.get('distill_source_urls')?.conflict
       ) {
         continue;
       }
       if ((fields.get('studydesk')?.value ?? '').toLowerCase() !== 'note') continue;
-      const taskId = fields.get('distill_task_id')?.value ?? null;
-      const packId = fields.get('distill_pack_id')?.value ?? null;
-      if (!taskId && !packId) continue;
+      const scalarTaskId = fields.get('distill_task_id')?.value ?? null;
+      const scalarPackId = fields.get('distill_pack_id')?.value ?? null;
+      const rawTaskList = frontmatterPositionalListValues(parts.properties, 'distill_task_ids');
+      const rawPackList = frontmatterPositionalListValues(parts.properties, 'distill_pack_ids');
+      const rawSourceUrls = frontmatterPositionalListValues(parts.properties, 'distill_source_urls');
+      if (!rawTaskList.valid || !rawPackList.valid || !rawSourceUrls.valid) continue;
+      const aligned = resolveAlignedDistillPairs({
+        scalarTaskId,
+        scalarPackId,
+        hasTaskList: rawTaskList.present,
+        hasPackList: rawPackList.present,
+        listTaskIds: rawTaskList.items,
+        listPackIds: rawPackList.items
+      });
+      if (!aligned.ok) continue;
+      const { taskIds, packIds } = aligned;
+      const sourceUrls = frontmatterListValues(parts.properties, 'distill_source_urls');
+      if (taskIds.length === 0 && packIds.length === 0) continue;
       const relPath = path.relative(rootReal, realFile).split(path.sep).join('/');
       if (!isSafeVaultNoteRelPath(relPath)) continue;
       const binding: VaultDistillNoteBinding = {
         relPath,
-        taskId,
-        packId,
+        taskId: aligned.taskId,
+        packId: aligned.packId,
+        taskIds,
+        packIds,
+        sourceUrls,
         bytes: Number(finalStat.size),
         mtimeMs: Number(finalStat.mtimeMs)
       };
       index.notes.push(binding);
-      if (taskId) {
-        const list = index.byTaskId.get(taskId) ?? [];
+      for (const id of taskIds) {
+        const list = index.byTaskId.get(id) ?? [];
         list.push(binding);
-        index.byTaskId.set(taskId, list);
+        index.byTaskId.set(id, list);
       }
-      if (packId) {
-        const list = index.byPackId.get(packId) ?? [];
+      for (const id of new Set(packIds)) {
+        if (!id) continue;
+        const list = index.byPackId.get(id) ?? [];
         list.push(binding);
-        index.byPackId.set(packId, list);
+        index.byPackId.set(id, list);
       }
     }
   };
@@ -1086,10 +1150,15 @@ export function matchVaultDistillNote(
     return { status: 'none', note: null, conflict: false, reason: null, notes: [] };
   }
   const taskMatches = taskId ? (index.byTaskId.get(taskId) ?? []) : [];
-  if (taskMatches.length > 0) {
-    const mismatched = taskMatches.filter(
-      (note) => packId !== null && note.packId !== null && note.packId !== packId
-    );
+  if (taskMatches.length > 0 && packId !== null) {
+    const mismatched = taskMatches.filter((note) => {
+      const noteTaskIds = note.taskIds ?? (note.taskId ? [note.taskId] : []);
+      const notePackIds = note.packIds ?? (note.packId ? [note.packId] : []);
+      const idx = noteTaskIds.indexOf(taskId!);
+      if (idx < 0) return true;
+      if (notePackIds.length === 0 && noteTaskIds.length === 1) return false;
+      return (notePackIds[idx] ?? '') !== packId;
+    });
     if (mismatched.length > 0) {
       return {
         status: 'conflict',

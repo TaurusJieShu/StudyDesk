@@ -13,7 +13,7 @@ import type { ModuleId } from '../shared/modules';
  * navigation. The course view uses a separate policy because it intentionally
  * travels to arbitrary HTTP(S) class sites while keeping its local start page.
  */
-export type LocalShellSurface = 'workbench' | 'selector';
+export type LocalShellSurface = 'workbench' | 'selector' | 'bg-recorder';
 
 export interface LocalShellNavigationPolicy {
   surface: LocalShellSurface;
@@ -127,7 +127,7 @@ export function evaluateLocalShellNavigation(
   if (!sameFileUrl(target, policy.entryFile, policy.platform)) {
     return { allow: false, reason: 'wrong-entry' };
   }
-  if (policy.surface === 'selector') {
+  if (policy.surface === 'selector' || policy.surface === 'bg-recorder') {
     return target.search || target.hash ? { allow: false, reason: 'bad-query' } : { allow: true };
   }
   return parseAllowedModuleQuery(
@@ -173,7 +173,7 @@ export function evaluateCourseNavigation(
 export type MediaPermission = string;
 
 export interface PermissionPolicyInput {
-  session: 'default' | 'course';
+  session: 'default' | 'course' | 'bg-recorder';
   permission: MediaPermission;
   requestingUrl: string | null;
   /** Whether the request came from the surface's main frame. */
@@ -182,7 +182,32 @@ export interface PermissionPolicyInput {
   workbenchEntryFile?: string;
   /** Local selector overlay entry for default-session trust. */
   selectorEntryFile?: string;
+  /** Local trusted background recorder entry for `bg-recorder` session trust. */
+  bgRecorderEntryFile?: string;
   allowedModules?: readonly ModuleId[];
+  platform?: NodeJS.Platform;
+}
+
+/**
+ * Isolated background recorder permission policy (Item 310 A2):
+ * ONLY `display-capture` from the exact trusted local `recorder.html` main
+ * frame is allowed. Remote pages (`persist:course`) and subframes always fail.
+ */
+export function evaluateBgRecorderPermissionRequest(input: {
+  permission: MediaPermission;
+  requestingUrl: string | null;
+  isMainFrame?: boolean;
+  recorderEntryFile?: string;
+  platform?: NodeJS.Platform;
+}): boolean {
+  if (input.permission !== 'display-capture') return false;
+  if (input.isMainFrame === false) return false;
+  if (!input.requestingUrl || !input.recorderEntryFile) return false;
+  return evaluateLocalShellNavigation(input.requestingUrl, {
+    surface: 'bg-recorder',
+    entryFile: input.recorderEntryFile,
+    platform: input.platform
+  }).allow;
 }
 
 // `display-capture` may pass the generic permission check only for the trusted
@@ -223,6 +248,15 @@ function isHttpCoursePage(rawUrl: string | null): boolean {
  *   the desktop or StudyDesk surfaces on its own.
  */
 export function evaluatePermissionRequest(input: PermissionPolicyInput): boolean {
+  if (input.session === 'bg-recorder') {
+    return evaluateBgRecorderPermissionRequest({
+      permission: input.permission,
+      requestingUrl: input.requestingUrl,
+      isMainFrame: input.isMainFrame,
+      recorderEntryFile: input.bgRecorderEntryFile,
+      platform: input.platform
+    });
+  }
   if (input.session === 'default') {
     if (!WORKBENCH_LOCAL_PERMISSIONS.has(input.permission)) return false;
     if (input.isMainFrame === false) return false;
@@ -423,4 +457,172 @@ export function evaluateDisplayMediaRequest(
     return { allow: false, reason: 'source-destroyed' };
   }
   return { allow: true };
+}
+
+/**
+ * Time-bounded, generation-pinned display-media intent for the isolated
+ * background recorder window (Item 310 A2).
+ */
+export interface BackgroundCaptureIntent {
+  intentId: string;
+  recorderWebContentsId: number;
+  targetWebContentsId: number;
+  targetDocumentGeneration?: number;
+  taskId: string;
+  captureSessionId: string;
+  generation: number;
+  active: boolean;
+  issuedAtMs: number;
+  expiresAtMs: number;
+}
+
+export interface BackgroundDisplayMediaRequestShape {
+  audioRequested: boolean;
+  videoRequested: boolean;
+  requestingWebContentsDestroyed: boolean;
+  requestingWebContentsId: number | null;
+  isTrustedBgRecorderMainFrame: boolean;
+  activeTargetWebContentsId: number | null;
+  targetDocumentGeneration?: number;
+  targetDestroyed: boolean;
+  targetMainFrameDestroyed: boolean;
+}
+
+export type BackgroundDisplayMediaDecision =
+  | { allow: true; enableLocalEcho: false; targetWebContentsId: number }
+  | {
+      allow: false;
+      reason:
+        | 'untrusted-requester'
+        | 'no-active-intent'
+        | 'expired-intent'
+        | 'target-mismatch'
+        | 'source-destroyed'
+        | 'request-shape-unsupported';
+    };
+
+export function evaluateBackgroundDisplayMediaRequest(
+  request: BackgroundDisplayMediaRequestShape,
+  intent: BackgroundCaptureIntent | null,
+  nowMs: number = Date.now()
+): BackgroundDisplayMediaDecision {
+  if (!request.isTrustedBgRecorderMainFrame || request.requestingWebContentsDestroyed) {
+    return { allow: false, reason: 'untrusted-requester' };
+  }
+  if (!request.audioRequested) {
+    return { allow: false, reason: 'request-shape-unsupported' };
+  }
+  if (
+    !intent ||
+    !intent.active ||
+    !intent.intentId.trim() ||
+    !intent.taskId.trim() ||
+    !intent.captureSessionId.trim()
+  ) {
+    return { allow: false, reason: 'no-active-intent' };
+  }
+  if (
+    !Number.isFinite(nowMs) ||
+    !Number.isFinite(intent.issuedAtMs) ||
+    !Number.isFinite(intent.expiresAtMs) ||
+    nowMs < intent.issuedAtMs ||
+    nowMs > intent.expiresAtMs
+  ) {
+    return { allow: false, reason: 'expired-intent' };
+  }
+  if (
+    request.requestingWebContentsId === null ||
+    request.requestingWebContentsId !== intent.recorderWebContentsId
+  ) {
+    return { allow: false, reason: 'untrusted-requester' };
+  }
+  if (
+    request.activeTargetWebContentsId === null ||
+    request.activeTargetWebContentsId !== intent.targetWebContentsId
+  ) {
+    return { allow: false, reason: 'target-mismatch' };
+  }
+  if (
+    typeof intent.targetDocumentGeneration === 'number' &&
+    request.targetDocumentGeneration !== intent.targetDocumentGeneration
+  ) {
+    return { allow: false, reason: 'target-mismatch' };
+  }
+  if (request.targetDestroyed || request.targetMainFrameDestroyed) {
+    return { allow: false, reason: 'source-destroyed' };
+  }
+  return {
+    allow: true,
+    enableLocalEcho: false,
+    targetWebContentsId: intent.targetWebContentsId
+  };
+}
+
+export type RoutedDisplayMediaDecision =
+  | { route: 'foreground'; allow: true; enableLocalEcho: boolean }
+  | {
+      route: 'background';
+      allow: true;
+      enableLocalEcho: false;
+      targetWebContentsId: number;
+    }
+  | {
+      route: 'foreground' | 'background' | 'denied';
+      allow: false;
+      reason: string;
+    };
+
+/**
+ * Centralized display-media router (A0/A2 Iron Law #3):
+ * Routes foreground workbench requests exclusively to the foreground courseView
+ * and trusted local background recorder requests exclusively to the registered
+ * hidden bgWin target with forced `enableLocalEcho: false`. Never overwrites or
+ * cross-wires the two routes; remote course pages are always denied.
+ */
+export function routeDisplayMediaRequest(input: {
+  foregroundRequest: DisplayMediaRequestShape;
+  foregroundIntent: DisplayMediaIntent | null;
+  foregroundAutoSession: AutoCaptureSessionState;
+  foregroundSource: DisplayMediaSource;
+  foregroundEnableLocalEcho: boolean;
+  backgroundRequest: BackgroundDisplayMediaRequestShape;
+  backgroundIntent: BackgroundCaptureIntent | null;
+  nowMs?: number;
+}): RoutedDisplayMediaDecision {
+  const nowMs = input.nowMs ?? Date.now();
+  if (input.backgroundRequest.isTrustedBgRecorderMainFrame) {
+    const decision = evaluateBackgroundDisplayMediaRequest(
+      input.backgroundRequest,
+      input.backgroundIntent,
+      nowMs
+    );
+    if (!decision.allow) {
+      return { route: 'background', allow: false, reason: decision.reason };
+    }
+    return {
+      route: 'background',
+      allow: true,
+      enableLocalEcho: false,
+      targetWebContentsId: decision.targetWebContentsId
+    };
+  }
+  const decision = evaluateDisplayMediaRequest(
+    input.foregroundRequest,
+    input.foregroundIntent,
+    input.foregroundAutoSession,
+    input.foregroundSource,
+    nowMs
+  );
+  if (!decision.allow) {
+    return {
+      route: input.foregroundRequest.isTrustedWorkbenchMainFrame ? 'foreground' : 'denied',
+      allow: false,
+      reason: decision.reason
+    };
+  }
+  return {
+    route: 'foreground',
+    allow: true,
+    enableLocalEcho: input.foregroundEnableLocalEcho
+  };
 }

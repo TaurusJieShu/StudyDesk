@@ -5,12 +5,14 @@ import { resolveDispatchAsrProvider } from '../shared/asrProvider';
 import crypto from 'node:crypto';
 import type { StudyDeskHomeService } from '../entities/desk/service';
 import { parseWebSource } from '../entities/desk/sourceIdentity';
+import type { AppBuildInfo } from './buildInfo';
 import type { VideoMcpContext, VideoMcpDeskApi } from './videoMcpRoutes';
 
 export interface VideoMcpContextDeps {
   appVersion: string;
   platform: NodeJS.Platform;
   resourcesDir: string;
+  buildInfo?: AppBuildInfo | null;
   getKernelHealth: ((id: PluginId) => PluginHealth | null) | null;
   context: Omit<
     VideoMcpContext,
@@ -47,7 +49,9 @@ export function createVideoMcpContext(deps: VideoMcpContextDeps): VideoMcpContex
   }
   if (deps.context.taskStore) capabilities.push('get_task');
   if (videoActive) {
-    if (deps.context.service) capabilities.push('retry_task', 'cancel_task');
+    if (deps.context.service) {
+      capabilities.push('retry_task', 'cancel_task', 'control_video_distill');
+    }
     if (deps.context.service && deps.context.desk) capabilities.push('start_video_distill');
     capabilities.push('get_task_coverage');
   }
@@ -60,6 +64,7 @@ export function createVideoMcpContext(deps: VideoMcpContextDeps): VideoMcpContex
     'retry_task',
     'cancel_task',
     'read_note',
+    'control_video_distill',
     'get_task_coverage',
     'write_note',
     'mark_task_distilled',
@@ -71,6 +76,7 @@ export function createVideoMcpContext(deps: VideoMcpContextDeps): VideoMcpContex
     appVersion: deps.appVersion,
     platform: deps.platform,
     resourcesDir: deps.resourcesDir,
+    ...(deps.buildInfo !== undefined ? { build: deps.buildInfo } : {}),
     plugins: {
       videoDistill: pluginStatus(deps.getKernelHealth, 'video-distill', '0.4.0', videoActive),
       transcriber: pluginStatus(
@@ -85,7 +91,11 @@ export function createVideoMcpContext(deps: VideoMcpContextDeps): VideoMcpContex
       return {
         vaultDir: settings.vaultDir,
         distill: { ...settings.distill },
-        asr: { mode: settings.asr.mode, provider: settings.asr.provider }
+        asr: { mode: settings.asr.mode, provider: settings.asr.provider },
+        agent: {
+          mutableWindowHours: settings.agent?.mutableWindowHours ?? 1,
+          vaultOrganizeEnabled: settings.agent?.vaultOrganizeEnabled === true
+        }
       };
     },
     resolveAsrProvider: () => {

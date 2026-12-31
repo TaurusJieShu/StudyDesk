@@ -210,6 +210,10 @@ export interface FrameJumpContext {
    * the capture loop after `updateRowChangeMemory`.
    */
   rowChangeSummary?: ReadonlyArray<number>;
+  /** True when frame policy is `unlimited` (`maxFrames = 0`). */
+  unlimitedFrames?: boolean;
+  /** Allow significant non-subtitle structure jumps to bypass center face masking. */
+  rescueSmallCard?: boolean;
 }
 
 export interface FrameJumpDecision {
@@ -1119,6 +1123,10 @@ export function extractFrameStructuralFeatures(
   };
 }
 
+export const DEFAULT_VIDEO_TIME_STEP_MS = 500;
+export const MIN_VIDEO_TIME_POLL_MS = 120;
+export const MAX_VIDEO_TIME_POLL_MS = 500;
+
 export function computeRateAwarePollMs(basePollMs: number, playbackRate: number): number {
   const base =
     typeof basePollMs === 'number' && Number.isFinite(basePollMs) && basePollMs > 0
@@ -1128,9 +1136,42 @@ export function computeRateAwarePollMs(basePollMs: number, playbackRate: number)
   return Math.max(350, Math.round(base / Math.max(1, rate)));
 }
 
+/**
+ * Video-time polling interval for scene/hybrid sampling:
+ * `clamp(120, 500, Math.round(videoStepMs / Math.max(1, actualRate)))`.
+ * At 1× → 500ms, 2× → 250ms, 3× → 167ms, 4× → 125ms.
+ */
+export function computeVideoTimePollMs(
+  playbackRate: number,
+  videoStepMs = DEFAULT_VIDEO_TIME_STEP_MS
+): number {
+  const step =
+    typeof videoStepMs === 'number' && Number.isFinite(videoStepMs) && videoStepMs > 0
+      ? videoStepMs
+      : DEFAULT_VIDEO_TIME_STEP_MS;
+  const rate = typeof playbackRate === 'number' && Number.isFinite(playbackRate) ? playbackRate : 1;
+  return Math.max(
+    MIN_VIDEO_TIME_POLL_MS,
+    Math.min(MAX_VIDEO_TIME_POLL_MS, Math.round(step / Math.max(1, rate)))
+  );
+}
+
 export function computeShortReprobeDelayMs(playbackRate: number): number {
   const rate = typeof playbackRate === 'number' && Number.isFinite(playbackRate) ? playbackRate : 1;
   return Math.max(100, Math.min(400, Math.round(400 / Math.max(1, rate))));
+}
+
+/**
+ * Animated text-card settle reprobe delay in wall milliseconds, targeting
+ * roughly +0.30 to +0.60s of video time (default +0.45s).
+ */
+export function computeSettleReprobeDelayMs(
+  playbackRate: number,
+  targetVideoSeconds = 0.45
+): number {
+  const rate = typeof playbackRate === 'number' && Number.isFinite(playbackRate) ? playbackRate : 1;
+  const clampedTarget = Math.max(0.3, Math.min(0.6, Number.isFinite(targetVideoSeconds) ? targetVideoSeconds : 0.45));
+  return Math.max(100, Math.min(600, Math.round((clampedTarget * 1000) / Math.max(1, rate))));
 }
 
 export function compareVisualSignatures(
@@ -1446,6 +1487,27 @@ export function evaluateFrameJump(
 
   if (isSceneJump(metrics, thresholds)) {
     return { action: 'capture', reason: 'scene_jump', metrics, thresholds };
+  }
+
+  // Unlimited mode rescue: prevent center face masking from swallowing a sudden
+  // overlay/data card or chart that overlaps the lecturer region.
+  if ((context.unlimitedFrames === true || context.rescueSmallCard === true) && centerMaskEnabled) {
+    const unmasked = compareVisualSignatures(prev, next, {
+      pipMaskEnabled,
+      subtitleMaskEnabled,
+      centerMaskEnabled: false,
+      subtitleRegionWeight: context.subtitleRegionWeight,
+      blockMadThreshold: context.blockMadThreshold ?? preset?.blockMadThreshold,
+      subtitleBandRatio,
+      rowChangeSummary
+    });
+    if (
+      unmasked.changedBlocks >= 2 &&
+      (unmasked.dHashDistance >= Math.max(5, thresholds.dHashThreshold * 0.75) ||
+        unmasked.weightedMad >= Math.max(8, thresholds.madThreshold * 0.7))
+    ) {
+      return { action: 'capture', reason: 'scene_jump', metrics: unmasked, thresholds };
+    }
   }
 
   const heartbeatEligible =

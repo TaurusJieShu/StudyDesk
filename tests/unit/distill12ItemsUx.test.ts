@@ -94,7 +94,7 @@ describe('distill interaction refinements', () => {
   it('tracks multiselect anchors by cardId and resets them on context changes', () => {
     const drawer = read('src/renderer/src/ui/TaskMaterialDrawer.tsx');
     expect(drawer).toContain('selectFrameRangeByCardId');
-    expect(drawer).toMatch(/onChange=\{\(event\) =>\s*selectFrame\(\s*globalIdx,/);
+    expect(drawer).toMatch(/onChange=\{\(event\) =>\s*selectFrame\(\s*(?:globalIdx|visibleIdx),/);
     expect(
       (drawer.match(/selectionAnchorCardId\.current = null/g) ?? []).length
     ).toBeGreaterThanOrEqual(5);

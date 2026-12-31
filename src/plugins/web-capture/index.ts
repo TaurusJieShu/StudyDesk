@@ -846,11 +846,26 @@ function __sdMediaIdentity(video) {
   };
   var list = function (root, selector) {
     if (!root || typeof root.querySelectorAll !== 'function') return [];
-    try {
-      return Array.prototype.slice.call(root.querySelectorAll(selector));
-    } catch (err) {
-      return [];
+    if (String(selector || '').indexOf(',') === -1) {
+      try {
+        return Array.prototype.slice.call(root.querySelectorAll(selector));
+      } catch (err) {
+        return [];
+      }
     }
+    var parts = String(selector).split(',');
+    var out = [];
+    for (var p = 0; p < parts.length; p += 1) {
+      var part = norm(parts[p]);
+      if (!part) continue;
+      try {
+        var found = Array.prototype.slice.call(root.querySelectorAll(part));
+        for (var f = 0; f < found.length; f += 1) {
+          if (out.indexOf(found[f]) === -1) out.push(found[f]);
+        }
+      } catch (err) {}
+    }
+    return out;
   };
   var textOf = function (el) {
     if (!el) return '';
@@ -946,8 +961,9 @@ function __sdMediaIdentity(video) {
   }
   if (urlVideoId && platform === 'bilibili') {
     var biliPageMatch = /[?&]p=(\\d+)/i.exec(urlInfo.search);
-    if (biliPageMatch && biliPageMatch[1] && biliPageMatch[1] !== '1') {
-      urlVideoId = urlVideoId + '#p' + biliPageMatch[1];
+    var biliPageNum = biliPageMatch && biliPageMatch[1] ? parseInt(biliPageMatch[1], 10) : NaN;
+    if (isFinite(biliPageNum) && biliPageNum > 1) {
+      urlVideoId = urlVideoId + '#p' + String(biliPageNum);
     }
   }
   var isFeedEntry = false;
@@ -994,8 +1010,251 @@ function __sdMediaIdentity(video) {
     }
     return false;
   };
+  var rectOf = function (el) {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return null;
+    try {
+      var r = el.getBoundingClientRect();
+      if (!r) return null;
+      var left = Number(r.left) || 0;
+      var top = Number(r.top) || 0;
+      var width = Number(r.width) || 0;
+      var height = Number(r.height) || 0;
+      var right = Number.isFinite(Number(r.right)) ? Number(r.right) : left + width;
+      var bottom = Number.isFinite(Number(r.bottom)) ? Number(r.bottom) : top + height;
+      return { left: left, top: top, right: right, bottom: bottom, width: width, height: height };
+    } catch (err) {
+      return null;
+    }
+  };
+  var hasGeometry = function (rect) {
+    return Boolean(rect && rect.width > 0 && rect.height > 0);
+  };
+  var videoRect = rectOf(video);
+  var recommendMarkerRe = /(recommend|related|suggest|sidebar|right-side|side-bar|aside)/i;
+  var hasRecommendMarker = function (el) {
+    if (!el) return false;
+    var tag = el.tagName ? String(el.tagName).toUpperCase() : '';
+    if (tag === 'ASIDE') return true;
+    var marker = (
+      (typeof el.className === 'string' ? el.className : attr(el, 'class')) +
+      ' ' +
+      String(el.id || '') +
+      ' ' +
+      attr(el, 'data-e2e')
+    );
+    return recommendMarkerRe.test(marker);
+  };
+  var extractIdFromElementOwn = function (el) {
+    if (!el) return null;
+    var idAttrs = [
+      'data-e2e-vid',
+      'data-aweme-id',
+      'data-aweme_id',
+      'data-video-id',
+      'data-item-id',
+      'data-modal-id'
+    ];
+    for (var i = 0; i < idAttrs.length; i += 1) {
+      var found = cleanId(attr(el, idAttrs[i]));
+      if (found) return found;
+    }
+    var href = attr(el, 'href');
+    if (href) {
+      var vm = /\\/video\\/([^/?#]+)/i.exec(href);
+      if (vm) {
+        var linkedId = cleanId(vm[1]);
+        if (linkedId) return linkedId;
+      }
+      var mm = /[?&]modal_id=([^&#]+)/i.exec(href);
+      if (mm) {
+        var modalId = cleanId(decodeURIComponent(mm[1]));
+        if (modalId) return modalId;
+      }
+    }
+    return null;
+  };
+  var nearestVideoId = function (el) {
+    var node = el;
+    var steps = 0;
+    while (node && steps <= 10 && !isDocRoot(node)) {
+      var own = extractIdFromElementOwn(node);
+      if (own) return own;
+      var ownLinks = list(node, 'a[href*="/video/"], a[href*="modal_id="]');
+      if (ownLinks.length === 1) {
+        var onlyLinkId = extractIdFromElementOwn(ownLinks[0]);
+        if (onlyLinkId) return onlyLinkId;
+      } else if (ownLinks.length > 1) {
+        var uniqueIds = {};
+        var uniqueCount = 0;
+        var lastId = null;
+        for (var li = 0; li < ownLinks.length; li += 1) {
+          var candId = extractIdFromElementOwn(ownLinks[li]);
+          if (candId && !uniqueIds[candId]) {
+            uniqueIds[candId] = true;
+            uniqueCount += 1;
+            lastId = candId;
+            if (uniqueCount > 1) break;
+          }
+        }
+        if (uniqueCount === 1 && lastId) return lastId;
+        if (uniqueCount > 1) return null;
+      }
+      node = node.parentElement || null;
+      steps += 1;
+    }
+    return null;
+  };
+  var collectDistinctSubtreeIds = function (root) {
+    var ids = [];
+    var seen = {};
+    var add = function (id) {
+      if (id && !seen[id]) {
+        seen[id] = true;
+        ids.push(id);
+      }
+    };
+    add(extractIdFromElementOwn(root));
+    var idNodes = list(
+      root,
+      '[data-e2e-vid], [data-aweme-id], [data-aweme_id], [data-video-id], [data-item-id], [data-modal-id], a[href*="/video/"], a[href*="modal_id="]'
+    );
+    for (var i = 0; i < idNodes.length; i += 1) {
+      add(extractIdFromElementOwn(idNodes[i]));
+      if (ids.length > 2) break;
+    }
+    return ids;
+  };
+  var isRecommendationRegion = function (el, vRect) {
+    var node = el;
+    var steps = 0;
+    while (node && steps <= 12 && !isDocRoot(node)) {
+      if (hasRecommendMarker(node)) return true;
+      node = node.parentElement || null;
+      steps += 1;
+    }
+    var elRect = rectOf(el);
+    if (hasGeometry(vRect) && hasGeometry(elRect)) {
+      if (elRect.left >= vRect.right - 4) return true;
+      var overlapsVertically = elRect.bottom > vRect.top && elRect.top < vRect.bottom;
+      if (overlapsVertically && elRect.left > vRect.left + vRect.width * 0.75) return true;
+    }
+    return false;
+  };
+  var isVisibleEl = function (el) {
+    var r = rectOf(el);
+    if (r && (r.width > 0 || r.height > 0)) return r.width > 0 && r.height > 0;
+    return true;
+  };
+  var scoreNearMainVideo = function (elRect, vRect) {
+    if (!hasGeometry(elRect) || !hasGeometry(vRect)) return 0;
+    if (elRect.left >= vRect.right - 4) return -1000;
+    var score = 0;
+    var overlapLeft = Math.max(elRect.left, vRect.left);
+    var overlapRight = Math.min(elRect.right, vRect.right);
+    if (overlapRight > overlapLeft) {
+      score += 40 * ((overlapRight - overlapLeft) / Math.max(1, elRect.width));
+    }
+    var dy = Math.abs(elRect.top - vRect.bottom);
+    if (elRect.top >= vRect.top && elRect.top <= vRect.bottom + 260) {
+      score += Math.max(0, 30 - dy / 12);
+    }
+    return score;
+  };
+  var hasConflictOrRecommendInside = function (el, expectedId) {
+    if (!el) return true;
+    if (hasRecommendMarker(el)) return true;
+    if (list(el, 'video').length > 1) return true;
+    if (list(el, '[data-e2e="video-desc"]').length > 1) return true;
+    if (list(el, 'aside, [data-e2e*="recommend"], [class*="recommend"], [class*="related"], [class*="suggest"], [class*="sidebar"], [class*="right-side"], [class*="side-bar"]').length > 0) {
+      return true;
+    }
+    if (expectedId) {
+      var ids = collectDistinctSubtreeIds(el);
+      for (var i = 0; i < ids.length; i += 1) {
+        if (ids[i] !== expectedId) return true;
+      }
+    }
+    return false;
+  };
+  var findTightMainVideoCard = function (videoEl, expectedId) {
+    if (!videoEl) return null;
+    var cursor = videoEl.parentElement || null;
+    var depth = 0;
+    var matchedCard = null;
+    while (cursor && depth <= 9 && !isDocRoot(cursor)) {
+      if (hasConflictOrRecommendInside(cursor, expectedId)) {
+        break;
+      }
+      var hasOwnMatch = expectedId
+        ? collectDistinctSubtreeIds(cursor).indexOf(expectedId) >= 0
+        : false;
+      var hasDescField =
+        list(
+          cursor,
+          '[data-e2e="video-desc"], [data-e2e="feed-video-desc"], [data-e2e="video-title"], [data-e2e="feed-video-title"], h1'
+        ).length > 0;
+      if (hasDescField && (hasOwnMatch || !expectedId)) {
+        return cursor;
+      }
+      if (hasOwnMatch) {
+        matchedCard = cursor;
+      } else if (!matchedCard && hasDescField) {
+        matchedCard = cursor;
+      } else if (!matchedCard && hasItemHint(cursor)) {
+        matchedCard = cursor;
+      }
+      cursor = cursor.parentElement || null;
+      depth += 1;
+    }
+    return matchedCard;
+  };
+  var findNearestUniqueOwningVideoId = function (videoEl) {
+    if (!videoEl) return null;
+    var cursor = videoEl.parentElement || null;
+    var depth = 0;
+    while (cursor && depth <= 9 && !isDocRoot(cursor)) {
+      if (hasRecommendMarker(cursor)) return null;
+      if (list(cursor, 'video').length > 1) return null;
+      if (list(cursor, '[data-e2e="video-desc"]').length > 1) return null;
+      if (
+        list(
+          cursor,
+          'aside, [data-e2e*="recommend"], [class*="recommend"], [class*="related"], [class*="suggest"], [class*="sidebar"], [class*="right-side"], [class*="side-bar"]'
+        ).length > 0
+      ) {
+        return null;
+      }
+      var ownCardId = extractIdFromElementOwn(cursor);
+      if (ownCardId) return ownCardId;
+      var candidateNodes = list(
+        cursor,
+        '[data-e2e-vid], [data-aweme-id], [data-aweme_id], [data-video-id], [data-item-id], [data-modal-id], a[href*="/video/"], a[href*="modal_id="]'
+      );
+      var uniqueId = null;
+      var conflictCount = 0;
+      for (var ci = 0; ci < candidateNodes.length; ci += 1) {
+        if (isRecommendationRegion(candidateNodes[ci], videoRect)) continue;
+        var candId = extractIdFromElementOwn(candidateNodes[ci]);
+        if (!candId) continue;
+        if (!uniqueId) {
+          uniqueId = candId;
+        } else if (uniqueId !== candId) {
+          conflictCount += 1;
+          break;
+        }
+      }
+      if (conflictCount > 0) return null;
+      if (uniqueId) return uniqueId;
+      cursor = cursor.parentElement || null;
+      depth += 1;
+    }
+    return null;
+  };
+  var isDouyinDetail = platform === 'douyin' && Boolean(urlVideoId);
   var slideRoot = null;
-  if (video) {
+  if (isDouyinDetail) {
+    slideRoot = findTightMainVideoCard(video, urlVideoId);
+  } else if (video) {
     var cursor = video.parentElement || null;
     var depth = 0;
     while (cursor && depth <= 8 && !isDocRoot(cursor)) {
@@ -1056,13 +1315,28 @@ function __sdMediaIdentity(video) {
     }
     return null;
   };
-  domVideoId = findDomId(slideRoot || (!isFeedEntry ? doc : video));
-  if (!domVideoId && video) domVideoId = findDomId(video);
-  var videoId = urlVideoId || domVideoId;
+  var observedDomVideoId = null;
+  if (isDouyinDetail) {
+    observedDomVideoId = extractIdFromElementOwn(video) || findDomId(slideRoot || video);
+    if (!observedDomVideoId) {
+      observedDomVideoId = findNearestUniqueOwningVideoId(video);
+    }
+  } else {
+    domVideoId = findDomId(slideRoot || (!isFeedEntry ? doc : video));
+    if (!domVideoId && video) domVideoId = findDomId(video);
+    observedDomVideoId = domVideoId;
+  }
+  var identityConflict = Boolean(
+    urlVideoId && observedDomVideoId && urlVideoId !== observedDomVideoId
+  );
+  var videoId = urlVideoId || observedDomVideoId;
 
-  var scope = slideRoot || (isFeedEntry ? null : doc);
+  var scope = isDouyinDetail ? slideRoot : slideRoot || (isFeedEntry ? null : doc);
   var rawTitle = '';
   var rawAuthor = '';
+  var titleSource = 'none';
+  var titleOwnerId = null;
+  var titleVerified = false;
   var selectors = [
     '[data-e2e="video-desc"]',
     '[data-e2e="feed-video-desc"]',
@@ -1084,45 +1358,173 @@ function __sdMediaIdentity(video) {
     '[class*="nickname"]',
     '[class*="username"]'
   ];
-  var collectFrom = function (root, candidates, cleaner) {
+  var collectFrom = function (root, candidates, cleaner, guardOptions) {
     if (!root) return '';
     for (var i = 0; i < candidates.length; i += 1) {
       var nodes = list(root, candidates[i]);
       for (var j = 0; j < nodes.length; j += 1) {
-        var candidate = textOf(nodes[j]);
+        var el = nodes[j];
+        if (guardOptions) {
+          if (!isVisibleEl(el)) continue;
+          if (isRecommendationRegion(el, videoRect)) continue;
+          var cardId = nearestVideoId(el);
+          if (guardOptions.expectedId && cardId && cardId !== guardOptions.expectedId) continue;
+          if (guardOptions.requireExactId && (!guardOptions.expectedId || cardId !== guardOptions.expectedId)) {
+            continue;
+          }
+        }
+        var candidate = textOf(el);
         if (candidate && (!cleaner || cleaner(candidate))) return candidate;
       }
     }
     return '';
   };
-  if (scope) rawTitle = collectFrom(scope, selectors, cleanTitle);
-  if (!rawTitle && !isFeedEntry && doc) {
-    rawTitle = collectFrom(doc, selectors, cleanTitle);
-  }
-  var title = cleanTitle(rawTitle);
-  if (!title && doc) {
-    var metas = list(doc, 'meta[property="og:title"]');
-    var descs = list(doc, 'meta[name="description"]');
-    for (var md = 0; md < metas.length; md += 1) {
-      title = cleanTitle(textOf(metas[md]));
-      if (title) break;
-    }
-    if (!title) {
-      for (var dd = 0; dd < descs.length; dd += 1) {
-        var desc = textOf(descs[dd]).split(/[。.!！?？]/)[0];
-        title = cleanTitle(desc);
-        if (title) break;
+  var douyinTitleSelectors = [
+    '[data-e2e="video-desc"]',
+    '[data-e2e="feed-video-desc"]',
+    '[data-e2e="video-title"]',
+    '[data-e2e="feed-video-title"]',
+    'h1',
+    '[class*="desc"]',
+    '[class*="title"]',
+    '[class*="caption"]'
+  ];
+  var title = null;
+  if (isDouyinDetail) {
+    if (slideRoot && !identityConflict) {
+      var cardTitle = collectFrom(slideRoot, douyinTitleSelectors, cleanTitle, {
+        expectedId: urlVideoId,
+        requireExactId: false
+      });
+      if (cardTitle) {
+        title = cleanTitle(cardTitle);
+        if (title) {
+          titleSource = 'main_card';
+          titleOwnerId = urlVideoId;
+          titleVerified = true;
+        }
       }
     }
+    if (!title && doc && !identityConflict) {
+      var ownedCandidates = [];
+      var mainSpecs = [
+        { selector: '[data-e2e="video-desc"]', priority: 100 },
+        { selector: '[data-e2e="feed-video-desc"]', priority: 95 },
+        { selector: '[data-e2e="video-title"]', priority: 90 },
+        { selector: '[data-e2e="feed-video-title"]', priority: 85 },
+        { selector: 'h1', priority: 80 }
+      ];
+      for (var ms = 0; ms < mainSpecs.length; ms += 1) {
+        var spec = mainSpecs[ms];
+        var matchedNodes = list(doc, spec.selector);
+        for (var mn = 0; mn < matchedNodes.length; mn += 1) {
+          var candEl = matchedNodes[mn];
+          if (!isVisibleEl(candEl)) continue;
+          if (isRecommendationRegion(candEl, videoRect)) continue;
+          var candOwner = nearestVideoId(candEl);
+          if (!candOwner || candOwner !== urlVideoId) continue;
+          var candText = cleanTitle(textOf(candEl));
+          if (!candText) continue;
+          ownedCandidates.push({
+            text: candText,
+            priority: spec.priority,
+            score: scoreNearMainVideo(rectOf(candEl), videoRect)
+          });
+        }
+      }
+      if (ownedCandidates.length > 0) {
+        ownedCandidates.sort(function (a, b) {
+          return b.priority - a.priority || b.score - a.score;
+        });
+        title = ownedCandidates[0].text;
+        titleSource = 'owned_dom';
+        titleOwnerId = urlVideoId;
+        titleVerified = true;
+      }
+    }
+    if (!title && doc && !identityConflict) {
+      var dyMetas = list(doc, 'meta[property="og:title"]');
+      for (var dmd = 0; dmd < dyMetas.length; dmd += 1) {
+        var ogCand = cleanTitle(textOf(dyMetas[dmd]));
+        if (ogCand) {
+          title = ogCand;
+          titleSource = 'og:title';
+          titleOwnerId = urlVideoId;
+          titleVerified = true;
+          break;
+        }
+      }
+    }
+    if (!title && doc && !identityConflict) {
+      var dyDocTitle = '';
+      try {
+        dyDocTitle = doc.title || '';
+      } catch (err) {}
+      var docCand = cleanTitle(dyDocTitle);
+      if (docCand) {
+        title = docCand;
+        titleSource = 'document.title';
+        titleOwnerId = urlVideoId;
+        titleVerified = true;
+      }
+    }
+    if (!title) {
+      title = '';
+      titleSource = identityConflict ? 'conflict' : 'none';
+      titleOwnerId = null;
+      titleVerified = false;
+    }
+    if (slideRoot && !identityConflict) {
+      rawAuthor = collectFrom(slideRoot, authorSelectors, cleanAuthor, {
+        expectedId: urlVideoId,
+        requireExactId: false
+      });
+    }
+  } else {
+    if (scope) {
+      rawTitle = collectFrom(scope, selectors, cleanTitle);
+      if (rawTitle) titleSource = slideRoot ? 'main_card' : 'document_dom';
+    }
+    if (!rawTitle && !isFeedEntry && doc) {
+      rawTitle = collectFrom(doc, selectors, cleanTitle);
+      if (rawTitle) titleSource = 'document_dom';
+    }
+    title = cleanTitle(rawTitle);
+    if (!title && doc) {
+      var metas = list(doc, 'meta[property="og:title"]');
+      var descs = list(doc, 'meta[name="description"]');
+      for (var md = 0; md < metas.length; md += 1) {
+        title = cleanTitle(textOf(metas[md]));
+        if (title) {
+          titleSource = 'og:title';
+          break;
+        }
+      }
+      if (!title) {
+        for (var dd = 0; dd < descs.length; dd += 1) {
+          var desc = textOf(descs[dd]).split(/[。.!！?？]/)[0];
+          title = cleanTitle(desc);
+          if (title) {
+            titleSource = 'meta:description';
+            break;
+          }
+        }
+      }
+    }
+    if (!title && !isFeedEntry && doc) {
+      var docTitle = '';
+      try {
+        docTitle = doc.title || '';
+      } catch (err) {}
+      title = cleanTitle(docTitle);
+      if (title) titleSource = 'document.title';
+    }
+    if (title) {
+      titleOwnerId = videoId || null;
+      titleVerified = !identityConflict;
+    }
+    if (scope) rawAuthor = collectFrom(scope, authorSelectors, cleanAuthor);
   }
-  if (!title && !isFeedEntry && doc) {
-    var docTitle = '';
-    try {
-      docTitle = doc.title || '';
-    } catch (err) {}
-    title = cleanTitle(docTitle);
-  }
-  if (scope) rawAuthor = collectFrom(scope, authorSelectors, cleanAuthor);
   var author = cleanAuthor(rawAuthor);
 
   var src = '';
@@ -1272,8 +1674,13 @@ function __sdMediaIdentity(video) {
     isFeedEntry: isFeedEntry,
     videoId: videoId || null,
     singleVideoUrl: singleVideoUrl,
-    title: title || null,
+    title: isDouyinDetail ? (title || '') : (title || null),
     author: author || null,
+    titleSource: titleSource,
+    titleOwnerId: titleOwnerId || undefined,
+    titleVerified: titleVerified,
+    observedDomVideoId: observedDomVideoId || undefined,
+    identityConflict: identityConflict,
     elementGeneration: gen,
     src: src || null,
     durationSeconds: duration,
@@ -1477,11 +1884,65 @@ function togglePlayScript(): string {
   })()`;
 }
 
-function setRateScript(rate: number): string {
+function normalizeExpectedMediaKey(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function expectedMediaGuardSnippet(expectedMediaKey?: string): string {
+  const key = normalizeExpectedMediaKey(expectedMediaKey);
+  if (!key) return '';
+  return `
+    const __sdMedia = __sdMediaIdentity(v);
+    if (__sdMedia && __sdMedia.identityConflict === true) {
+      return { ok: false, code: 'MEDIA_MISMATCH', error: '当前视频媒体身份存在冲突（URL 与 DOM 视频不一致），已拒绝操作' };
+    }
+    const __sdActualKey = __sdMedia && typeof __sdMedia.mediaKey === 'string' ? __sdMedia.mediaKey.trim() : '';
+    if (!__sdActualKey || __sdActualKey !== ${JSON.stringify(key)}) {
+      return { ok: false, code: 'MEDIA_MISMATCH', error: '当前视频媒体身份与目标任务不一致，已拒绝操作' };
+    }`;
+}
+
+export function ensurePlayingScript(expectedMediaKey?: string): string {
+  const key = normalizeExpectedMediaKey(expectedMediaKey);
+  return `(async () => {
+    ${VIDEO_PICKER_FN}
+    ${key ? MEDIA_IDENTITY_FN : ''}
+    const v = __sdPickVideo();
+    if (!v) return { ok: false, error: '没有找到视频播放器' };${expectedMediaGuardSnippet(key)}
+    try {
+      if (v.paused || v.ended) await v.play();
+    } catch (err) {
+      return { ok: false, error: String((err && err.message) || err) };
+    }
+    return { ok: true, paused: !!v.paused, ended: !!v.ended };
+  })()`;
+}
+
+export function ensurePausedScript(expectedMediaKey?: string): string {
+  const key = normalizeExpectedMediaKey(expectedMediaKey);
   return `(() => {
     ${VIDEO_PICKER_FN}
+    ${key ? MEDIA_IDENTITY_FN : ''}
     const v = __sdPickVideo();
-    if (!v) return { ok: false, error: '没有找到视频播放器' };
+    if (!v) return { ok: false, error: '没有找到视频播放器' };${expectedMediaGuardSnippet(key)}
+    try {
+      if (!v.paused) v.pause();
+    } catch (err) {
+      return { ok: false, error: String((err && err.message) || err) };
+    }
+    return { ok: true, paused: !!v.paused, ended: !!v.ended };
+  })()`;
+}
+
+export function setRateScript(rate: number, expectedMediaKey?: string): string {
+  const key = normalizeExpectedMediaKey(expectedMediaKey);
+  return `(() => {
+    ${VIDEO_PICKER_FN}
+    ${key ? MEDIA_IDENTITY_FN : ''}
+    const v = __sdPickVideo();
+    if (!v) return { ok: false, error: '没有找到视频播放器' };${expectedMediaGuardSnippet(key)}
     try {
       if (window.__studydeskRateController) window.__studydeskRateController.set(${JSON.stringify(rate)});
       else { v.defaultPlaybackRate = ${JSON.stringify(rate)}; v.playbackRate = ${JSON.stringify(rate)}; }
@@ -1507,6 +1968,389 @@ function seekDeltaScript(delta: number): string {
     } catch (err) {
       return { ok: false, error: String((err && err.message) || err) };
     }
+  })()`;
+}
+
+export interface SeekAbsoluteScriptOptions {
+  seconds: number;
+  expectedMediaKey?: string;
+  pauseFirst?: boolean;
+  toleranceSeconds?: number;
+  timeoutMs?: number;
+  rvfcTimeoutMs?: number;
+}
+
+export function seekAbsoluteScript(options: SeekAbsoluteScriptOptions): string {
+  const target = Number(options.seconds);
+  const expectedMediaKey = normalizeExpectedMediaKey(options.expectedMediaKey) ?? '';
+  const pauseFirst = options.pauseFirst !== false;
+  const tolerance =
+    typeof options.toleranceSeconds === 'number' &&
+    Number.isFinite(options.toleranceSeconds) &&
+    options.toleranceSeconds > 0
+      ? options.toleranceSeconds
+      : 0.15;
+  const timeoutMs =
+    typeof options.timeoutMs === 'number' &&
+    Number.isFinite(options.timeoutMs) &&
+    options.timeoutMs >= 50
+      ? Math.trunc(options.timeoutMs)
+      : 4500;
+  const rvfcTimeoutMs =
+    typeof options.rvfcTimeoutMs === 'number' &&
+    Number.isFinite(options.rvfcTimeoutMs) &&
+    options.rvfcTimeoutMs >= 20
+      ? Math.trunc(options.rvfcTimeoutMs)
+      : 350;
+
+  return `(async () => {
+    ${VIDEO_PICKER_FN}
+    ${MEDIA_IDENTITY_FN}
+    const __sdTarget = ${JSON.stringify(target)};
+    const __sdExpectedKey = ${JSON.stringify(expectedMediaKey)};
+    const __sdPauseFirst = ${JSON.stringify(pauseFirst)};
+    const __sdTolerance = ${JSON.stringify(tolerance)};
+    const __sdTimeoutMs = ${JSON.stringify(timeoutMs)};
+    const __sdRvfcTimeoutMs = ${JSON.stringify(rvfcTimeoutMs)};
+    if (!Number.isFinite(__sdTarget) || __sdTarget < 0) {
+      return { ok: false, code: 'INVALID_ARGUMENT', error: '目标时间必须是非负有限数字' };
+    }
+    const v = __sdPickVideo();
+    if (!v) return { ok: false, code: 'NO_VIDEO', error: '没有找到视频播放器' };
+    const __sdReadIdentity = (el) => {
+      try {
+        return __sdMediaIdentity(el) || null;
+      } catch (err) {
+        return null;
+      }
+    };
+    const __sdReadKey = (el) => {
+      const info = __sdReadIdentity(el);
+      return info && typeof info.mediaKey === 'string' ? info.mediaKey.trim() : '';
+    };
+    const __sdDurationOf = (el) => {
+      const d = Number(el && el.duration);
+      return Number.isFinite(d) && d > 0 ? d : null;
+    };
+    const __sdInitialIdentity = __sdReadIdentity(v);
+    const __sdInitialKey =
+      __sdInitialIdentity && typeof __sdInitialIdentity.mediaKey === 'string'
+        ? __sdInitialIdentity.mediaKey.trim()
+        : '';
+    if (__sdInitialIdentity && __sdInitialIdentity.identityConflict === true) {
+      return {
+        ok: false,
+        code: 'MEDIA_MISMATCH',
+        error: '当前视频媒体身份存在冲突（URL 与 DOM 视频不一致），已拒绝定位',
+        duration: __sdDurationOf(v),
+        paused: !!v.paused,
+        mediaKey: __sdInitialKey || null
+      };
+    }
+    if (__sdExpectedKey && (!__sdInitialKey || __sdInitialKey !== __sdExpectedKey)) {
+      return {
+        ok: false,
+        code: 'MEDIA_MISMATCH',
+        error: '当前视频媒体身份与目标任务不一致，已拒绝定位',
+        duration: __sdDurationOf(v),
+        paused: !!v.paused,
+        mediaKey: __sdInitialKey || null
+      };
+    }
+    const __sdEnsureSameVideo = () => {
+      const current = __sdPickVideo();
+      if (!current || current !== v) {
+        return { ok: false, key: '' };
+      }
+      const info = __sdReadIdentity(v);
+      const key = info && typeof info.mediaKey === 'string' ? info.mediaKey.trim() : '';
+      if (info && info.identityConflict === true) {
+        return { ok: false, key };
+      }
+      if (__sdExpectedKey && (!key || key !== __sdExpectedKey)) {
+        return { ok: false, key };
+      }
+      if (__sdInitialKey && key && key !== __sdInitialKey) {
+        return { ok: false, key };
+      }
+      return { ok: true, key };
+    };
+    const __sdDuration = __sdDurationOf(v);
+    const __sdSeekableRanges = [];
+    try {
+      const sk = v.seekable;
+      const len = sk && Number.isFinite(sk.length) ? Math.max(0, Math.floor(sk.length)) : 0;
+      for (let i = 0; i < len; i += 1) {
+        const start = Number(sk.start(i));
+        const end = Number(sk.end(i));
+        if (Number.isFinite(start) && Number.isFinite(end) && end >= start) {
+          __sdSeekableRanges.push({ start, end });
+        }
+      }
+    } catch (err) {}
+    const __sdReady = Number(v.readyState) || 0;
+    if (__sdDuration === null && __sdSeekableRanges.length === 0) {
+      return {
+        ok: false,
+        code: __sdReady < 1 ? 'MEDIA_NOT_READY' : 'NOT_SEEKABLE',
+        error:
+          __sdReady < 1
+            ? '视频元数据尚未加载完成，暂时无法精确定位'
+            : '当前视频不支持精确定位（可能是直播流或不可拖动源）',
+        duration: null,
+        paused: !!v.paused,
+        mediaKey: __sdInitialKey || null
+      };
+    }
+    if (__sdDuration !== null && __sdTarget > __sdDuration) {
+      return {
+        ok: false,
+        code: 'OUT_OF_RANGE',
+        error: '目标时间超出视频时长范围（0–' + __sdDuration.toFixed(2) + 's）',
+        duration: __sdDuration,
+        paused: !!v.paused,
+        mediaKey: __sdInitialKey || null
+      };
+    }
+    if (__sdSeekableRanges.length > 0) {
+      const inRange = __sdSeekableRanges.some(
+        (r) => __sdTarget >= r.start - __sdTolerance && __sdTarget <= r.end + __sdTolerance
+      );
+      if (!inRange) {
+        const minStart = __sdSeekableRanges[0].start;
+        const maxEnd = __sdSeekableRanges[__sdSeekableRanges.length - 1].end;
+        return {
+          ok: false,
+          code: 'OUT_OF_RANGE',
+          error:
+            '目标时间超出当前可拖动范围（' +
+            minStart.toFixed(2) +
+            '–' +
+            maxEnd.toFixed(2) +
+            's）',
+          duration: __sdDuration,
+          paused: !!v.paused,
+          mediaKey: __sdInitialKey || null
+        };
+      }
+    }
+    if (__sdPauseFirst) {
+      try {
+        if (!v.paused) v.pause();
+      } catch (err) {
+        return {
+          ok: false,
+          code: 'PAUSE_FAILED',
+          error: '定位前暂停视频失败：' + String((err && err.message) || err),
+          duration: __sdDurationOf(v),
+          paused: !!v.paused,
+          mediaKey: __sdInitialKey || null
+        };
+      }
+    }
+    const __sdMatchesTarget = () => {
+      const cur = Number(v.currentTime);
+      return (
+        Number.isFinite(cur) &&
+        !v.seeking &&
+        (Number(v.readyState) || 0) >= 2 &&
+        Math.abs(cur - __sdTarget) <= __sdTolerance
+      );
+    };
+    const __sdWaitSeeked = () =>
+      new Promise((resolve) => {
+        let done = false;
+        let timer = null;
+        let poll = null;
+        let sawSeeked = false;
+        const finish = (outcome) => {
+          if (done) return;
+          done = true;
+          if (timer !== null) clearTimeout(timer);
+          if (poll !== null) clearInterval(poll);
+          try {
+            if (typeof v.removeEventListener === 'function') {
+              v.removeEventListener('seeked', onSeeked);
+            }
+          } catch (err) {}
+          resolve(outcome);
+        };
+        const checkState = () => {
+          const id = __sdEnsureSameVideo();
+          if (!id.ok) {
+            finish({ ok: false, code: 'MEDIA_MISMATCH', mediaKey: id.key });
+            return;
+          }
+          if (__sdMatchesTarget() && (sawSeeked || !needsSeekEvent)) {
+            finish({ ok: true, mediaKey: id.key });
+          }
+        };
+        const onSeeked = () => {
+          sawSeeked = true;
+          checkState();
+        };
+        const curBefore = Number(v.currentTime);
+        const needsSeekEvent =
+          !Number.isFinite(curBefore) ||
+          Math.abs(curBefore - __sdTarget) > 0.001 ||
+          !!v.seeking ||
+          (Number(v.readyState) || 0) < 2;
+        try {
+          if (typeof v.addEventListener === 'function') {
+            v.addEventListener('seeked', onSeeked);
+          }
+        } catch (err) {}
+        try {
+          if (
+            !Number.isFinite(curBefore) ||
+            Math.abs(curBefore - __sdTarget) > 0.001
+          ) {
+            v.currentTime = __sdTarget;
+          }
+        } catch (err) {
+          finish({
+            ok: false,
+            code: 'SEEK_FAILED',
+            error: String((err && err.message) || err)
+          });
+          return;
+        }
+        if (!needsSeekEvent && __sdMatchesTarget()) {
+          checkState();
+          return;
+        }
+        poll = setInterval(checkState, 50);
+        timer = setTimeout(() => {
+          const id = __sdEnsureSameVideo();
+          if (!id.ok) {
+            finish({ ok: false, code: 'MEDIA_MISMATCH', mediaKey: id.key });
+            return;
+          }
+          if (__sdMatchesTarget()) {
+            finish({ ok: true, mediaKey: id.key });
+            return;
+          }
+          finish({
+            ok: false,
+            code: (Number(v.readyState) || 0) < 2 ? 'MEDIA_NOT_READY' : 'SEEK_TIMEOUT',
+            mediaKey: id.key
+          });
+        }, __sdTimeoutMs);
+      });
+    const seekOutcome = await __sdWaitSeeked();
+    if (!seekOutcome.ok) {
+      const actual = Number(v.currentTime);
+      const code = seekOutcome.code || 'SEEK_FAILED';
+      const fallbackError =
+        code === 'MEDIA_MISMATCH'
+          ? '定位过程中视频已切换，已取消操作'
+          : code === 'MEDIA_NOT_READY'
+            ? '目标帧尚未解码就绪，无法确认画面'
+            : '精确定位超时，未能确认目标帧';
+      return {
+        ok: false,
+        code,
+        error: seekOutcome.error || fallbackError,
+        actualTime: Number.isFinite(actual) ? actual : undefined,
+        duration: __sdDurationOf(v),
+        paused: !!v.paused,
+        mediaKey: seekOutcome.mediaKey || __sdInitialKey || null
+      };
+    }
+    const __sdWaitDoubleRaf = () =>
+      new Promise((resolve) => {
+        const raf =
+          typeof requestAnimationFrame === 'function'
+            ? requestAnimationFrame
+            : (cb) => setTimeout(() => cb(Date.now()), 16);
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(guard);
+          resolve();
+        };
+        const guard = setTimeout(done, 200);
+        try {
+          raf(() => {
+            try {
+              raf(() => done());
+            } catch (err) {
+              done();
+            }
+          });
+        } catch (err) {
+          done();
+        }
+      });
+    const __sdWaitPresented = async () => {
+      if (typeof v.requestVideoFrameCallback === 'function') {
+        const gotFrame = await new Promise((resolve) => {
+          let settled = false;
+          let handle = null;
+          const finish = (ok) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (!ok && handle !== null && typeof v.cancelVideoFrameCallback === 'function') {
+              try {
+                v.cancelVideoFrameCallback(handle);
+              } catch (err) {}
+            }
+            resolve(ok);
+          };
+          const timer = setTimeout(() => finish(false), __sdRvfcTimeoutMs);
+          try {
+            handle = v.requestVideoFrameCallback(() => finish(true));
+          } catch (err) {
+            finish(false);
+          }
+        });
+        if (gotFrame) return;
+      }
+      await __sdWaitDoubleRaf();
+    };
+    await __sdWaitPresented();
+    const afterId = __sdEnsureSameVideo();
+    const actualTime = Number(v.currentTime);
+    const durationAfter = __sdDurationOf(v);
+    if (!afterId.ok) {
+      return {
+        ok: false,
+        code: 'MEDIA_MISMATCH',
+        error: '目标帧确认期间视频已切换，已取消操作',
+        actualTime: Number.isFinite(actualTime) ? actualTime : undefined,
+        duration: durationAfter,
+        paused: !!v.paused,
+        mediaKey: afterId.key || null
+      };
+    }
+    if (
+      !Number.isFinite(actualTime) ||
+      v.seeking ||
+      (Number(v.readyState) || 0) < 2 ||
+      Math.abs(actualTime - __sdTarget) > __sdTolerance
+    ) {
+      return {
+        ok: false,
+        code: (Number(v.readyState) || 0) < 2 ? 'MEDIA_NOT_READY' : 'SEEK_INACCURATE',
+        error:
+          (Number(v.readyState) || 0) < 2
+            ? '目标帧解码状态丢失，无法确认画面'
+            : '定位后播放位置偏离目标容差（±' + __sdTolerance.toFixed(2) + 's）',
+        actualTime: Number.isFinite(actualTime) ? actualTime : undefined,
+        duration: durationAfter,
+        paused: !!v.paused,
+        mediaKey: afterId.key || __sdInitialKey || null
+      };
+    }
+    return {
+      ok: true,
+      actualTime,
+      duration: durationAfter,
+      paused: !!v.paused,
+      mediaKey: afterId.key || __sdInitialKey || null
+    };
   })()`;
 }
 
@@ -2395,15 +3239,53 @@ class WebCapturePluginImpl implements WebCapturePlugin {
           }
           return { ok: true, message: result.paused === true ? '已暂停' : '继续播放' };
         }
+        case 'ensure-playing': {
+          const expectedMediaKey = normalizeExpectedMediaKey(command.expectedMediaKey);
+          const result = asRecord(
+            await this.execScript(wc, ensurePlayingScript(expectedMediaKey), true)
+          );
+          if (!result || result.ok !== true) {
+            const code = stringField(result, 'code');
+            return {
+              ok: false,
+              ...(code ? { code } : {}),
+              error: stringField(result, 'error') ?? '没有找到视频播放器'
+            };
+          }
+          return { ok: true, message: result.paused === true ? '视频仍处于暂停状态' : '正在播放' };
+        }
+        case 'ensure-paused': {
+          const expectedMediaKey = normalizeExpectedMediaKey(command.expectedMediaKey);
+          const result = asRecord(
+            await this.execScript(wc, ensurePausedScript(expectedMediaKey), true)
+          );
+          if (!result || result.ok !== true) {
+            const code = stringField(result, 'code');
+            return {
+              ok: false,
+              ...(code ? { code } : {}),
+              error: stringField(result, 'error') ?? '没有找到视频播放器'
+            };
+          }
+          return { ok: true, message: '已暂停' };
+        }
         case 'set-rate': {
           const requested = Number(command.rate);
           if (!Number.isFinite(requested) || requested <= 0) {
             return { ok: false, error: '倍速无效' };
           }
           const rate = Math.round(Math.min(4, Math.max(0.25, requested)) * 100) / 100;
-          const result = asRecord(await this.execScript(wc, setRateScript(rate), true));
+          const expectedMediaKey = normalizeExpectedMediaKey(command.expectedMediaKey);
+          const result = asRecord(
+            await this.execScript(wc, setRateScript(rate, expectedMediaKey), true)
+          );
           if (!result || result.ok !== true) {
-            return { ok: false, error: stringField(result, 'error') ?? '没有找到视频播放器' };
+            const code = stringField(result, 'code');
+            return {
+              ok: false,
+              ...(code ? { code } : {}),
+              error: stringField(result, 'error') ?? '没有找到视频播放器'
+            };
           }
           this.targetPlaybackRate = rate;
           const actual = Number(result.rate);
@@ -2453,6 +3335,75 @@ class WebCapturePluginImpl implements WebCapturePlugin {
           return {
             ok: true,
             message: delta > 0 ? `快进 ${Math.abs(delta)}s` : `后退 ${Math.abs(delta)}s`
+          };
+        }
+        case 'seek-absolute': {
+          const seconds = Number(command.seconds);
+          if (!Number.isFinite(seconds) || seconds < 0) {
+            return { ok: false, code: 'INVALID_ARGUMENT', error: '目标秒数必须是非负有限数字' };
+          }
+          const rawTolerance = command.toleranceSeconds;
+          if (
+            rawTolerance !== undefined &&
+            (typeof rawTolerance !== 'number' ||
+              !Number.isFinite(rawTolerance) ||
+              rawTolerance <= 0 ||
+              rawTolerance > 5)
+          ) {
+            return { ok: false, code: 'INVALID_ARGUMENT', error: '容差必须在 0–5 秒之间' };
+          }
+          const expectedMediaKey = normalizeExpectedMediaKey(command.expectedMediaKey);
+          const result = asRecord(
+            await this.execScript(
+              wc,
+              seekAbsoluteScript({
+                seconds,
+                expectedMediaKey,
+                pauseFirst: command.pauseFirst,
+                toleranceSeconds: rawTolerance
+              }),
+              true
+            )
+          );
+          const actualTime =
+            typeof result?.actualTime === 'number' && Number.isFinite(result.actualTime)
+              ? result.actualTime
+              : undefined;
+          const duration =
+            result?.duration === null
+              ? null
+              : typeof result?.duration === 'number' && Number.isFinite(result.duration)
+                ? result.duration
+                : undefined;
+          const paused = typeof result?.paused === 'boolean' ? result.paused : undefined;
+          const mediaKey =
+            result?.mediaKey === null
+              ? null
+              : typeof result?.mediaKey === 'string'
+                ? result.mediaKey
+                : undefined;
+          if (!result || result.ok !== true) {
+            const code = stringField(result, 'code');
+            return {
+              ok: false,
+              ...(code ? { code } : {}),
+              error: stringField(result, 'error') ?? '精确定位失败',
+              ...(actualTime !== undefined ? { actualTime } : {}),
+              ...(duration !== undefined ? { duration } : {}),
+              ...(paused !== undefined ? { paused } : {}),
+              ...(mediaKey !== undefined ? { mediaKey } : {})
+            };
+          }
+          return {
+            ok: true,
+            message:
+              actualTime !== undefined
+                ? `已定位至 ${actualTime.toFixed(2)}s`
+                : `已定位至 ${seconds.toFixed(2)}s`,
+            ...(actualTime !== undefined ? { actualTime } : {}),
+            ...(duration !== undefined ? { duration } : {}),
+            ...(paused !== undefined ? { paused } : {}),
+            ...(mediaKey !== undefined ? { mediaKey } : {})
           };
         }
         case 'highlight-selection':

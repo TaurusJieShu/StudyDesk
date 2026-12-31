@@ -169,7 +169,7 @@ describe('notes MCP server (stdio tools)', () => {
       result: { tools: Array<{ name: string }> };
     };
     const toolNames = list.result.tools.map((tool) => tool.name);
-    expect(toolNames).toHaveLength(52);
+    expect(toolNames).toHaveLength(56);
     expect(toolNames).not.toContain('mark_frame_feedback');
     expect(toolNames).not.toContain('get_frame_feedback');
     expect(toolNames.slice(0, 5)).toEqual([
@@ -201,6 +201,7 @@ describe('notes MCP server (stdio tools)', () => {
       'retry_task',
       'cancel_task',
       'read_note',
+      'control_video_distill',
       'practice_overview',
       'practice_upload_image',
       'practice_save_questions',

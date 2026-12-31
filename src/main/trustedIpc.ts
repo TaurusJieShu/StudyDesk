@@ -112,6 +112,13 @@ export const TRUSTED_IPC_POLICIES: Readonly<Record<string, IpcAccessPolicy>> = {
   [IPC.TasksDelete]: WORKBENCH_AND_TASKS,
   [IPC.TasksAssignProject]: WORKBENCH_AND_TASKS,
   [IPC.TasksSetArchived]: WORKBENCH_AND_TASKS,
+  [IPC.PrepareQueueList]: WORKBENCH_AND_TASKS,
+  [IPC.PrepareQueueEnqueue]: WORKBENCH_AND_TASKS,
+  [IPC.PrepareQueuePause]: WORKBENCH_AND_TASKS,
+  [IPC.PrepareQueueResume]: WORKBENCH_AND_TASKS,
+  [IPC.PrepareQueueCancel]: WORKBENCH_AND_TASKS,
+  [IPC.PrepareQueueRetryItem]: WORKBENCH_AND_TASKS,
+  [IPC.PrepareQueueDismissBatch]: WORKBENCH_AND_TASKS,
   [IPC.AnnotationsList]: WORKBENCH_ONLY,
   // Detached notes render the annotation strip and its delete action.
   [IPC.AnnotationsDelete]: WORKBENCH_AND_NOTES,

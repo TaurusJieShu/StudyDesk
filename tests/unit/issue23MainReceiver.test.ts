@@ -289,6 +289,7 @@ beforeEach(async () => {
       'retry_task',
       'cancel_task',
       'read_note',
+      'control_video_distill',
       'get_task_coverage',
       'write_note',
       'mark_task_distilled',
@@ -373,6 +374,7 @@ describe('Issue #23 main receiver routes', () => {
         'retry_task',
         'cancel_task',
         'read_note',
+        'control_video_distill',
         'get_task_coverage',
         'write_note',
         'mark_task_distilled',
@@ -1533,7 +1535,7 @@ describe('Issue #23 main receiver routes', () => {
       [
         '#!/bin/sh',
         'if [ "$1" = "--version" ]; then exit 0; fi',
-        'printf "%s\\n" "$@" > "$STUDYDESK_TEST_YTDLP_ARGS"',
+        'printf "%s\\n" "$@" > "$STUDYDESK_TEST_YTDLP_ARGS.tmp" && mv "$STUDYDESK_TEST_YTDLP_ARGS.tmp" "$STUDYDESK_TEST_YTDLP_ARGS"',
         'out=""',
         'while [ "$#" -gt 0 ]; do',
         '  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi',
@@ -1635,7 +1637,11 @@ describe('Issue #23 main receiver routes', () => {
       expect(started.json).toMatchObject({ outcome: 'started', note_rel_path: null });
       const taskId = (started.json.task as { task_id: string }).task_id;
       expect(fixtureTasks.getTask(taskId)).toMatchObject({ source: 'download_url', captureAudio: false });
-      await waitFor(() => fs.existsSync(argsPath));
+      await waitFor(
+        () =>
+          fs.existsSync(argsPath) &&
+          fs.readFileSync(argsPath, 'utf8').includes('--ffmpeg-location')
+      );
       const downloadArgs = fs.readFileSync(argsPath, 'utf8').trim().split('\n');
       expect(downloadArgs[downloadArgs.indexOf('--ffmpeg-location') + 1]).toBe(ffmpegDir);
       const itemId = String(started.json.desk_item_id);
@@ -1652,18 +1658,24 @@ describe('Issue #23 main receiver routes', () => {
         [
           'asr_mode',
           'asr_provider',
+          'audio_recorded_seconds',
           'can_cancel',
+          'can_remove',
+          'coverage_note',
+          'created_at',
           'duration_seconds',
           'error',
           'failed_audio_chunks',
           'frame_count',
           'frame_limit_reached',
           'kind',
+          'mutable_until',
           'pack_id',
           'pending_audio_chunks',
           'progress',
           'progress_label',
           'retry_mode',
+          'sampling',
           'segment_count',
           'stage',
           'status',

@@ -13,7 +13,7 @@ import { EventBus } from '../../src/core/eventBus';
 import { PluginRouteRegistry, type EnumerableRouteRegistry } from '../../src/core/routeRegistry';
 import { TaskStore } from '../../src/core/taskStore';
 import { StudyStore } from '../../src/entities/store/studyStore';
-import { packIdFor } from '../../src/entities/vpm/pack';
+import { packIdFor, taskPackIdFor } from '../../src/entities/vpm/pack';
 import {
   ASR_CHUNK_LIMITS,
   mergeChunkTranscripts,
@@ -890,11 +890,19 @@ describe('v0.7.1 A05/A09 chunk-level retry and merge for local video ASR', () =>
         expect(row.endSec ?? 0).toBeGreaterThan(row.startSec ?? 0);
         expect(row.asrProvider).toBe('local-whisper');
       }
-      const firstCardId = rowsAfterSplit[0]!.cardId;
+      // Issue #26: each chunk binds to its owning frame card instead of piling onto card 0.
+      const cardIds = rowsAfterSplit.map((row) => row.cardId);
+      expect(new Set(cardIds).size).toBe(3);
+      const cardTexts = (cardId: string): string[] =>
+        (fixture.store.readCardWithMeta(cardId)?.transcript ?? []).map((segment) => segment.text);
       const transcriptTexts = (): string[] =>
-        (fixture.store.readCardWithMeta(firstCardId)?.transcript ?? []).map(
-          (segment) => segment.text
-        );
+        fixture.store
+          .listCardsByTaskId(task.id)
+          .sort((a, b) => a.anchorSeconds - b.anchorSeconds)
+          .flatMap((card) => card.transcript.map((segment) => segment.text));
+      expect(cardTexts(cardIds[0]!)).toEqual(['块0-A', '边界句']);
+      expect(cardTexts(cardIds[1]!)).toEqual([]);
+      expect(cardTexts(cardIds[2]!)).toEqual(['块2-C']);
       expect(transcriptTexts()).toEqual(['块0-A', '边界句', '块2-C']);
 
       // Retry 1: chunk 1 fails again — the outstanding failure count must not be cleared.
@@ -926,6 +934,7 @@ describe('v0.7.1 A05/A09 chunk-level retry and merge for local video ASR', () =>
         'ok',
         'ok'
       ]);
+      expect(cardTexts(cardIds[1]!)).toEqual(['边界句', '块1-B']);
       expect(transcriptTexts()).toEqual(['块0-A', '边界句', '边界句', '块1-B', '块2-C']);
       expect(fixture.transcribeCalls).toHaveLength(5);
     } finally {
@@ -1236,7 +1245,7 @@ describe('v0.7.1 D02 active session exposes its locked learning day', () => {
       const done = fixture.tasks.getTask(taskId)!;
       expect(done.status).toBe('ready_for_agent');
       expect(done.day).toBe(DAY);
-      expect(done.packId).toBe(packIdFor(DAY, 'D02 课程', url));
+      expect(done.packId).toBe(taskPackIdFor(taskId, DAY, 'D02 课程', url));
       expect(fixture.store.listDay(DAY)).toHaveLength(2);
       expect(fixture.store.listDay('2026-12-25')).toHaveLength(0);
     } finally {

@@ -14,6 +14,67 @@ export const MIN_DISTILL_INTERVAL_SECONDS = 3;
 export const MAX_DISTILL_INTERVAL_SECONDS = 120;
 export const DEFAULT_DISTILL_INTERVAL_SECONDS = 10;
 
+export const MIN_OPENAI_ASR_TIMEOUT_SECONDS = 15;
+export const MAX_OPENAI_ASR_TIMEOUT_SECONDS = 300;
+export const DEFAULT_OPENAI_ASR_TIMEOUT_SECONDS = 45;
+
+export const MIN_DISTILL_MAX_FRAMES = 0;
+export const MAX_DISTILL_MAX_FRAMES = 10_000;
+export const DEFAULT_DISTILL_MAX_FRAMES = 0;
+
+export function clampOpenAiAsrTimeoutSeconds(
+  value: unknown,
+  fallback = DEFAULT_OPENAI_ASR_TIMEOUT_SECONDS
+): number {
+  const parsed =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && value.trim()
+        ? Number(value)
+        : Number.NaN;
+  const base =
+    Number.isFinite(parsed) && Number.isFinite(fallback)
+      ? parsed
+      : DEFAULT_OPENAI_ASR_TIMEOUT_SECONDS;
+  return Math.min(
+    MAX_OPENAI_ASR_TIMEOUT_SECONDS,
+    Math.max(MIN_OPENAI_ASR_TIMEOUT_SECONDS, Math.round(base))
+  );
+}
+
+export function isValidOpenAiAsrTimeoutSeconds(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= MIN_OPENAI_ASR_TIMEOUT_SECONDS &&
+    value <= MAX_OPENAI_ASR_TIMEOUT_SECONDS
+  );
+}
+
+export function clampDistillMaxFrames(
+  value: unknown,
+  fallback = DEFAULT_DISTILL_MAX_FRAMES
+): number {
+  const parsed =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && value.trim()
+        ? Number(value)
+        : Number.NaN;
+  const base =
+    Number.isFinite(parsed) && Number.isFinite(fallback) ? parsed : DEFAULT_DISTILL_MAX_FRAMES;
+  return Math.min(MAX_DISTILL_MAX_FRAMES, Math.max(MIN_DISTILL_MAX_FRAMES, Math.round(base)));
+}
+
+export function isValidDistillMaxFrames(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= MIN_DISTILL_MAX_FRAMES &&
+    value <= MAX_DISTILL_MAX_FRAMES
+  );
+}
+
 export function clampDistillIntervalSeconds(
   value: unknown,
   fallback = DEFAULT_DISTILL_INTERVAL_SECONDS
@@ -50,6 +111,8 @@ export interface OpenAiEndpointConfig {
   model: string;
   /** Optional explicit ASR language (e.g. `zh`, `en`). Omit or use `auto` to let the endpoint detect it. */
   language?: string;
+  /** Optional per-request ASR timeout in seconds (15–300, default 45). */
+  requestTimeoutSeconds?: number;
 }
 
 export interface OpenAiEndpointPublic {
@@ -59,6 +122,7 @@ export interface OpenAiEndpointPublic {
   apiKeyPreview: string;
   model: string;
   language?: string;
+  requestTimeoutSeconds?: number;
 }
 
 export interface OpenAiEndpointUpdate {
@@ -69,11 +133,19 @@ export interface OpenAiEndpointUpdate {
   model?: string;
   /** Explicit ASR language (e.g. `zh`, `en`); pass '' to clear and let the endpoint auto-detect. */
   language?: string;
+  /** Per-request ASR timeout in seconds (15–300); pass null to clear and revert to default 45s. */
+  requestTimeoutSeconds?: number | null;
   /** Explicit user consent when changing baseUrl origin without entering a new API key (N01 default false). */
   allowSavedKeyAcrossOrigin?: boolean;
 }
 
+export interface AgentSettings {
+  mutableWindowHours: number;
+  vaultOrganizeEnabled: boolean;
+}
+
 export interface StudyDeskSettings {
+  agent: AgentSettings;
   vaultDir: string | null;
   frameFeedbackEnabled: boolean;
   frameFeedbackMaxMb: FrameFeedbackMaxMb;
@@ -89,6 +161,8 @@ export interface StudyDeskSettings {
     defaultDetectionMode: WebDistillDetectionMode;
     defaultSensitivity: SceneSensitivity;
     defaultIntervalSeconds: number;
+    /** Optional default max frames per distill task (0 = unlimited, relying on visual dedup). */
+    defaultMaxFrames?: number;
     captureAudio: boolean;
     autoStartOnPlay?: boolean;
     autoFinalizeOnLessonSwitch: boolean;
@@ -110,6 +184,7 @@ export interface StudyDeskSettings {
 }
 
 export interface PublicStudyDeskSettings {
+  agent: AgentSettings;
   vaultDir: string | null;
   frameFeedbackEnabled: boolean;
   frameFeedbackMaxMb: FrameFeedbackMaxMb;
@@ -127,6 +202,8 @@ export interface PublicStudyDeskSettings {
     defaultDetectionMode: WebDistillDetectionMode;
     defaultSensitivity: SceneSensitivity;
     defaultIntervalSeconds: number;
+    /** Optional default max frames per distill task (0 = unlimited, relying on visual dedup). */
+    defaultMaxFrames?: number;
     captureAudio: boolean;
     autoStartOnPlay?: boolean;
     autoFinalizeOnLessonSwitch: boolean;
@@ -145,6 +222,7 @@ export interface PublicStudyDeskSettings {
   };
   shortcuts: ShortcutOverrides;
   vaultPath: string;
+  displayVersion?: string;
   /** Path to user-editable YAML config file (default `~/.studydesk/config.yaml`). */
   configPath?: string;
   /** Chromium native `persist:course` partition directory (keeps login cookies safely across upgrades, never plaintext YAML). */
@@ -158,6 +236,7 @@ export interface PublicStudyDeskSettings {
 }
 
 export interface UpdateSettingsInput {
+  agent?: Partial<AgentSettings>;
   vaultDir?: string | null;
   frameFeedbackEnabled?: boolean;
   frameFeedbackMaxMb?: FrameFeedbackMaxMb;
@@ -175,6 +254,7 @@ export interface UpdateSettingsInput {
     defaultDetectionMode?: WebDistillDetectionMode;
     defaultSensitivity?: SceneSensitivity;
     defaultIntervalSeconds?: number;
+    defaultMaxFrames?: number;
     captureAudio?: boolean;
     autoStartOnPlay?: boolean;
     autoFinalizeOnLessonSwitch?: boolean;
@@ -195,6 +275,7 @@ export interface UpdateSettingsInput {
 }
 
 export type SettingsExpectedBase = {
+  agent?: Partial<AgentSettings>;
   vaultDir?: string | null;
   frameFeedbackEnabled?: boolean;
   frameFeedbackMaxMb?: FrameFeedbackMaxMb;
@@ -223,6 +304,7 @@ export interface SettingsSummary {
   defaultDetectionMode: WebDistillDetectionMode;
   defaultSensitivity: SceneSensitivity;
   defaultIntervalSeconds: number;
+  defaultMaxFrames?: number;
   captureAudio: boolean;
   autoStartOnPlay?: boolean;
   autoFinalizeOnLessonSwitch: boolean;
@@ -263,7 +345,10 @@ function publicEndpointBase(endpoint: OpenAiEndpointPublic): Partial<OpenAiEndpo
     enabled: endpoint.enabled,
     baseUrl: endpoint.baseUrl,
     model: endpoint.model,
-    ...(endpoint.language !== undefined ? { language: endpoint.language } : {})
+    ...(endpoint.language !== undefined ? { language: endpoint.language } : {}),
+    ...(endpoint.requestTimeoutSeconds !== undefined
+      ? { requestTimeoutSeconds: endpoint.requestTimeoutSeconds }
+      : {})
   };
 }
 
@@ -272,6 +357,7 @@ export function pickPublicSettingsExpectedBase(
   settings: PublicStudyDeskSettings
 ): SettingsExpectedBase {
   return {
+    agent: { ...settings.agent },
     vaultDir: settings.vaultDir,
     frameFeedbackEnabled: settings.frameFeedbackEnabled,
     frameFeedbackMaxMb: settings.frameFeedbackMaxMb,
@@ -295,6 +381,7 @@ export function pickPublicSettingsExpectedBase(
 
 export function pickSettingsExpectedBase(settings: StudyDeskSettings): SettingsExpectedBase {
   return {
+    agent: { ...settings.agent },
     vaultDir: settings.vaultDir,
     frameFeedbackEnabled: settings.frameFeedbackEnabled,
     frameFeedbackMaxMb: settings.frameFeedbackMaxMb,
@@ -308,6 +395,9 @@ export function pickSettingsExpectedBase(settings: StudyDeskSettings): SettingsE
         model: settings.asr.openai.model,
         ...(settings.asr.openai.language !== undefined
           ? { language: settings.asr.openai.language }
+          : {}),
+        ...(settings.asr.openai.requestTimeoutSeconds !== undefined
+          ? { requestTimeoutSeconds: settings.asr.openai.requestTimeoutSeconds }
           : {})
       }
     },
@@ -316,7 +406,10 @@ export function pickSettingsExpectedBase(settings: StudyDeskSettings): SettingsE
       enabled: settings.llm.enabled,
       baseUrl: settings.llm.baseUrl,
       model: settings.llm.model,
-      ...(settings.llm.language !== undefined ? { language: settings.llm.language } : {})
+      ...(settings.llm.language !== undefined ? { language: settings.llm.language } : {}),
+      ...(settings.llm.requestTimeoutSeconds !== undefined
+        ? { requestTimeoutSeconds: settings.llm.requestTimeoutSeconds }
+        : {})
     },
     embedding: {
       enabled: settings.embedding.enabled,
@@ -325,6 +418,9 @@ export function pickSettingsExpectedBase(settings: StudyDeskSettings): SettingsE
       dimensions: settings.embedding.dimensions,
       ...(settings.embedding.language !== undefined
         ? { language: settings.embedding.language }
+        : {}),
+      ...(settings.embedding.requestTimeoutSeconds !== undefined
+        ? { requestTimeoutSeconds: settings.embedding.requestTimeoutSeconds }
         : {})
     },
     appearance: { ...settings.appearance },
@@ -345,6 +441,7 @@ export interface TestEndpointResult {
 }
 
 export const DEFAULT_STUDYDESK_SETTINGS: StudyDeskSettings = {
+  agent: { mutableWindowHours: 1, vaultOrganizeEnabled: true },
   vaultDir: null,
   frameFeedbackEnabled: false,
   frameFeedbackMaxMb: FRAME_FEEDBACK_DEFAULT_MAX_MB,

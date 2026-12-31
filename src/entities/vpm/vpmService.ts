@@ -322,6 +322,12 @@ export interface VpmServiceOptions {
   ocrProvider?: LocalOcrProvider;
   /** Maps a card's owning taskId to the task's authoritative packId (task-level packs). */
   resolveTaskPackId?: (taskId: string) => string | null | undefined;
+  /** Called after `mark_frame_feedback` records at least one agent mark. */
+  onFrameFeedbackChanged?: (info: {
+    taskIds: string[];
+    cardIds: string[];
+    recorded: number;
+  }) => void;
   /** Stable app payload root for OCR helper probing (defaults to provider's captured cwd). */
   ocrAppRoot?: string;
   /** Electron resourcesPath used for packaged OCR helper probing. */
@@ -340,6 +346,7 @@ export class VpmService {
   private readonly getTask?: VpmServiceOptions['getTask'];
   private readonly ocrProvider: LocalOcrProvider;
   private readonly resolveTaskPackId?: (taskId: string) => string | null | undefined;
+  private readonly onFrameFeedbackChanged?: VpmServiceOptions['onFrameFeedbackChanged'];
 
   constructor(options: VpmServiceOptions) {
     this.store = options.store;
@@ -352,6 +359,7 @@ export class VpmService {
     this.frameFeedback = this.demoNotice ? undefined : options.frameFeedback;
     this.getTask = options.getTask;
     this.resolveTaskPackId = options.resolveTaskPackId;
+    this.onFrameFeedbackChanged = options.onFrameFeedbackChanged;
     this.ocrProvider =
       options.ocrProvider ??
       createLocalOcrProvider({
@@ -921,10 +929,17 @@ export class VpmService {
     };
   }
 
-  listScenes(pack?: unknown): {
+  listScenes(
+    pack?: unknown,
+    pagination?: { offset?: unknown; limit?: unknown }
+  ): {
     pack: string;
     scenes: PackBuild['scenes'];
     note: string;
+    total?: number;
+    offset?: number;
+    limit?: number;
+    next_offset?: number | null;
   } {
     const build = this.resolvePack(pack);
     const values = this.store.readUserFrameValues(build.scenes.map((scene) => scene.card_id));
@@ -944,10 +959,31 @@ export class VpmService {
           : {})
       };
     });
+    const note =
+      'scenes 是采样帧与最近邻覆盖分区，不是语义章节（track/frame_origin 区分手动框选与自动蒸馏）；预览是包内相对路径，请调用 get_frame_at(t=sampled_at, card_id=...) 获取真实图片。同一时刻有多张采样时请按 card_id 分别取回。';
+    const hasPagination =
+      pagination !== undefined &&
+      (pagination.offset !== undefined || pagination.limit !== undefined);
+    if (!hasPagination) {
+      return {
+        pack: build.manifest.pack,
+        scenes,
+        note
+      };
+    }
+    const offset = optionalInteger(pagination.offset, 'offset', 0, 0, 10_000_000);
+    const limit = optionalInteger(pagination.limit, 'limit', 100, 1, 500);
+    const total = scenes.length;
+    const slice = scenes.slice(offset, offset + limit);
+    const next_offset = offset + slice.length < total ? offset + slice.length : null;
     return {
       pack: build.manifest.pack,
-      scenes,
-      note: 'scenes 是采样帧与最近邻覆盖分区，不是语义章节（track/frame_origin 区分手动框选与自动蒸馏）；预览是包内相对路径，请调用 get_frame_at(t=sampled_at, card_id=...) 获取真实图片。同一时刻有多张采样时请按 card_id 分别取回。'
+      scenes: slice,
+      total,
+      offset,
+      limit,
+      next_offset,
+      note
     };
   }
 
@@ -2336,6 +2372,8 @@ ${imageBlocks || '<p class="muted">没有被证据或问题引用的图片。</p
     const packId = build.manifest.pack;
     const visualCards = build.cards.filter(isVisualCard);
     const results: Array<Record<string, unknown>> = [];
+    const changedCardIds: string[] = [];
+    const changedTaskIds = new Set<string>();
     let recorded = 0;
     let preservedHuman = 0;
     let notFound = 0;
@@ -2442,6 +2480,10 @@ ${imageBlocks || '<p class="muted">没有被证据或问题引用的图片。</p
       });
       if (outcome === 'recorded') {
         recorded += 1;
+        changedCardIds.push(card.id);
+        if (typeof card.taskId === 'string' && card.taskId.trim()) {
+          changedTaskIds.add(card.taskId.trim());
+        }
         results.push({
           index,
           card_id: card.id,
@@ -2461,6 +2503,17 @@ ${imageBlocks || '<p class="muted">没有被证据或问题引用的图片。</p
         });
       } else {
         markSkipped(index, card.id, '样本不可采集（归档、纯音频、图片缺失或读取失败）');
+      }
+    }
+    if (recorded > 0) {
+      try {
+        this.onFrameFeedbackChanged?.({
+          taskIds: Array.from(changedTaskIds),
+          cardIds: changedCardIds,
+          recorded
+        });
+      } catch {
+        // Notification listeners must never break MCP mark_frame_feedback responses.
       }
     }
     return {
@@ -2483,7 +2536,12 @@ ${imageBlocks || '<p class="muted">没有被证据或问题引用的图片。</p
       case 'get_manifest':
         return this.getManifest(params.pack);
       case 'list_scenes':
-        return this.listScenes(params.pack);
+        return this.listScenes(
+          params.pack,
+          params.offset !== undefined || params.limit !== undefined
+            ? { offset: params.offset, limit: params.limit }
+            : undefined
+        );
       case 'get_transcript':
         return this.getTranscript(params);
       case 'get_frame_at': {

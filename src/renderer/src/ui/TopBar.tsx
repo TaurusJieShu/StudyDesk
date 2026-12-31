@@ -86,11 +86,15 @@ export function TopBar({
   const activeDesc = CORE_MODULES.find((item) => item.id === activeModule);
   const shortcuts = useMemo(() => desktopShortcutLabels(), []);
 
+  const douyinTitleUnverified =
+    playback?.media?.platform === 'douyin' &&
+    Boolean(playback?.media?.videoId) &&
+    playback?.media?.titleVerified === false;
+  const resolvedCourseTitle = douyinTitleUnverified
+    ? null
+    : playback?.mediaTitle || playback?.media?.title || course?.title;
   const cleanCourseTitle = hasCourse
-    ? formatLessonLabel(
-        playback?.mediaTitle || playback?.media?.title || course?.title,
-        course?.url ?? ''
-      )
+    ? formatLessonLabel(resolvedCourseTitle, course?.url ?? '')
     : '未打开媒体页';
   const totalCards = state?.cardCount ?? 0;
   const showSplitCounts =
@@ -114,10 +118,16 @@ export function TopBar({
         captureAudio: summary?.captureAudio ?? true,
         asrMode: summary?.asrMode ?? 'realtime',
         url: course?.url ?? '',
-        title: playback?.mediaTitle || playback?.media?.title || course?.title || '媒体页自动蒸馏',
+        title:
+          (douyinTitleUnverified
+            ? undefined
+            : playback?.mediaTitle || playback?.media?.title || course?.title) ||
+          '媒体页自动蒸馏',
         mediaKey: playback?.mediaKey ?? playback?.media?.mediaKey ?? undefined,
         videoId: playback?.videoId ?? playback?.media?.videoId ?? undefined,
-        mediaTitle: playback?.mediaTitle ?? playback?.media?.title ?? undefined,
+        mediaTitle: douyinTitleUnverified
+          ? undefined
+          : (playback?.mediaTitle ?? playback?.media?.title ?? undefined),
         mediaAuthor: playback?.mediaAuthor ?? playback?.media?.author ?? undefined,
         singleVideoUrl: playback?.singleVideoUrl ?? playback?.media?.singleVideoUrl ?? undefined,
         durationSeconds: playback?.duration ?? undefined,
@@ -175,7 +185,7 @@ export function TopBar({
           <>
             <span
               className={`course-title${hasCourse ? '' : ' is-empty'}`}
-              title={course?.title || course?.url || ''}
+              title={douyinTitleUnverified ? course?.url || '' : course?.title || course?.url || ''}
             >
               {cleanCourseTitle}
             </span>

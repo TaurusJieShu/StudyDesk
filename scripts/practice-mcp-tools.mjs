@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { URLSearchParams } from 'node:url';
+import { classifyMcpTransportError } from './mcp-transport-error.mjs';
 
 const API_PREFIX = '/api/practice/v3';
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -1734,6 +1735,14 @@ function textResult(data) {
 }
 
 function errorResult(error) {
+  const transport = classifyMcpTransportError(error);
+  if (transport) {
+    return {
+      isError: true,
+      content: [{ type: 'text', text: JSON.stringify(transport, null, 2) }],
+      structuredContent: transport
+    };
+  }
   const payload =
     error && typeof error === 'object' && 'payload' in error ? asPlainObject(error.payload) : null;
   const nested = payload && isPlainObject(payload.error) ? asPlainObject(payload.error) : null;

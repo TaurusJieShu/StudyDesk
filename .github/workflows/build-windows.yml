@@ -7,6 +7,10 @@ on:
         description: GitHub Release tag to build and upload artifacts to
         required: true
         type: string
+      build_number:
+        description: Optional unified public build number (defaults to 1 to match macOS public snapshot)
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -18,12 +22,39 @@ jobs:
     env:
       STUDYDESK_REQUIRE_HELPERS: '1'
       STUDYDESK_REQUIRE_INSTALLER: '1'
+      STUDYDESK_BUILD_CHANNEL: 'public'
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
           ref: ${{ inputs.release_tag }}
+
+      - name: Resolve public build fingerprint
+        shell: pwsh
+        env:
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $treeSha = (git rev-parse --short=8 'HEAD^{tree}').Trim().ToLowerInvariant()
+          if ($treeSha -notmatch '^[0-9a-f]{8}$') {
+            throw "Failed to resolve 8-hex HEAD^{tree} digest: $treeSha"
+          }
+          $rawBuildNum = if ($null -ne $env:INPUT_BUILD_NUMBER) { $env:INPUT_BUILD_NUMBER.Trim() } else { '' }
+          $buildNumber = '1'
+          if ($rawBuildNum -ne '') {
+            if ($rawBuildNum -notmatch '^\d+$') {
+              throw "build_number must be a positive integer: $rawBuildNum"
+            }
+            $parsedNum = [int64]$rawBuildNum
+            if ($parsedNum -lt 1 -or $parsedNum -gt 2147483647) {
+              throw "build_number out of range: $rawBuildNum"
+            }
+            $buildNumber = "$parsedNum"
+          }
+          "STUDYDESK_BUILD_COMMIT=$treeSha" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "STUDYDESK_BUILD_NUMBER=$buildNumber" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Public build fingerprint: commit=$treeSha buildNumber=$buildNumber"
 
       - name: Setup Node 24
         uses: actions/setup-node@v4

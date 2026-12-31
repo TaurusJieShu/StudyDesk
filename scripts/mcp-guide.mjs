@@ -9,7 +9,7 @@ import {
 export const STUDYDESK_MCP_PROFILE = 'studydesk-captured-v1';
 export const STUDYDESK_GUIDE_URI = 'studydesk://guide';
 export const VIDEO_NOTES_URI = 'studydesk://skills/video-notes/';
-export const STUDYDESK_SERVER_VERSION = '0.7.10';
+export const STUDYDESK_SERVER_VERSION = '0.7.11';
 
 export const STUDYDESK_TOOL_NAMES = Object.freeze([
   'read_session_material',
@@ -95,9 +95,10 @@ function toolAnnotations(readOnlyHint, idempotentHint, destructiveHint, openWorl
  * - update_issue appends a history entry per call, and export_material_pack /
  *   export_review_bundle mint a fresh version/export, so they are not idempotent.
  * - export_review_bundle can replace an existing file when save_path is given.
- * - All tools stay on the local receiver except start_video_distill and
- *   retry_task, which can reach a public video URL or user-configured remote
- *   ASR and therefore declare openWorldHint=true.
+ * - All tools stay on the local receiver except start_video_distill,
+ *   retry_task, and control_video_distill (whose stop/finish_preparation can
+ *   invoke a user-configured remote ASR when pending audio remains), which
+ *   therefore declare openWorldHint=true.
  */
 export const TOOL_ANNOTATIONS = Object.freeze({
   read_session_material: toolAnnotations(true, true, false),
@@ -160,7 +161,7 @@ const KB_DEFAULT_NOTE =
 
 export const STUDYDESK_GUIDE_HINTS = Object.freeze([
   'Discover tools from the live tools/list schema (names, descriptions, inputSchema, annotations); never hardcode the tool count or assume a fixed catalog.',
-  'Start a single-video distillation with get_app_status → start_video_distill({url}|{desk_item_id}) → poll get_task → retry_task(mode:"asr") once when pending audio remains → read all material → write_note → read_note → mark_task_distilled. Never substitute prepare_video or batch tasks.',
+  'Start a single-video distillation with get_app_status(include_player?) → start_video_distill({url}|{desk_item_id}, optional mode:"download_url"|"auto_capture"|"local_video", pre_sample:true, max_frames:0) → inspect preview via get_task(include_preview:true) and call control_video_distill(action:"continue_capture", strategy) when pre-sampled → poll get_task → retry_task(mode:"asr") once when pending audio remains (including local_video offline ASR) → read all material (list_scenes supports offset/limit) → optionally grab missed frames via control_study_player(capture_frame, append_to_task_id?) → write_note → read_note → mark_task_distilled. Use remove_task / manage_vault strictly within user-configured policy guardrails. Never substitute prepare_video or batch tasks.',
   'Paginate get_transcript from offset=0 (limit=200) until next_offset=null; pass cursor/transcript_version back on every page and restart at offset=0 when stale_cursor=true.',
   'Inspect images directly first: call get_frame_at/get_frames/get_frame_region and view the returned native image content. OCR is advisory-only and may return configured:false.',
   'While inspecting frames for distillation, call mark_frame_feedback (pack + items[{card_id|scene_index|t, verdict:"unnecessary"|"useful", reason?, duplicate_of?}]) to batch-label redundant or useful frames into the local training sample store; get_frame_feedback(pack) reads back existing labels. Both tools are hidden from tools/list unless frameFeedbackEnabled is on; they never delete original frames and never override human labels.',
@@ -321,12 +322,12 @@ StudyDesk is a local-first captured-material provider (sampled frames + captured
 - Call \`tools/list\` and read each tool's \`description\`, \`inputSchema\`, and \`ToolAnnotations\` before use.
 - The catalog may grow; the current count (${toolCount}) is informational only. Never hardcode the count or assume a tool exists just because a guide mentions it.
 - \`mark_frame_feedback\` and \`get_frame_feedback\` are present only while \`frameFeedbackEnabled\` is on: tools/list exposes ${STUDYDESK_CORE_TOOL_NAMES.length} core tools by default and ${STUDYDESK_TOOL_NAMES.length} when the local sample store is enabled. If a cached client calls either while disabled, it receives \`enabled:false\` plus an actionable hint and no sample-store writes.
-- The six Issue #23 tools (\`get_app_status\`, \`start_video_distill\`, \`get_task\`, \`retry_task\`, \`cancel_task\`, \`read_note\`) are always part of the core surface. Only \`start_video_distill\` and \`retry_task\` can leave the local machine (public video download / configured remote ASR) and carry \`openWorldHint: true\`; the rest are local-only.
+- The ten single-video, player-control, and management tools (\`get_app_status\`, \`start_video_distill\`, \`get_task\`, \`retry_task\`, \`cancel_task\`, \`read_note\`, \`control_video_distill\`, \`control_study_player\`, \`remove_task\`, \`manage_vault\`) are always part of the core surface. \`start_video_distill\`, \`retry_task\`, \`control_video_distill\` (\`stop\` / \`finish_preparation\` / \`continue_capture\` when remote ASR is configured and pending audio chunks exist), and \`control_study_player\` (\`open\` navigates to http(s) URLs) carry \`openWorldHint: true\`; \`remove_task\` carries \`destructiveHint: true\`; the rest are local-only.
 - Do not call tools that are not offered: ${notOfferedList}.
 
 ## 2. Captured-material evidence workflow
 1. \`list_packs\` returns directory summaries only; call \`get_manifest(pack)\` for coverage, limitations, provenance, \`exact_image_groups\` (same-byte duplicate card_ids), and the lesson's \`foreground_note\` when present.
-2. \`list_scenes\` lists sampled-frame spans, not semantic chapters or a complete knowledge-point list. \`user_frame_value\` is the user's main-store mark; when the local sample store is enabled, read-only \`frame_value\`/\`label_kind\` may coexist with it and must not be treated as overwriting it.
+2. \`list_scenes\` lists sampled-frame spans, not semantic chapters or a complete knowledge-point list (supports optional \`offset\`/\`limit\` pagination preserving global \`index\`). \`user_frame_value\` is the user's main-store mark; when the local sample store is enabled, read-only \`frame_value\`/\`label_kind\` may coexist with it and must not be treated as overwriting it.
 3. Paginate \`get_transcript\` from \`offset=0\` with \`limit=200\` until \`next_offset=null\`. Pass the returned \`cursor\` (or \`transcript_version\`) back on every page; when \`stale_cursor=true\`, restart from \`offset=0\`. \`segment_refs[].index\` is the global 0-based index; \`segment_id\` is the stable content-addressed identifier.
 4. Inspect images directly first: call \`get_frame_at\`, \`get_frames\`, or \`get_frame_region\` and actually view the returned native image content. OCR is advisory-only: \`ocr_frame\` may return \`configured:false\`, and empty OCR never proves that a frame has no content.
 5. While inspecting frames for distillation, you can batch-label redundant or useful frames with \`mark_frame_feedback\` (\`pack\` plus \`items[{card_id|scene_index|t, verdict:"unnecessary"|"useful", reason?, duplicate_of?}]\`, max 200 per call) and read them back with \`get_frame_feedback(pack)\`: they are exposed in \`tools/list\` only when \`frameFeedbackEnabled\` is on, only touch the local opt-in sample store (never in demo mode), never delete original frames, and never override human labels. \`duplicate_of\` is recorded as-is without pHash/Δ clustering.
@@ -338,6 +339,7 @@ If your client exposes only frame metadata and you can run commands on the Study
 - Load the StudyDesk edition of video-notes at \`${VIDEO_NOTES_URI}SKILL.md\` using resources/read. Read its linked references through the same resource prefix.
 - Organize the material for learning in one Markdown note. Use headings, figures, examples, formulas, tables and timestamps as the lesson calls for. Keep evidence IDs and process records in the pack. Explain consequential gaps or uncertainty in the note itself.
 - For a queued lesson, use \`write_note\` with its \`taskId\` and \`packId\`, omit \`kind\`, and call \`mark_task_distilled\` with the same IDs after a successful write. The app verifies the saved note belongs to the task.
+- Multi-part videos (N:1 vs 1:1): keep one note per part when each part is a separate lesson (e.g., an 80-part course). When multiple parts belong to a single lesson (e.g., P1 theory + P2 code + P3 QA), read every part's pack, organize sections under \`## P1 …\` / \`## P2 …\` / \`## P3 …\`, keep each \`studydesk-card:<id>\` reference, qualify text anchors with \`P<N>\` (or place them under the matching \`## P<N>\` heading), then pass \`additional_sources: [{ task_id, pack_id }, ...]\` to both \`write_note\` and \`mark_task_distilled\` (which writes \`distill_task_ids\`, \`distill_pack_ids\`, and \`distill_source_urls\` while preserving primary scalar fields).
 - An identical task write returns the existing note. On conflict, review the saved note at the returned path.
 
 ## 4. Idempotent retries and conflict recovery

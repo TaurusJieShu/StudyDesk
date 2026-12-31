@@ -126,14 +126,23 @@ export function collectBoundOtherDeskNotePaths(
   currentCourseUrl: string
 ): Set<string> {
   const canonical = canonicalizeLessonUrl(currentCourseUrl);
+  const currentRelPaths = new Set<string>();
   const bound = new Set<string>();
   if (!snapshot) return bound;
   for (const item of snapshot.items) {
     if (item.kind === 'todo' || item.hidden) continue;
     const relPath = deskNotePath(item);
     if (!relPath) continue;
-    if (canonical && lessonKeysForDeskItem(item).has(canonical)) continue;
+    if (canonical && lessonKeysForDeskItem(item).has(canonical)) {
+      currentRelPaths.add(relPath);
+      continue;
+    }
     bound.add(relPath);
+  }
+  // Shared N:1 notes bound to the current lesson must never be treated as
+  // belonging solely to another part just because sibling parts reference the same file.
+  for (const relPath of currentRelPaths) {
+    bound.delete(relPath);
   }
   return bound;
 }
@@ -141,32 +150,64 @@ export function collectBoundOtherDeskNotePaths(
 function urlPartNumber(url: string): number | null {
   try {
     const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    const isBilibili = host === 'bilibili.com' || host.endsWith('.bilibili.com');
     const raw = parsed.searchParams.get('p');
-    if (!raw || !/^\d+$/.test(raw)) return null;
-    const num = Number(raw);
-    return Number.isFinite(num) && num >= 1 ? num : null;
+    if (raw) {
+      if (!/^[1-9]\d*$/.test(raw)) return null;
+      const num = Number(raw);
+      return Number.isFinite(num) && num >= 1 ? num : null;
+    }
+    if (isBilibili && /^\/video\/BV[0-9A-Za-z]{10}(?:\/|$)/i.test(parsed.pathname)) {
+      return 1;
+    }
+    return null;
   } catch {
     return null;
   }
 }
 
-function noteExplicitPartNumber(note: Pick<NoteSummary, 'lesson' | 'relPath'>): number | null {
+function noteExplicitPartNumbers(note: Pick<NoteSummary, 'lesson' | 'relPath'>): number[] | null {
   const text = `${note.lesson} ${note.relPath}`;
-  const match = /(?:^|[\s/_\-(（])(?:[pP]\s*(\d+)|第\s*(\d+)\s*[讲节集话课])/u.exec(text);
-  const raw = match?.[1] ?? match?.[2];
+  const rangeMatch =
+    /(?:^|[\s/_\-(（])P\s*(\d+)\s*[-–—~～]\s*(?:P\s*)?(\d+)(?=$|[\s/_\-)）·•,，、])/iu.exec(text);
+  if (rangeMatch?.[1] && rangeMatch[2]) {
+    const start = Number(rangeMatch[1]);
+    const end = Number(rangeMatch[2]);
+    if (Number.isFinite(start) && Number.isFinite(end) && start >= 1 && end >= start && end - start <= 200) {
+      const parts: number[] = [];
+      for (let p = start; p <= end; p += 1) parts.push(p);
+      return parts;
+    }
+  }
+  const listMatch =
+    /(?:^|[\s/_\-(（])((?:P\s*\d+\s*[/、+&,]\s*)+P\s*\d+)(?=$|[\s/_\-)）·•])/iu.exec(text);
+  if (listMatch?.[1]) {
+    const nums = [...listMatch[1].matchAll(/P\s*(\d+)/giu)]
+      .map((m) => Number(m[1]))
+      .filter((n) => Number.isFinite(n) && n >= 1);
+    if (nums.length >= 2) return [...new Set(nums)];
+  }
+  const singleMatch = /(?:^|[\s/_\-(（])(?:[pP]\s*(\d+)|第\s*(\d+)\s*[讲节集话课])/u.exec(text);
+  const raw = singleMatch?.[1] ?? singleMatch?.[2];
   if (!raw) return null;
   const num = Number(raw);
-  return Number.isFinite(num) && num >= 1 ? num : null;
+  return Number.isFinite(num) && num >= 1 ? [num] : null;
 }
 
 function hasConflictingPart(
-  note: Pick<NoteSummary, 'lesson' | 'relPath'>,
+  note: Pick<NoteSummary, 'lesson' | 'relPath' | 'distillSourceUrls'>,
   currentCourseUrl: string
 ): boolean {
+  const canonicalCurrent = canonicalizeLessonUrl(currentCourseUrl);
+  if (canonicalCurrent && Array.isArray(note.distillSourceUrls) && note.distillSourceUrls.length > 0) {
+    const boundUrls = note.distillSourceUrls.map((url) => canonicalizeLessonUrl(url));
+    if (boundUrls.includes(canonicalCurrent)) return false;
+  }
   const urlPart = urlPartNumber(currentCourseUrl);
   if (urlPart === null) return false;
-  const notePart = noteExplicitPartNumber(note);
-  return notePart !== null && notePart !== urlPart;
+  const noteParts = noteExplicitPartNumbers(note);
+  return noteParts !== null && !noteParts.includes(urlPart);
 }
 
 export interface ScoreNoteOptions {
@@ -359,6 +400,256 @@ export function buildSeekTarget(seconds: number, currentCourseUrl: string): Card
   return {
     seconds: safe,
     ...(currentCourseUrl ? { courseUrl: currentCourseUrl } : {})
+  };
+}
+
+const FM_RE = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)^---[ \t]*(?:\r?\n|$)/m;
+
+function unquoteYamlItem(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      return String(JSON.parse(trimmed));
+    } catch {
+      return trimmed.slice(1, -1);
+    }
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replace(/''/g, "'");
+  }
+  return trimmed;
+}
+
+function stripYamlCommentForUrl(raw: string): string {
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (quote === '"') {
+      if (ch === '\\') i += 1;
+      else if (ch === '"') quote = null;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") {
+        if (raw[i + 1] === "'") i += 1;
+        else quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '#' && (i === 0 || /\s/.test(raw[i - 1]!))) {
+      return raw.slice(0, i).trim();
+    }
+  }
+  return raw.trim();
+}
+
+/** Browser-safe parser for `distill_source_urls` in a finished note's YAML frontmatter. */
+export function parseFrontmatterSourceUrls(markdown: string): string[] {
+  const match = FM_RE.exec(markdown);
+  if (match?.index !== 0) return [];
+  const lines = (match[1] ?? '').split(/\r?\n/);
+  const urls: string[] = [];
+  const seen = new Set<string>();
+  const push = (value: string): void => {
+    const cleaned = value.trim();
+    if (!cleaned || seen.has(cleaned)) return;
+    seen.add(cleaned);
+    urls.push(cleaned);
+  };
+  for (let i = 0; i < lines.length; i += 1) {
+    const field = /^distill_source_urls\s*:\s*(.*)$/.exec(lines[i] ?? '');
+    if (!field) continue;
+    const inline = stripYamlCommentForUrl(field[1] ?? '');
+    if (inline.startsWith('[') && inline.endsWith(']')) {
+      const inner = inline.slice(1, -1).trim();
+      if (!inner) return urls;
+      let start = 0;
+      let quote: "'" | '"' | null = null;
+      for (let k = 0; k < inner.length; k += 1) {
+        const ch = inner[k]!;
+        if (quote === '"') {
+          if (ch === '\\') k += 1;
+          else if (ch === '"') quote = null;
+          continue;
+        }
+        if (quote === "'") {
+          if (ch === "'") {
+            if (inner[k + 1] === "'") k += 1;
+            else quote = null;
+          }
+          continue;
+        }
+        if (ch === '"' || ch === "'") quote = ch;
+        else if (ch === ',') {
+          push(unquoteYamlItem(inner.slice(start, k)));
+          start = k + 1;
+        }
+      }
+      if (quote === null) push(unquoteYamlItem(inner.slice(start)));
+      return urls;
+    }
+    if (!inline) {
+      let indent: string | null = null;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const next = lines[j] ?? '';
+        if (!next.trim() || /^[ \t]*#/.test(next)) continue;
+        const item = /^([ \t]+)-[ \t]+(.*)$/.exec(next);
+        if (!item) break;
+        if (indent === null) indent = item[1]!;
+        if (item[1] !== indent) break;
+        push(unquoteYamlItem(stripYamlCommentForUrl(item[2] ?? '')));
+      }
+      return urls;
+    }
+  }
+  return urls;
+}
+
+function bilibiliBvidAndPart(rawUrl: string): { bvid: string; part: number; canonicalUrl: string } | null {
+  const canonicalUrl = canonicalizeLessonUrl(rawUrl);
+  if (!canonicalUrl) return null;
+  try {
+    const parsed = new URL(canonicalUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'bilibili.com' && !host.endsWith('.bilibili.com')) return null;
+    const match = /^\/video\/(BV[0-9A-Za-z]{10})(?:\/|$)/.exec(parsed.pathname);
+    if (!match?.[1]) return null;
+    const rawPart = parsed.searchParams.get('p');
+    if (rawPart !== null && !/^[1-9]\d*$/.test(rawPart)) return null;
+    const part = rawPart ? Number(rawPart) : 1;
+    if (!Number.isSafeInteger(part) || part < 1) return null;
+    return { bvid: match[1], part, canonicalUrl };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Builds a `partNumber -> canonicalUrl` map from `distill_source_urls` (plus
+ * `currentCourseUrl` as a same-BV fallback). Returns an empty map when no
+ * multi-part URLs are declared so ordinary single-P notes behave identically.
+ */
+export function buildPartUrlMap(
+  sourceUrls: ReadonlyArray<string>,
+  currentCourseUrl?: string
+): Map<number, string> {
+  const map = new Map<number, string>();
+  if (sourceUrls.length === 0) return map;
+  let primaryBvid: string | null = null;
+  for (const raw of sourceUrls) {
+    const info = bilibiliBvidAndPart(raw);
+    if (!info) continue;
+    if (primaryBvid === null) primaryBvid = info.bvid;
+    if (info.bvid !== primaryBvid) continue;
+    if (!map.has(info.part)) map.set(info.part, info.canonicalUrl);
+  }
+  if (currentCourseUrl && primaryBvid) {
+    const current = bilibiliBvidAndPart(currentCourseUrl);
+    if (current && current.bvid === primaryBvid && !map.has(current.part)) {
+      map.set(current.part, current.canonicalUrl);
+    }
+  }
+  return map;
+}
+
+/**
+ * Extracts a single explicit part number from a Markdown heading (e.g.
+ * `## P2 代码实现`, `### P3 QA 答疑`, `## 第二部分（P2）`). Returns `null`
+ * for overview headings that cover a range or list (`## P1-P3 总览`).
+ */
+export function extractHeadingPartNumber(headingText: string): number | null {
+  const text = headingText.trim();
+  if (!text) return null;
+  if (
+    /(?:^|[\s/_\-(（【])P\s*\d+\s*[-–—~～/、+&]\s*(?:P\s*)?\d+(?=$|[\s/_\-)）】·•,，、])/iu.test(
+      text
+    )
+  ) {
+    return null;
+  }
+  const found = new Set<number>();
+  const patterns = [
+    /(?:^|[\s([（【\-–—:：_·•])P\s*([1-9]\d*)(?=$|[\s)\]）】\-–—:：_·•、，,。])/giu,
+    /分\s*P\s*([1-9]\d*)/giu,
+    /第\s*([1-9]\d*)\s*P/giu
+  ];
+  for (const pattern of patterns) {
+    for (const match of text.matchAll(pattern)) {
+      const num = Number(match[1]);
+      if (Number.isSafeInteger(num) && num >= 1) found.add(num);
+    }
+  }
+  if (found.size !== 1) return null;
+  return [...found][0]!;
+}
+
+function parseStrictSeconds(token: string): number | null {
+  const cleaned = token.trim();
+  if (!/^\d+:\d{2}(?::\d{2})?$/.test(cleaned)) return null;
+  const parts = cleaned.split(':').map((part) => Number(part));
+  if (parts.some((value) => !Number.isFinite(value) || value < 0)) return null;
+  if (parts.length === 2) {
+    if ((parts[1] ?? 0) >= 60) return null;
+    return (parts[0] ?? 0) * 60 + (parts[1] ?? 0);
+  }
+  if (parts.length === 3) {
+    if ((parts[1] ?? 0) >= 60 || (parts[2] ?? 0) >= 60) return null;
+    return (parts[0] ?? 0) * 3600 + (parts[1] ?? 0) * 60 + (parts[2] ?? 0);
+  }
+  return null;
+}
+
+/**
+ * Resolves a text time anchor (explicit `[P2 04:15]` / `P2 04:15` / `P2 t=04:15`
+ * or plain `[04:15]` / `t=04:15` inside a `## P<N>` section) to exact seconds
+ * and target URL. Falls back to `currentCourseUrl` for single-P notes.
+ */
+export function resolveCrossPartAnchor(input: {
+  token: string;
+  currentCourseUrl?: string;
+  partUrlMap?: ReadonlyMap<number, string>;
+  sectionPartNumber?: number | null;
+}): { seconds: number; partNumber: number | null; courseUrl?: string } | null {
+  const token = input.token.trim();
+  const hasMultiPartMap = Boolean(input.partUrlMap && input.partUrlMap.size >= 2);
+  const explicitMatch = /^\[?\s*[pP]\s*([1-9]\d*)\s+(?:t=)?(\d+:\d{2}(?::\d{2})?)\s*\]?$/.exec(
+    token
+  );
+  if (explicitMatch?.[1] && explicitMatch[2]) {
+    if (!hasMultiPartMap) return null;
+    const partNumber = Number(explicitMatch[1]);
+    const seconds = parseStrictSeconds(explicitMatch[2]);
+    if (seconds === null || !Number.isSafeInteger(partNumber) || partNumber < 1) return null;
+    const mapped = input.partUrlMap!.get(partNumber);
+    if (!mapped) return null;
+    return {
+      seconds,
+      partNumber,
+      courseUrl: mapped
+    };
+  }
+  const plainMatch = /^(?:\[(?:t=)?(\d+:\d{2}(?::\d{2})?)\]|t=(\d+:\d{2}(?::\d{2})?))$/i.exec(
+    token
+  );
+  const rawTime = plainMatch?.[1] ?? plainMatch?.[2];
+  if (!rawTime) return null;
+  const seconds = parseStrictSeconds(rawTime);
+  if (seconds === null) return null;
+  const sectionPart =
+    hasMultiPartMap && typeof input.sectionPartNumber === 'number' && input.sectionPartNumber >= 1
+      ? input.sectionPartNumber
+      : null;
+  const mapped = sectionPart !== null ? input.partUrlMap!.get(sectionPart) : undefined;
+  if (sectionPart !== null && !mapped) return null;
+  const courseUrl = mapped ?? input.currentCourseUrl;
+  return {
+    seconds,
+    partNumber: mapped ? sectionPart : null,
+    ...(courseUrl ? { courseUrl } : {})
   };
 }
 

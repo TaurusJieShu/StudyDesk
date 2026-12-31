@@ -5,9 +5,13 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { dayKey } from '../entities/card/time';
 import { defaultDraftsDir } from '../plugins/video-distill/aiDraft';
-import { verifyVaultCompletionForTask } from '../plugins/video-distill/vaultPublishJournal';
+import {
+  verifySharedBatchCompletion,
+  verifyVaultCompletionForTask
+} from '../plugins/video-distill/vaultPublishJournal';
 import { NotesVault } from '../entities/notes/notesVault';
 import { createNotesApi, parseNoteWriteRequest } from '../entities/notes/notesApi';
+import { parseAdditionalSourcesFromRecord } from '../entities/notes/distillNote';
 import { exportMaterialPack } from '../entities/store/exportPack';
 import { StudyStore } from '../entities/store/studyStore';
 import { KbStore } from '../core/kbStore';
@@ -16,7 +20,11 @@ import { nodeImageProcessor } from '../entities/vpm/nodeImageProcessor';
 import type { PackManifest } from '../entities/vpm/types';
 import { VpmService } from '../entities/vpm/vpmService';
 import { VpmStore } from '../entities/vpm/vpmStore';
-import type { DistillTask, DistillTaskStatus } from '../shared/tasks';
+import {
+  appendPartialAsrDistilledCoverageNote,
+  type DistillTask,
+  type DistillTaskStatus
+} from '../shared/tasks';
 
 const MAX_BODY = 4 * 1024 * 1024;
 const MAX_NOTE_BODY = 2 * 1024 * 1024;
@@ -251,8 +259,10 @@ export async function startVpmDemoServer(options: {
   function patchDemoTask(
     target: DistillTask,
     body: Record<string, unknown>
-  ): { ok: true; task: DistillTask; warnings?: string[] } | { ok: false; error: string } {
+  ): { ok: true; task: DistillTask; warnings?: string[] } | { ok: false; error: string; hint?: string } {
     if (body.status !== 'distilled') return applyTaskPatch(target, body);
+    const allowPartialAsr =
+      body.allow_partial_asr === true || body.allowPartialAsr === true;
     const verification = verifyVaultCompletionForTask({
       vault: notesVault,
       draftsDir: defaultDraftsDir(storeRoot),
@@ -260,9 +270,16 @@ export async function startVpmDemoServer(options: {
       expectedPackId: body.expectedPackId,
       ...(typeof (body.notePath ?? body.note_path) === 'string'
         ? { notePath: String(body.notePath ?? body.note_path) }
-        : {})
+        : {}),
+      allowPartialAsr
     });
-    if (verification.error) return { ok: false as const, error: verification.error };
+    if (verification.error) {
+      return {
+        ok: false as const,
+        error: verification.error,
+        ...(verification.hint ? { hint: verification.hint } : {})
+      };
+    }
     if (target.status === 'distilled') {
       return {
         ok: true as const,
@@ -273,7 +290,13 @@ export async function startVpmDemoServer(options: {
     const patched = applyTaskPatch(target, {
       status: 'distilled',
       progress: 100,
-      progressLabel: body.progressLabel ?? '已蒸馏并写回成品笔记'
+      progressLabel: body.progressLabel ?? '已蒸馏并写回成品笔记',
+      ...(verification.partialAsrRescued
+        ? {
+            error: null,
+            coverageNote: appendPartialAsrDistilledCoverageNote(target.coverageNote)
+          }
+        : {})
     });
     if (!patched.ok) return patched;
     return {
@@ -628,6 +651,110 @@ export async function startVpmDemoServer(options: {
               const body = await readJsonObject(req, 1024 * 1024);
               if (!body) {
                 sendJson(res, 400, { ok: false, error: 'invalid json' });
+                return;
+              }
+              const parsedAdditional = parseAdditionalSourcesFromRecord(
+                body,
+                taskId,
+                body.expectedPackId as string | null | undefined
+              );
+              if (!parsedAdditional.ok) {
+                sendJson(res, 400, { ok: false, error: parsedAdditional.error });
+                return;
+              }
+              const additionalSources = parsedAdditional.sources ?? [];
+              if (body.status === 'distilled' && additionalSources.length > 0) {
+                const targets = [
+                  { taskId, expectedPackId: body.expectedPackId },
+                  ...additionalSources.map((src) => ({
+                    taskId: src.taskId,
+                    expectedPackId: src.packId
+                  }))
+                ];
+                const batchTargets: Array<{ task: DistillTask; expectedPackId: unknown }> = [];
+                const indexById = new Map<string, number>();
+                for (const target of targets) {
+                  const memberIndex = tasks.findIndex((task) => task.id === target.taskId);
+                  if (memberIndex < 0) {
+                    sendJson(res, 404, { ok: false, error: `任务不存在：${target.taskId}` });
+                    return;
+                  }
+                  indexById.set(target.taskId, memberIndex);
+                  batchTargets.push({ task: tasks[memberIndex]!, expectedPackId: target.expectedPackId });
+                }
+                const allowPartialAsr =
+                  body.allow_partial_asr === true || body.allowPartialAsr === true;
+                const verifiedBatch = verifySharedBatchCompletion({
+                  vault: notesVault,
+                  draftsDir: defaultDraftsDir(storeRoot),
+                  targets: batchTargets,
+                  ...(typeof (body.notePath ?? body.note_path) === 'string'
+                    ? { notePath: String(body.notePath ?? body.note_path) }
+                    : {}),
+                  allowPartialAsr
+                });
+                if (!verifiedBatch.ok) {
+                  sendJson(res, 409, {
+                    ok: false,
+                    error: verifiedBatch.error,
+                    ...(verifiedBatch.hint ? { hint: verifiedBatch.hint } : {})
+                  });
+                  return;
+                }
+                const staged: Array<{ index: number; nextTask: DistillTask; alreadyDistilled: boolean; relPath: string; warnings: string[] }> = [];
+                for (const plan of verifiedBatch.plans) {
+                  const alreadyDistilled = plan.task.status === 'distilled';
+                  let nextTask = plan.task;
+                  if (!alreadyDistilled) {
+                    const patchedMember = applyTaskPatch(plan.task, {
+                      status: 'distilled',
+                      progress: 100,
+                      progressLabel: body.progressLabel ?? '已蒸馏并写回成品笔记',
+                      ...(plan.partialAsrRescued
+                        ? {
+                            error: null,
+                            coverageNote: appendPartialAsrDistilledCoverageNote(
+                              plan.task.coverageNote
+                            )
+                          }
+                        : {})
+                    });
+                    if (!patchedMember.ok) {
+                      sendJson(res, 409, { ok: false, error: patchedMember.error });
+                      return;
+                    }
+                    nextTask = patchedMember.task;
+                  }
+                  staged.push({
+                    index: indexById.get(plan.task.id)!,
+                    nextTask,
+                    alreadyDistilled,
+                    relPath: plan.relPath,
+                    warnings: plan.warnings
+                  });
+                }
+                // Commit all demo task updates together only after every patch succeeds.
+                for (const entry of staged) {
+                  tasks[entry.index] = entry.nextTask;
+                }
+                const updatedTasks = staged.map((entry) => entry.nextTask);
+                const allWarnings = staged.flatMap((entry) => entry.warnings);
+                const results = staged.map((entry) => ({
+                  taskId: entry.nextTask.id,
+                  packId: entry.nextTask.packId ?? null,
+                  ok: true,
+                  status: entry.nextTask.status,
+                  alreadyDistilled: entry.alreadyDistilled,
+                  notePath: entry.relPath,
+                  warnings: entry.warnings
+                }));
+                sendJson(res, 200, {
+                  ok: true,
+                  task: updatedTasks[0]!,
+                  tasks: updatedTasks,
+                  results,
+                  ...(allWarnings.length > 0 ? { warnings: allWarnings } : {})
+                });
                 return;
               }
               const patched = patchDemoTask(tasks[index]!, body);

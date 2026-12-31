@@ -6,10 +6,14 @@ import '../styles/overlays-polish.css';
 import { useEffect, useRef, useState, type ReactElement } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  DEFAULT_DISTILL_MAX_FRAMES,
   DEFAULT_STUDYDESK_SETTINGS,
   isValidDistillIntervalSeconds,
+  isValidDistillMaxFrames,
   MAX_DISTILL_INTERVAL_SECONDS,
+  MAX_DISTILL_MAX_FRAMES,
   MIN_DISTILL_INTERVAL_SECONDS,
+  MIN_DISTILL_MAX_FRAMES,
   type PublicStudyDeskSettings,
   type SettingsSummary,
   type SettingsUpdateResult,
@@ -37,6 +41,7 @@ interface StrategyDraft {
   contentUseAdvanced: boolean;
   detectionMode: WebDistillDetectionMode;
   intervalSeconds: string;
+  defaultMaxFrames: string;
   sensitivity: SceneSensitivity;
   captureAudio: boolean;
   autoStartOnPlay: boolean;
@@ -181,6 +186,7 @@ function draftFromValues(input: {
   contentUseAdvanced?: boolean;
   detectionMode: WebDistillDetectionMode;
   defaultIntervalSeconds: number;
+  defaultMaxFrames?: number;
   defaultSensitivity: SceneSensitivity;
   captureAudio: boolean;
   autoStartOnPlay?: boolean;
@@ -191,6 +197,7 @@ function draftFromValues(input: {
     contentUseAdvanced: input.contentUseAdvanced === true,
     detectionMode: input.detectionMode,
     intervalSeconds: String(input.defaultIntervalSeconds),
+    defaultMaxFrames: String(input.defaultMaxFrames ?? DEFAULT_DISTILL_MAX_FRAMES),
     sensitivity: input.defaultSensitivity,
     captureAudio: input.captureAudio,
     autoStartOnPlay: Boolean(input.autoStartOnPlay),
@@ -207,6 +214,7 @@ function draftFromSummary(summary?: SettingsSummary): StrategyDraft {
     intervalSeconds: String(
       summary?.defaultIntervalSeconds ?? DEFAULT_STUDYDESK_SETTINGS.distill.defaultIntervalSeconds
     ),
+    defaultMaxFrames: String(summary?.defaultMaxFrames ?? DEFAULT_DISTILL_MAX_FRAMES),
     sensitivity:
       summary?.defaultSensitivity ?? DEFAULT_STUDYDESK_SETTINGS.distill.defaultSensitivity,
     captureAudio: summary?.captureAudio ?? DEFAULT_STUDYDESK_SETTINGS.distill.captureAudio,
@@ -223,6 +231,7 @@ const STRATEGY_FIELD_LABELS: Record<keyof StrategyDraft, string> = {
   contentUseAdvanced: '高级微调',
   detectionMode: '抓帧策略',
   intervalSeconds: '固定间隔秒数',
+  defaultMaxFrames: '默认最大帧数',
   sensitivity: '画面变化灵敏度',
   captureAudio: '同步采集音频',
   autoStartOnPlay: '播放自动开始',
@@ -269,6 +278,12 @@ export function DistillStrategyModal({
   const intervalError = intervalValid
     ? ''
     : `请输入 ${MIN_DISTILL_INTERVAL_SECONDS}–${MAX_DISTILL_INTERVAL_SECONDS} 之间的整数秒`;
+  const maxFramesTrimmed = draft.defaultMaxFrames.trim();
+  const maxFramesValue = maxFramesTrimmed === '' ? 0 : Number(maxFramesTrimmed);
+  const maxFramesValid = isValidDistillMaxFrames(maxFramesValue);
+  const maxFramesError = maxFramesValid
+    ? ''
+    : `请输入 ${MIN_DISTILL_MAX_FRAMES}–${MAX_DISTILL_MAX_FRAMES} 之间的整数（0 = 不限）`;
   const active = Boolean(autoCapture?.active);
   const busy = loadState === 'loading' || saving;
 
@@ -308,6 +323,7 @@ export function DistillStrategyModal({
             contentUseAdvanced: loaded.distill.contentUseAdvanced,
             detectionMode: loaded.distill.defaultDetectionMode,
             defaultIntervalSeconds: loaded.distill.defaultIntervalSeconds,
+            defaultMaxFrames: loaded.distill.defaultMaxFrames,
             defaultSensitivity: loaded.distill.defaultSensitivity,
             captureAudio: loaded.distill.captureAudio,
             autoStartOnPlay: loaded.distill.autoStartOnPlay,
@@ -396,7 +412,7 @@ export function DistillStrategyModal({
   };
 
   const handleSave = async (): Promise<void> => {
-    if (saving || !intervalValid) return;
+    if (saving || !intervalValid || !maxFramesValid) return;
     setError(null);
     setSaving(true);
     try {
@@ -407,6 +423,7 @@ export function DistillStrategyModal({
             contentUseAdvanced: fresh.distill.contentUseAdvanced,
             detectionMode: fresh.distill.defaultDetectionMode,
             defaultIntervalSeconds: fresh.distill.defaultIntervalSeconds,
+            defaultMaxFrames: fresh.distill.defaultMaxFrames,
             defaultSensitivity: fresh.distill.defaultSensitivity,
             captureAudio: fresh.distill.captureAudio,
             autoStartOnPlay: fresh.distill.autoStartOnPlay,
@@ -424,6 +441,10 @@ export function DistillStrategyModal({
       }
       if (merged.patch.intervalSeconds !== undefined) {
         distillPatch.defaultIntervalSeconds = Number(merged.patch.intervalSeconds);
+      }
+      if (merged.patch.defaultMaxFrames !== undefined) {
+        const raw = merged.patch.defaultMaxFrames.trim();
+        distillPatch.defaultMaxFrames = raw === '' ? 0 : Number(raw);
       }
       if (merged.patch.sensitivity !== undefined) {
         distillPatch.defaultSensitivity = merged.patch.sensitivity;
@@ -472,6 +493,7 @@ export function DistillStrategyModal({
         contentUseAdvanced: result.settings.distill.contentUseAdvanced,
         detectionMode: result.settings.distill.defaultDetectionMode,
         defaultIntervalSeconds: result.settings.distill.defaultIntervalSeconds,
+        defaultMaxFrames: result.settings.distill.defaultMaxFrames,
         defaultSensitivity: result.settings.distill.defaultSensitivity,
         captureAudio: result.settings.distill.captureAudio,
         autoStartOnPlay: result.settings.distill.autoStartOnPlay,
@@ -659,6 +681,39 @@ export function DistillStrategyModal({
               ) : null}
             </div>
 
+            <div className="distill-strategy-field">
+              <label htmlFor="distill-strategy-max-frames">默认最大帧数</label>
+              <div className="distill-strategy-interval-row">
+                <input
+                  id="distill-strategy-max-frames"
+                  className={`paper-input narrow mono${!maxFramesValid ? ' is-invalid' : ''}`}
+                  type="number"
+                  min={MIN_DISTILL_MAX_FRAMES}
+                  max={MAX_DISTILL_MAX_FRAMES}
+                  step={1}
+                  inputMode="numeric"
+                  value={draft.defaultMaxFrames}
+                  disabled={busy}
+                  aria-invalid={!maxFramesValid}
+                  aria-describedby="distill-strategy-max-frames-hint"
+                  onChange={(event) => updateDraft('defaultMaxFrames', event.target.value)}
+                  data-testid="strategy-max-frames"
+                />
+                <span id="distill-strategy-max-frames-hint" className="distill-strategy-hint">
+                  0 = 不限，仅靠视觉去重控量。
+                </span>
+              </div>
+              {!maxFramesValid ? (
+                <p
+                  className="distill-strategy-error"
+                  role="alert"
+                  data-testid="strategy-max-frames-error"
+                >
+                  {maxFramesError}
+                </p>
+              ) : null}
+            </div>
+
             <fieldset className="distill-strategy-fieldset" disabled={busy}>
               <legend>画面变化幅度（灵敏度）</legend>
               <div
@@ -746,7 +801,7 @@ export function DistillStrategyModal({
             busyLabel="保存中…"
             doneLabel="已保存"
             phase={saving ? 'busy' : saved ? 'done' : 'idle'}
-            disabled={busy || !intervalValid}
+            disabled={busy || !intervalValid || !maxFramesValid}
             onClick={() => void handleSave()}
             data-testid="strategy-save"
           />

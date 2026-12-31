@@ -196,9 +196,9 @@ async function startMcpRoundtrip() {
 }
 
 describe('mark_frame_feedback MCP tool registration and schema', () => {
-  it('hides both feedback tools by default, exposes 54 when enabled, with exact schema and annotations', async () => {
-    expect(EXPECTED_MCP_TOOLS).toHaveLength(54);
-    expect(STUDYDESK_TOOL_NAMES).toHaveLength(54);
+  it('hides both feedback tools by default, exposes 58 when enabled, with exact schema and annotations', async () => {
+    expect(EXPECTED_MCP_TOOLS).toHaveLength(58);
+    expect(STUDYDESK_TOOL_NAMES).toHaveLength(58);
     for (const name of ['mark_frame_feedback', 'get_frame_feedback']) {
       expect(EXPECTED_MCP_TOOLS).toContain(name);
       expect(STUDYDESK_TOOL_NAMES).toContain(name);
@@ -217,13 +217,13 @@ describe('mark_frame_feedback MCP tool registration and schema', () => {
     });
     const mcp = createNoteTools({ apiUrl: 'http://127.0.0.1:1', token: 'unused-token' });
     const defaultNames = await toolNamesFor(mcp);
-    expect(defaultNames).toHaveLength(52);
+    expect(defaultNames).toHaveLength(56);
     expect(defaultNames).not.toContain('mark_frame_feedback');
     expect(defaultNames).not.toContain('get_frame_feedback');
 
     writeFrameFeedbackConfig(true);
     const enabledNames = await toolNamesFor(mcp);
-    expect(enabledNames).toHaveLength(54);
+    expect(enabledNames).toHaveLength(58);
     expect(enabledNames).toContain('mark_frame_feedback');
     expect(enabledNames).toContain('get_frame_feedback');
     const tool = mcp.tools.find((entry: { name: string }) => entry.name === 'mark_frame_feedback');
@@ -293,9 +293,9 @@ describe('mark_frame_feedback MCP tool registration and schema', () => {
       properties: { pack: { type: 'string' } }
     });
     const guide = renderStudyDeskGuideMarkdown() as string;
-    expect(guide).toContain('Tools currently exposed: 52');
+    expect(guide).toContain('Tools currently exposed: 56');
     expect(renderStudyDeskGuideMarkdown({ frameFeedbackEnabled: true })).toContain(
-      'Tools currently exposed: 54'
+      'Tools currently exposed: 58'
     );
     expect(guide).toContain('`mark_frame_feedback`');
     expect(guide).toContain('`get_frame_feedback`');
@@ -440,7 +440,7 @@ describe('mark_frame_feedback behavior and safety', () => {
     expect(JSON.parse(String(updatedA.metrics_json))).toEqual({ agentReason: 'other' });
   });
 
-  it('never overrides human labels (deleted_frame, manual_capture, note_cited, evidence_used)', async () => {
+  it('never overrides human labels (deleted_frame, manual_capture, note_cited) while allowing evidence_used to be superseded', async () => {
     feedback.configure(true, 500);
     writeFrameFeedbackConfig(true);
     const task = createTask();
@@ -491,15 +491,16 @@ describe('mark_frame_feedback behavior and safety', () => {
         {
           scene_index: sceneIndexFor(evidence.card.id),
           verdict: 'unnecessary',
-          reason: 'off_topic'
+          reason: 'duplicate',
+          duplicate_of: manual.card.id
         },
         { card_id: weak.card.id, verdict: 'unnecessary', reason: 'duplicate' }
       ]
     });
     expect(data).toMatchObject({
       ok: true,
-      recorded: 1,
-      preservedHuman: 3,
+      recorded: 2,
+      preservedHuman: 2,
       notFound: 1,
       skipped: 0
     });
@@ -507,7 +508,7 @@ describe('mark_frame_feedback behavior and safety', () => {
       'not_found',
       'preserved_human_label',
       'preserved_human_label',
-      'preserved_human_label',
+      'recorded',
       'recorded'
     ]);
     expect(
@@ -534,8 +535,13 @@ describe('mark_frame_feedback behavior and safety', () => {
       label: 1
     });
     expect(byKey.get(hash(evidence.card.id))).toMatchObject({
-      label_kind: 'evidence_used',
-      label: 1
+      label_kind: 'agent_unnecessary',
+      label: 0,
+      capture_action: 'mcp_agent_label'
+    });
+    expect(JSON.parse(String(byKey.get(hash(evidence.card.id))!.metrics_json))).toEqual({
+      agentReason: 'duplicate',
+      duplicateOf: manual.card.id
     });
     expect(byKey.get(hash(weak.card.id))).toMatchObject({
       label_kind: 'agent_unnecessary',
@@ -668,7 +674,7 @@ describe('Issue #25 dynamic visibility, read-back, scene labels and duplicate_of
       fetchImpl: fetchSpy as unknown as typeof fetch
     });
     const names = await toolNamesFor(mcp);
-    expect(names).toHaveLength(52);
+    expect(names).toHaveLength(56);
     expect(names).not.toContain('mark_frame_feedback');
     expect(names).not.toContain('get_frame_feedback');
 
@@ -701,20 +707,20 @@ describe('Issue #25 dynamic visibility, read-back, scene labels and duplicate_of
     expect(fs.existsSync(path.join(feedback.directory, 'feedback.sqlite'))).toBe(false);
   });
 
-  it('same MCP instance re-reads frameFeedbackEnabled on every tools/list (52 -> 54 -> 52)', async () => {
+  it('same MCP instance re-reads frameFeedbackEnabled on every tools/list (56 -> 58 -> 56)', async () => {
     writeFrameFeedbackConfig(false);
     const mcp = createNoteTools({ apiUrl: 'http://127.0.0.1:1', token: 'unused-token' });
-    expect(await toolNamesFor(mcp)).toHaveLength(52);
+    expect(await toolNamesFor(mcp)).toHaveLength(56);
 
     writeFrameFeedbackConfig(true);
     const enabled = await toolNamesFor(mcp);
-    expect(enabled).toHaveLength(54);
+    expect(enabled).toHaveLength(58);
     expect(enabled).toContain('mark_frame_feedback');
     expect(enabled).toContain('get_frame_feedback');
 
     writeFrameFeedbackConfig(false);
     const disabledAgain = await toolNamesFor(mcp);
-    expect(disabledAgain).toHaveLength(52);
+    expect(disabledAgain).toHaveLength(56);
     expect(disabledAgain).not.toContain('mark_frame_feedback');
     expect(disabledAgain).not.toContain('get_frame_feedback');
   });

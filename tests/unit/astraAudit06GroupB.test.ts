@@ -1634,7 +1634,7 @@ describe('Astra #06 P2-05: queue submission uses latest refs and scene presets',
         frameMode: 'hybrid',
         intervalSeconds: 3
       })
-    ).toEqual({ frameMode: 'hybrid' });
+    ).toEqual({ contentUseAdvanced: true, frameMode: 'hybrid', detectionMode: 'hybrid' });
     expect(
       localFormSubmissionOverrides({
         profile: 'talking_head',
@@ -1643,7 +1643,7 @@ describe('Astra #06 P2-05: queue submission uses latest refs and scene presets',
         frameMode: 'scene',
         intervalSeconds: 9
       })
-    ).toEqual({ intervalSeconds: 9 });
+    ).toEqual({ contentUseAdvanced: true, intervalSeconds: 9 });
     expect(
       localFormSubmissionOverrides({
         profile: undefined,
@@ -1652,13 +1652,33 @@ describe('Astra #06 P2-05: queue submission uses latest refs and scene presets',
         frameMode: 'interval',
         intervalSeconds: 20
       })
-    ).toEqual({ frameMode: 'interval', intervalSeconds: 20 });
-    const explicit = resolveLocalVideoSplitParams({
+    ).toEqual({ frameMode: 'interval', detectionMode: 'interval', intervalSeconds: 20 });
+    const lockedByPreset = resolveLocalVideoSplitParams({
       contentProfile: 'talking_head',
+      contentUseAdvanced: false,
       frameMode: 'interval',
       intervalSeconds: 7
     });
-    expect(explicit).toMatchObject({ frameMode: 'interval', intervalSeconds: 7 });
+    expect(lockedByPreset).toMatchObject({
+      contentUseAdvanced: false,
+      frameMode: 'scene',
+      detectionMode: 'scene',
+      sensitivity: 'low',
+      intervalSeconds: 3,
+      presetApplied: true
+    });
+    const explicit = resolveLocalVideoSplitParams({
+      contentProfile: 'talking_head',
+      contentUseAdvanced: true,
+      frameMode: 'interval',
+      intervalSeconds: 7
+    });
+    expect(explicit).toMatchObject({
+      contentUseAdvanced: true,
+      frameMode: 'interval',
+      detectionMode: 'interval',
+      intervalSeconds: 7
+    });
   });
 
   it('serializes a local batch behind a delayed picker and keeps input appended mid-submit', async () => {

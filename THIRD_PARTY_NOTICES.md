@@ -6,7 +6,7 @@ software and font licenses that apply to the components StudyDesk bundles in
 its installers, plus the license boundary for optional external tools that are
 **not** bundled.
 
-Last updated: 2026-12-31 (StudyDesk 0.7.10).
+Last updated: 2026-12-31 (StudyDesk 0.7.11).
 
 ## 1. Desktop runtime: Electron and Chromium
 
@@ -135,7 +135,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 The renderer bundle is built with Vite. Vite emits the complete per-package
 license texts to `dist/renderer/.vite/license.md`; that file is included with
-the app resources in every packaged build. At StudyDesk 0.7.10 the renderer
+the app resources in every packaged build. At StudyDesk 0.7.11 the renderer
 bundles the following 46 packages, **all under the MIT License**:
 
 | Package                                             | Version | Copyright                                                   |

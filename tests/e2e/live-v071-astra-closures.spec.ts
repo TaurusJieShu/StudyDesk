@@ -1041,7 +1041,7 @@ describe('v0.7.1 Astra 28 项修复闭环静默 E2E 回归', () => {
     }
   });
 
-  test('打包 dist-app/StudyDesk.app 剥离 PATH 静默冒烟：/api/health + /api/kb/status 200、零 uncaughtException、SIGTERM 干净退出 + mcp --demo --check 52 核心工具', async () => {
+  test('打包 dist-app/StudyDesk.app 剥离 PATH 静默冒烟：/api/health + /api/kb/status 200、零 uncaughtException、SIGTERM 干净退出 + mcp --demo --check 56 核心工具', async () => {
     test.setTimeout(180_000);
     const appPayload = path.join(
       REPO_ROOT,
@@ -1167,7 +1167,7 @@ describe('v0.7.1 Astra 28 项修复闭环静默 E2E 回归', () => {
       );
       expect(exitInfo.code === 0 || exitInfo.signal === 'SIGTERM').toBe(true);
 
-      // node scripts/mcp.mjs --demo --check：52 核心工具 + 内置演示样本（种子落临时目录，不写 .app 包内）
+      // node scripts/mcp.mjs --demo --check：56 核心工具 + 内置演示样本（种子落临时目录，不写 .app 包内）
       const demoDir = path.join(tmpRoot, 'mcp-demo');
       const demoEnv: NodeJS.ProcessEnv = {
         ...process.env,
@@ -1185,7 +1185,7 @@ describe('v0.7.1 Astra 28 项修复闭环静默 E2E 回归', () => {
       if (mcp.error) throw mcp.error;
       const mcpOutput = `${mcp.stdout ?? ''}${mcp.stderr ?? ''}`;
       expect(mcp.status, mcpOutput.slice(-1200)).toBe(0);
-      expect(mcpOutput).toContain('MCP 工具：52 个');
+      expect(mcpOutput).toContain('MCP 工具：56 个');
       expect(mcpOutput).toContain('list_packs');
       expect(mcpOutput).toContain('export_review_bundle');
       expect(mcpOutput).toContain('结论：可连接');

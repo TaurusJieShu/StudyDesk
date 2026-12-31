@@ -3,6 +3,8 @@ import { useEffect, useLayoutEffect, useRef, type ReactElement } from 'react';
 import type { VaultViewMode } from './vaultTabsState';
 import {
   CheckIcon,
+  ExportMarkdownIcon,
+  ExportPdfIcon,
   FileManagerIcon,
   OutlineIcon,
   RefreshIcon,
@@ -14,10 +16,13 @@ type Props = {
   viewMode: VaultViewMode;
   outline: boolean;
   refreshing?: boolean;
+  exporting?: 'markdown' | 'pdf' | null;
   onClose: () => void;
   onToggleOutline: () => void;
   onSetViewMode: (mode: VaultViewMode) => void;
   onReveal: () => void;
+  onExportMarkdown?: () => void;
+  onExportPdf?: () => void;
   onRefresh: () => void;
   onTrash: () => void;
 };
@@ -26,10 +31,13 @@ export function VaultDocumentMenu({
   viewMode,
   outline,
   refreshing = false,
+  exporting = null,
   onClose,
   onToggleOutline,
   onSetViewMode,
   onReveal,
+  onExportMarkdown,
+  onExportPdf,
   onRefresh,
   onTrash
 }: Props): ReactElement {
@@ -111,6 +119,33 @@ export function VaultDocumentMenu({
       {item(refreshing ? '正在刷新…' : '刷新目录', <RefreshIcon size={15} />, onRefresh, {
         disabled: refreshing
       })}
+      {onExportMarkdown || onExportPdf ? (
+        <>
+          <div className="vault-document-menu-separator" role="separator" />
+          {onExportMarkdown
+            ? item(
+                exporting === 'markdown' ? '导出中…' : '导出 Markdown…',
+                <ExportMarkdownIcon size={15} />,
+                onExportMarkdown,
+                {
+                  disabled: Boolean(exporting),
+                  testId: 'vault-export-markdown'
+                }
+              )
+            : null}
+          {onExportPdf
+            ? item(
+                exporting === 'pdf' ? '导出中…' : '导出 PDF…',
+                <ExportPdfIcon size={15} />,
+                onExportPdf,
+                {
+                  disabled: Boolean(exporting),
+                  testId: 'vault-export-pdf'
+                }
+              )
+            : null}
+        </>
+      ) : null}
       <div className="vault-document-menu-separator" role="separator" />
       {item(`移入${desktopSystemLabels().trash}`, <TrashIcon size={15} />, onTrash, { danger: true })}
     </div>

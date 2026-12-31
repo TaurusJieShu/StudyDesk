@@ -117,6 +117,10 @@
 .notes-panel .notes-floating-notice {
   border-radius: 12px;
 }
+.notes-panel .notes-floating-notice .vault-save-actions {
+  flex-wrap: wrap;
+  gap: 6px;
+}
 .notes-modal .vault-save-grid {
   gap: 12px;
 }

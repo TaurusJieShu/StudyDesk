@@ -26,8 +26,8 @@ import { renderFeedbackJpeg } from '../vpm/nodeImageProcessor';
 const LABELS = {
   deleted_frame: { rank: 7, score: 0 },
   note_cited: { rank: 6, score: 1 },
-  evidence_used: { rank: 6, score: 1 },
   manual_capture: { rank: 5, score: 1 },
+  evidence_used: { rank: 4, score: 1 },
   agent_unnecessary: { rank: 4, score: 0 },
   agent_useful: { rank: 4, score: 1 },
   reviewed_kept: { rank: 3, score: 0.7 },
@@ -265,8 +265,8 @@ export class FrameFeedbackStore {
         ? renderFeedbackJpeg(fs.readFileSync(source.imagePath()))
         : null;
     const metricsJson = (() => {
-      if (labelKind !== kind && labelKind !== 'agent_unnecessary' && labelKind !== 'agent_useful') {
-        return previous?.metrics_json ?? null;
+      if (previous && labelKind !== kind) {
+        return previous.metrics_json ?? null;
       }
       if (labelKind === 'agent_unnecessary' || labelKind === 'agent_useful') {
         const metrics: { agentReason?: FrameFeedbackReason; duplicateOf?: string } = {};
@@ -417,6 +417,7 @@ export class FrameFeedbackStore {
       humanDeleted: 0,
       agentUseful: 0,
       agentUnnecessary: 0,
+      agentEvidence: 0,
       labelKinds: {}
     };
     if (!cardIds.length) return { summary, items: [] };
@@ -435,7 +436,9 @@ export class FrameFeedbackStore {
           (typeof row.card_id === 'string' && row.card_id.trim() ? row.card_id : row.card_key);
         const metrics = parseMetrics(row.metrics_json);
         const markedBy =
-          row.label_kind === 'agent_useful' || row.label_kind === 'agent_unnecessary'
+          row.label_kind === 'agent_useful' ||
+          row.label_kind === 'agent_unnecessary' ||
+          row.label_kind === 'evidence_used'
             ? 'agent'
             : 'human';
         const frameValue = frameValueForLabelKind(row.label_kind);
@@ -452,13 +455,14 @@ export class FrameFeedbackStore {
         summary.labelKinds[row.label_kind] = (summary.labelKinds[row.label_kind] ?? 0) + 1;
         if (
           row.label_kind === 'note_cited' ||
-          row.label_kind === 'evidence_used' ||
           row.label_kind === 'manual_capture' ||
           row.label_kind === 'reviewed_kept'
         ) {
           summary.humanUseful += 1;
         } else if (row.label_kind === 'deleted_frame') {
           summary.humanDeleted += 1;
+        } else if (row.label_kind === 'evidence_used') {
+          summary.agentEvidence = (summary.agentEvidence ?? 0) + 1;
         } else if (row.label_kind === 'agent_useful') {
           summary.agentUseful += 1;
         } else if (row.label_kind === 'agent_unnecessary') {

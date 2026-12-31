@@ -1203,9 +1203,9 @@ describe('v0.7.2 A05/A09 source-WAV re-cut + exclusive pending/failed counters',
 
       const rows = fixture.tasks.listAudioChunks(task.id);
       expect(rows.map((row) => row.status)).toEqual(['pending', 'failed', 'pending']);
-      const card = fixture.store.listDay(DAY).find((item) => Boolean(item.audio));
-      expect(card?.audio).toBeTruthy();
       const failedRow = rows[1]!;
+      const card = fixture.store.readCardWithMeta(failedRow.cardId);
+      expect(card?.audio).toBeTruthy();
       // The failed cut stores the FULL source WAV + exact span for re-cutting.
       expect(failedRow.audioRelPath).toBe(card!.audio);
       expect(fs.existsSync(fixture.store.resolveAsset(failedRow.audioRelPath))).toBe(true);
@@ -1241,7 +1241,10 @@ describe('v0.7.2 A05/A09 source-WAV re-cut + exclusive pending/failed counters',
         fixture.transcribeCalls.some((call) => /asr-(?:chunk-)?001\.wav$/.test(call.wavPath))
       ).toBe(true);
       expect(
-        (fixture.store.readCardWithMeta(card!.id)?.transcript ?? []).map((seg) => seg.text)
+        fixture.store
+          .listCardsByTaskId(task.id)
+          .sort((a, b) => a.anchorSeconds - b.anchorSeconds)
+          .flatMap((item) => item.transcript.map((seg) => seg.text))
       ).toEqual(['块000', '块001', '块002']);
     } finally {
       ASR_CHUNK_LIMITS['local-whisper'].maxSeconds = originalMaxSeconds;

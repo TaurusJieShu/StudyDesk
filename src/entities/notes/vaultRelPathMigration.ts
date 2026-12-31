@@ -191,6 +191,11 @@ export class VaultRelPathMigration implements VaultRelPathMigrationPort {
           `UPDATE lesson_notes SET vault_rel_path = ? || substr(vault_rel_path, length(?) + 1) WHERE ${predicate('vault_rel_path')}`
         ).run(newRelPath, oldRelPath, ...args);
       }
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'study_desk_items'").get()) {
+        db.prepare(
+          `UPDATE study_desk_items SET note_rel_path = ? || substr(note_rel_path, length(?) + 1) WHERE ${predicate('note_rel_path')}`
+        ).run(newRelPath, oldRelPath, ...args);
+      }
       db.prepare(
         'INSERT INTO vault_migration_ops (op_id, old_rel_path, new_rel_path, is_directory, applied_at) VALUES (?, ?, ?, ?, ?)'
       ).run(opId, oldRelPath, newRelPath, isDirectory ? 1 : 0, new Date().toISOString());

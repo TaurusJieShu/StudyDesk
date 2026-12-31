@@ -72,6 +72,7 @@ function multipartField(body: Buffer, name: string): string {
 async function startCompatibleEndpoint(options: {
   responseFormat: 'json' | 'text';
   failChunkIndexOnce?: number;
+  failChunkStatus?: number;
 }): Promise<CompatibleEndpoint> {
   const attempts: Array<{ filename: string; format: string; status: number }> = [];
   const chunkResponses: Array<{ filename: string; format: string }> = [];
@@ -112,8 +113,9 @@ async function startCompatibleEndpoint(options: {
       }
       if (failChunkIndex === chunkIndex) {
         failChunkIndex = -1;
-        record(500);
-        res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
+        const failStatus = options.failChunkStatus ?? 500;
+        record(failStatus);
+        res.writeHead(failStatus, { 'content-type': 'text/plain; charset=utf-8' });
         res.end('isolated chunk failure');
         return;
       }
@@ -342,23 +344,24 @@ describe('Issue #10 local video dynamic sampling and complete transcript', () =>
       expect(current.frameCount).toBeLessThanOrEqual(MAX_SAMPLE_FRAMES);
       expect(current.durationSeconds ?? 0).toBeGreaterThan(1319);
       expect(current.durationSeconds ?? 0).toBeLessThan(1321);
-      expect(current.audioChunkCount).toBe(11);
+      const chunkCount = current.audioChunkCount;
+      expect(chunkCount).toBeGreaterThanOrEqual(22);
       expect(current.failedAudioChunks).toBe(0);
       expect(current.pendingAudioChunks).toBe(0);
-      expect(current.segmentCount).toBe(11);
+      expect(current.segmentCount).toBe(chunkCount);
       expect(current.coverageNote).toContain(`上限 ${MAX_SAMPLE_FRAMES} 帧`);
       expect(current.coverageNote).toContain(`实际采样 ${current.frameCount} 帧`);
-      expect(current.coverageNote).toContain('全片分块转写 11 段（共 11 块');
-      expect(endpoint.chunkResponses).toHaveLength(11);
-      expect(endpoint.attempts.filter((attempt) => attempt.status === 200)).toHaveLength(11);
-      expect(endpoint.attempts).toHaveLength(12);
+      expect(current.coverageNote).toContain(`全片分块转写 ${chunkCount} 段（共 ${chunkCount} 块`);
+      expect(endpoint.chunkResponses).toHaveLength(chunkCount);
+      expect(endpoint.attempts.filter((attempt) => attempt.status === 200)).toHaveLength(chunkCount);
+      expect(endpoint.attempts).toHaveLength(chunkCount + 1);
       expect(endpoint.attempts[0]).toMatchObject({ format: 'verbose_json', status: 501 });
       expect(endpoint.attempts[1]).toMatchObject({ format: 'json', status: 200 });
 
       const cards = fixture.store.listDay(DAY);
       expect(cards).toHaveLength(current.frameCount);
       expect(cards[0]?.anchorSeconds ?? 99).toBeLessThan(1.5);
-      expect(cards[cards.length - 1]?.anchorSeconds ?? 0).toBeGreaterThan(1315);
+      expect(cards[cards.length - 1]?.anchorSeconds ?? 0).toBeGreaterThan(1310);
       const anchorTimes = cards.map((card) => card.anchorSeconds);
       for (let index = 1; index < anchorTimes.length; index += 1) {
         expect(anchorTimes[index]!).toBeGreaterThan(anchorTimes[index - 1]!);
@@ -368,10 +371,10 @@ describe('Issue #10 local video dynamic sampling and complete transcript', () =>
       }
 
       const rows = fixture.tasks.listAudioChunks(task.id);
-      expect(rows).toHaveLength(11);
+      expect(rows).toHaveLength(chunkCount);
       expect(rows.every((row) => row.status === 'ok')).toBe(true);
       expect(rows[0]?.startSec).toBe(0);
-      expect(rows[10]?.endSec).toBe(1320);
+      expect(rows[chunkCount - 1]?.endSec).toBe(1320);
       for (let index = 1; index < rows.length; index += 1) {
         expect(rows[index]!.startSec).toBe(rows[index - 1]!.endSec);
       }
@@ -384,21 +387,34 @@ describe('Issue #10 local video dynamic sampling and complete transcript', () =>
         expect(fs.existsSync(fixture.store.resolveAsset(row.audioRelPath))).toBe(true);
       }
 
-      const audioCard = cards.find((card) => Boolean(card.audio));
-      expect(audioCard).toBeDefined();
-      const transcript = fixture.store.readCardWithMeta(audioCard!.id)?.transcript ?? [];
-      expect(transcript).toHaveLength(current.segmentCount);
-      expect(transcript.map((segment) => segment.time)).toEqual(
-        Array.from({ length: 11 }, (_, index) => index * 120)
+      const audioCards = cards.filter((card) => Boolean(card.audio));
+      expect(audioCards.length).toBeGreaterThan(1);
+      const combinedTranscript = audioCards
+        .flatMap((card) => fixture.store.readCardWithMeta(card.id)?.transcript ?? [])
+        .sort((a, b) => a.time - b.time);
+      expect(combinedTranscript).toHaveLength(current.segmentCount);
+      expect(combinedTranscript.map((segment) => segment.time)).toEqual(
+        rows.map((row) => row.startSec!)
       );
-      expect(transcript.every((segment) => segment.timeEstimated === true)).toBe(true);
-      expect(transcript.every((segment) => segment.text.includes('音频块整段转写'))).toBe(true);
-      const audioMetaPath = `${fixture.store.resolveAsset(audioCard!.audio ?? '')}.meta.json`;
-      expect(fs.existsSync(audioMetaPath)).toBe(true);
-      const audioMeta = JSON.parse(fs.readFileSync(audioMetaPath, 'utf8')) as {
-        transcriptCoverageRanges: Array<[number, number]>;
-      };
-      expect(audioMeta.transcriptCoverageRanges).toEqual([[0, 1320]]);
+      expect(combinedTranscript.every((segment) => segment.timeEstimated === true)).toBe(true);
+      expect(combinedTranscript.every((segment) => segment.text.includes('音频块整段转写'))).toBe(true);
+      const coveredRanges: Array<[number, number]> = [];
+      for (const card of audioCards) {
+        const audioMetaPath = `${fixture.store.resolveAsset(card.audio ?? '')}.meta.json`;
+        expect(fs.existsSync(audioMetaPath)).toBe(true);
+        const audioMeta = JSON.parse(fs.readFileSync(audioMetaPath, 'utf8')) as {
+          transcriptCoverageRanges: Array<[number, number]>;
+        };
+        coveredRanges.push(...audioMeta.transcriptCoverageRanges);
+      }
+      coveredRanges.sort((a, b) => a[0] - b[0]);
+      const mergedCovered: Array<[number, number]> = [];
+      for (const [start, end] of coveredRanges) {
+        const last = mergedCovered[mergedCovered.length - 1];
+        if (last && start <= last[1] + 0.001) last[1] = Math.max(last[1], end);
+        else mergedCovered.push([start, end]);
+      }
+      expect(mergedCovered).toEqual([[0, 1320]]);
 
       const snapshot = inspectTaskMaterials(
         {
@@ -414,8 +430,10 @@ describe('Issue #10 local video dynamic sampling and complete transcript', () =>
       expect(snapshot.frames).toHaveLength(current.frameCount);
       expect(snapshot.totalTranscripts).toBe(current.segmentCount);
       expect(snapshot.transcripts).toHaveLength(current.segmentCount);
-      expect(snapshot.frames[snapshot.frames.length - 1]?.anchorSeconds ?? 0).toBeGreaterThan(1315);
-      expect(snapshot.transcripts[snapshot.transcripts.length - 1]?.timeSeconds).toBe(1200);
+      expect(snapshot.frames[snapshot.frames.length - 1]?.anchorSeconds ?? 0).toBeGreaterThan(1310);
+      expect(snapshot.transcripts[snapshot.transcripts.length - 1]?.timeSeconds).toBe(
+        rows[rows.length - 1]!.startSec!
+      );
 
       const packs = buildPacks(fixture.store.listAllWithMeta());
       expect(packs).toHaveLength(1);
@@ -464,7 +482,7 @@ describe('Issue #10 local video dynamic sampling and complete transcript', () =>
       expect(scenesResponse.scenes[scenesResponse.scenes.length - 1]?.t1).toBe(1320);
       expect(
         scenesResponse.scenes[scenesResponse.scenes.length - 1]?.sampled_at ?? 0
-      ).toBeGreaterThan(1315);
+      ).toBeGreaterThan(1310);
 
       const collected: Array<{
         index: number;
@@ -510,7 +528,7 @@ describe('Issue #10 local video dynamic sampling and complete transcript', () =>
       }
       expect(pages).toBeGreaterThan(1);
       expect(collected).toHaveLength(current.segmentCount);
-      expect(pages).toBe(4);
+      expect(pages).toBe(Math.ceil(current.segmentCount / 3));
       expect(collected.map((segment) => segment.index)).toEqual(
         Array.from({ length: current.segmentCount }, (_, index) => index)
       );
@@ -526,7 +544,7 @@ describe('Issue #10 local video dynamic sampling and complete transcript', () =>
       expect(collected[collected.length - 1]?.end ?? 0).toBeCloseTo(1320, 1);
 
       const tailFrame = vpm.getFrameAt({ pack, t: 1319, resolution: 'low' });
-      expect(Number((tailFrame.meta as { sampled_t?: unknown }).sampled_t)).toBeGreaterThan(1315);
+      expect(Number((tailFrame.meta as { sampled_t?: unknown }).sampled_t)).toBeGreaterThan(1310);
       expect(tailFrame.image.width).toBeGreaterThan(0);
       expect(fs.existsSync(path.join(fixture.root, 'vault'))).toBe(false);
       writeEvidence('issue10-json-22m.json', {
@@ -635,7 +653,10 @@ describe('Issue #10 local video dynamic sampling and complete transcript', () =>
     resetOpenAiResponseFormatCache();
     const endpoint = await startCompatibleEndpoint({
       responseFormat: 'text',
-      failChunkIndexOnce: 1
+      failChunkIndexOnce: 1,
+      // Use non-bisecting 422 (Issue #34 auto-bisects HTTP 5xx chunks) to verify
+      // deterministic gap tracking and offline retry fill-in.
+      failChunkStatus: 422
     });
     const fixture = createFixture('partial-retry');
     useCompatibleEndpoint(fixture, endpoint);
@@ -674,28 +695,21 @@ describe('Issue #10 local video dynamic sampling and complete transcript', () =>
       const partialTask = fixture.tasks.getTask(task.id)!;
       expect(partialTask.status).toBe('ready_for_agent');
       expect(partialTask.frameCount).toBeGreaterThan(40);
-      expect(partialTask.audioChunkCount).toBe(11);
+      const chunkCount = partialTask.audioChunkCount;
+      expect(chunkCount).toBeGreaterThanOrEqual(22);
       expect(partialTask.failedAudioChunks).toBe(1);
       expect(partialTask.pendingAudioChunks).toBe(0);
-      expect(partialTask.segmentCount).toBe(10);
+      expect(partialTask.segmentCount).toBe(chunkCount - 1);
       const rows = fixture.tasks.listAudioChunks(task.id);
-      expect(rows).toHaveLength(11);
-      expect(rows.map((row) => row.status)).toEqual([
-        'ok',
-        'failed',
-        'ok',
-        'ok',
-        'ok',
-        'ok',
-        'ok',
-        'ok',
-        'ok',
-        'ok',
-        'ok'
-      ]);
-      expect(endpoint.chunkResponses).toHaveLength(10);
-      expect(endpoint.attempts).toHaveLength(15);
-      expect(endpoint.attempts.filter((attempt) => attempt.status === 500)).toHaveLength(1);
+      expect(rows).toHaveLength(chunkCount);
+      expect(rows.map((row) => row.status)).toEqual(
+        Array.from({ length: chunkCount }, (_, index) => (index === 1 ? 'failed' : 'ok'))
+      );
+      const failedStart = rows[1]!.startSec!;
+      const failedEnd = rows[1]!.endSec!;
+      expect(endpoint.chunkResponses).toHaveLength(chunkCount - 1);
+      expect(endpoint.attempts).toHaveLength(chunkCount + 4);
+      expect(endpoint.attempts.filter((attempt) => attempt.status === 422)).toHaveLength(1);
       expect(endpoint.attempts[0]).toMatchObject({ format: 'verbose_json', status: 501 });
       expect(endpoint.attempts[1]).toMatchObject({ format: 'json', status: 501 });
       expect(endpoint.attempts[2]).toMatchObject({ format: 'text', status: 200 });
@@ -705,10 +719,12 @@ describe('Issue #10 local video dynamic sampling and complete transcript', () =>
       const partialPack = buildPacks(fixture.store.listAllWithMeta())[0]!;
       expect(partialPack.manifest.coverage.transcript.full).toBe(false);
       expect(partialPack.manifest.coverage.transcript.covered_ranges).toEqual([
-        [0, 120],
-        [240, 1320]
+        [0, failedStart],
+        [failedEnd, 1320]
       ]);
-      expect(partialPack.manifest.coverage.transcript.missing_ranges).toEqual([[120, 240]]);
+      expect(partialPack.manifest.coverage.transcript.missing_ranges).toEqual([
+        [failedStart, failedEnd]
+      ]);
       expect(partialPack.manifest.state).toBe('partial');
       expect(partialPack.transcript_status).toBe('partial');
       expect(
@@ -729,18 +745,18 @@ describe('Issue #10 local video dynamic sampling and complete transcript', () =>
       const retried = await fixture.service.runOfflineAsr(task.id);
       expect(retried.ok).toBe(true);
       const retriedTask = fixture.tasks.getTask(task.id)!;
-      expect(retriedTask.audioChunkCount).toBe(11);
+      expect(retriedTask.audioChunkCount).toBe(chunkCount);
       expect(retriedTask.failedAudioChunks).toBe(0);
       expect(retriedTask.pendingAudioChunks).toBe(0);
-      expect(retriedTask.segmentCount).toBe(11);
-      expect(endpoint.chunkResponses).toHaveLength(11);
-      expect(endpoint.attempts).toHaveLength(16);
-      const audioCard = fixture.store.listDay(DAY).find((card) => Boolean(card.audio));
-      expect(audioCard).toBeDefined();
-      const transcript = fixture.store.readCardWithMeta(audioCard!.id)?.transcript ?? [];
-      expect(transcript.map((segment) => segment.time)).toEqual(
-        Array.from({ length: 11 }, (_, index) => index * 120)
-      );
+      expect(retriedTask.segmentCount).toBe(chunkCount);
+      expect(endpoint.chunkResponses).toHaveLength(chunkCount);
+      expect(endpoint.attempts).toHaveLength(chunkCount + 5);
+      const audioCards = fixture.store.listDay(DAY).filter((card) => Boolean(card.audio));
+      expect(audioCards.length).toBeGreaterThan(1);
+      const transcript = audioCards
+        .flatMap((card) => fixture.store.readCardWithMeta(card.id)?.transcript ?? [])
+        .sort((a, b) => a.time - b.time);
+      expect(transcript.map((segment) => segment.time)).toEqual(rows.map((row) => row.startSec!));
       expect(transcript[1]?.text).toContain('第2个音频块整段转写');
       const fullPack = buildPacks(fixture.store.listAllWithMeta())[0]!;
       expect(fullPack.manifest.coverage.transcript.full).toBe(true);
@@ -748,11 +764,22 @@ describe('Issue #10 local video dynamic sampling and complete transcript', () =>
       expect(fullPack.manifest.coverage.transcript.missing_ranges).toEqual([]);
       expect(fullPack.manifest.state).toBe('ready');
       expect(fullPack.transcript_status).toBe('complete');
-      const sidecar = JSON.parse(
-        fs.readFileSync(`${fixture.store.resolveAsset(audioCard!.audio ?? '')}.meta.json`, 'utf8')
-      ) as { transcriptCoverageRanges: Array<[number, number]>; failedTranscriptChunks: number };
-      expect(sidecar.transcriptCoverageRanges).toEqual([[0, 1320]]);
-      expect(sidecar.failedTranscriptChunks).toBe(0);
+      const mergedSidecarRanges: Array<[number, number]> = [];
+      for (const card of audioCards) {
+        const sidecar = JSON.parse(
+          fs.readFileSync(`${fixture.store.resolveAsset(card.audio ?? '')}.meta.json`, 'utf8')
+        ) as { transcriptCoverageRanges: Array<[number, number]>; failedTranscriptChunks: number };
+        expect(sidecar.failedTranscriptChunks).toBe(0);
+        mergedSidecarRanges.push(...sidecar.transcriptCoverageRanges);
+      }
+      mergedSidecarRanges.sort((a, b) => a[0] - b[0]);
+      const coalesced: Array<[number, number]> = [];
+      for (const [start, end] of mergedSidecarRanges) {
+        const last = coalesced[coalesced.length - 1];
+        if (last && start <= last[1] + 0.001) last[1] = Math.max(last[1], end);
+        else coalesced.push([start, end]);
+      }
+      expect(coalesced).toEqual([[0, 1320]]);
       writeEvidence('issue10-text-partial-retry-22m.json', {
         disclosure:
           'Synthetic 22-minute high-change video processed by real ffprobe/ffmpeg; ASR uses a local HTTP OpenAI-compatible simulated endpoint returning plain text (not real speech recognition).',

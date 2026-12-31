@@ -22,13 +22,43 @@ import {
   resolveDispatchAsrProvider,
   resolveTaskLockedAsrProvider
 } from '../shared/asrProvider';
-import { effectiveCaptureAudio } from '../shared/distillPolicy';
+import {
+  effectiveCaptureAudio,
+  isDistillContentPresetId,
+  type DistillContentPresetId
+} from '../shared/distillPolicy';
+import {
+  isDouyinShortUrl,
+  resolveDouyinShortUrl,
+  type ResolveDouyinShortUrlResult
+} from './resolveDouyinShortUrl';
+import {
+  evaluateAgentRemovalWindow,
+  evaluateAgentVaultOrganize
+} from './agentOperationPolicy';
+import type { PreviewPageResult } from './previewStore';
+import type { AppBuildInfo } from './buildInfo';
+import {
+  ForegroundDistillError,
+  type ForegroundCaptureLifecycle,
+  type ForegroundControlActionInput,
+  type ForegroundControlActionResult,
+  type ForegroundControlSnapshot,
+  type ForegroundDistillStartOptions,
+  type ForegroundDistillStartResult
+} from './foregroundDistillController';
 import { isPrivateOrLocalHost, redactUrlsForLog, sanitizeSourceDisplayTitle } from '../shared/urlPrivacy';
-import type {
-  DistillTask,
-  DistillTaskActionResult,
-  DistillTaskStatus,
-  StartWebDistillInput
+import {
+  isTaskAwaitingStrategy,
+  type DistillTask,
+  type DistillTaskActionResult,
+  type DistillTaskStatus,
+  type PreSampleStrategy,
+  type SceneSensitivity,
+  type StartWebDistillInput,
+  type SubmitLocalVideoInput,
+  type TaskSamplingSummary,
+  type WebDistillDetectionMode
 } from '../shared/tasks';
 
 /**
@@ -75,6 +105,7 @@ export interface VideoMcpStatusOptions {
     transcriber: VideoMcpPluginStatus | null;
   };
   capabilities: string[];
+  build?: AppBuildInfo | Record<string, unknown> | null;
 }
 
 export interface VideoMcpStatus {
@@ -83,6 +114,7 @@ export interface VideoMcpStatus {
   platform: string;
   protocol: 'studydesk-receiver-v1';
   video_api: 1;
+  build?: AppBuildInfo | Record<string, unknown> | null;
   plugins: {
     'video-distill': { version: string; state: string };
     transcriber: { version: string; state: string };
@@ -102,6 +134,12 @@ export interface VideoMcpStatus {
   };
   can_start: boolean;
   blockers: Array<{ code: string; component: string; hint: string }>;
+  player?: Record<string, unknown>;
+  foreground?: ForegroundCaptureLifecycle | Record<string, unknown> | null;
+  permissions?: {
+    agent_mutable_window_hours: number;
+    agent_vault_organize_enabled: boolean;
+  };
 }
 
 export interface VideoMcpTaskProjection {
@@ -118,12 +156,28 @@ export interface VideoMcpTaskProjection {
   pending_audio_chunks: number;
   failed_audio_chunks: number;
   frame_limit_reached: boolean;
+  sampling?: TaskSamplingSummary;
   asr_mode: 'realtime' | 'offline' | null;
   asr_provider: string | null;
+  coverage_note?: string;
+  audio_recorded_seconds?: number | null;
+  created_at?: string;
+  mutable_until?: string | null;
+  can_remove?: boolean;
+  preview?: {
+    phase: string;
+    target_seconds: number;
+    captured_seconds: number | null;
+    source_mode: string;
+    frame_count: number;
+    transcript_ready: boolean;
+    transcript_error: string | null;
+  } | null;
   updated_at: string;
   retry_mode: 'download' | 'asr' | null;
   can_cancel: boolean;
-  error: { code: string; message: string; hint: string } | null;
+  error: { code: string; message: string; hint: string; next_action?: string } | null;
+  foreground_control?: ForegroundControlSnapshot;
 }
 
 export interface StartVideoResult {
@@ -135,6 +189,7 @@ export interface StartVideoResult {
   note_missing: boolean;
   warnings: string[];
   retry_mode?: 'download' | 'asr' | null;
+  foreground_control?: ForegroundControlSnapshot;
 }
 
 export interface RetryVideoResult {
@@ -166,7 +221,10 @@ export interface McpRouteError {
   code: string;
   error: string;
   hint?: string;
+  next_action?: string;
   task_id?: string;
+  phase?: string;
+  allowed_actions?: string[];
   missing?: string[];
   candidate_task_ids?: string[];
 }
@@ -274,14 +332,29 @@ export interface VideoMcpTaskStore {
 
 export interface VideoMcpServiceApi {
   startWebDistill(input: StartWebDistillInput): Promise<DistillTaskActionResult>;
+  submitLocalVideo?(
+    input: SubmitLocalVideoInput,
+    trusted?: {
+      relativeDir?: string | null;
+      expectedSha256?: string | null;
+      expectedBytes?: number | null;
+      retryTaskId?: string | null;
+    }
+  ): Promise<DistillTaskActionResult>;
+  continuePreSample?(
+    taskId: string,
+    strategy?: PreSampleStrategy
+  ): Promise<DistillTaskActionResult & { code?: string }>;
   resumeDownloadTask?(taskId: string): Promise<DistillTaskActionResult>;
   runOfflineAsr(
     taskId: string,
     options?: { overrideProvider?: AsrProvider; allowRemoteOverride?: boolean }
   ): Promise<DistillTaskActionResult>;
   cancelTask(taskId: string): DistillTaskActionResult;
+  cancelTaskAsync?(taskId: string): Promise<DistillTaskActionResult>;
   isRunningTask?(taskId: string): boolean;
   isOfflineAsrRunning?(taskId: string): boolean;
+  getCaptureLifecycle?(taskId?: string): ForegroundCaptureLifecycle;
 }
 
 export interface VideoMcpNotesVault {
@@ -298,12 +371,23 @@ export interface VideoMcpSettingsSnapshot {
     defaultDetectionMode?: StartWebDistillInput['frameMode'];
     defaultSensitivity?: StartWebDistillInput['sensitivity'];
     defaultIntervalSeconds?: number;
+    defaultMaxFrames?: number;
     captureAudio?: boolean;
   };
   asr: {
     mode: 'realtime' | 'offline';
     provider: AsrProvider;
   };
+  agent?: {
+    mutableWindowHours: number;
+    vaultOrganizeEnabled: boolean;
+  };
+}
+
+export interface VideoMcpForegroundApi {
+  start(options: ForegroundDistillStartOptions): Promise<ForegroundDistillStartResult>;
+  control(input: ForegroundControlActionInput): Promise<ForegroundControlActionResult>;
+  getSnapshot(taskId: string): ForegroundControlSnapshot | null;
 }
 
 export interface VideoMcpContext {
@@ -317,12 +401,26 @@ export interface VideoMcpContext {
   };
   taskStore: VideoMcpTaskStore | null;
   service: VideoMcpServiceApi | null;
+  foreground?: VideoMcpForegroundApi | null;
   desk: VideoMcpDeskApi | null;
   notesVault: VideoMcpNotesVault | null;
   notes?: { readNote(input: NoteReadRequest): NoteReadResult } | null;
   settings: () => VideoMcpSettingsSnapshot;
   resolveAsrProvider?: () => AsrProvider;
   resolveCapabilities: () => string[];
+  resolveDouyinShortUrl?: (url: string) => Promise<ResolveDouyinShortUrlResult>;
+  readPlayerStatus?: () => Promise<Record<string, unknown>> | Record<string, unknown>;
+  controlStudyPlayer?: (body: unknown) => Promise<{ status: number; body: Record<string, unknown> }>;
+  readPreviewPage?: (
+    taskId: string,
+    options?: { offset?: number; limit?: number }
+  ) => PreviewPageResult | null;
+  removeTask?: (input: {
+    taskId: string;
+    deleteVideo: boolean;
+  }) => Promise<{ status: number; body: Record<string, unknown> }>;
+  manageVault?: (body: unknown) => Promise<{ status: number; body: Record<string, unknown> }>;
+  build?: AppBuildInfo | Record<string, unknown> | null;
   hasMaterial?: (task: DistillTask) => boolean;
   onTasksChanged?: (taskId: string) => void;
   notifyDeskChanged?: () => void;
@@ -341,6 +439,7 @@ export const CAPABILITY_NAMES = [
   'retry_task',
   'cancel_task',
   'read_note',
+  'control_video_distill',
   'get_task_coverage',
   'write_note',
   'mark_task_distilled',
@@ -349,6 +448,9 @@ export const CAPABILITY_NAMES = [
 
 const TASK_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const DOWNLOAD_SOURCE = 'download_url';
+const DOWNLOAD_REJECTED_RE = /登录|412|拒绝|denied|forbidden|cookie/i;
+const DOWNLOAD_REJECTED_NEXT_ACTION =
+  '可改用 start_video_distill(..., mode="auto_capture", output_muted=true) 通过已登录内置浏览器采集';
 const SAFE_ERROR_LIMIT = 512;
 const TASK_STATUSES: readonly DistillTaskStatus[] = [
   'queued',
@@ -376,9 +478,17 @@ const SOURCE_START_LOCKS_BY_CONTEXT = new WeakMap<
  * 404 instead of reaching a looser legacy handler.
  */
 export function isOwnedVideoMcpRoute(pathname: string): boolean {
-  if (pathname === '/api/app/status' || pathname === '/api/tasks/start-video') return true;
+  if (
+    pathname === '/api/app/status' ||
+    pathname === '/api/tasks/start-video' ||
+    pathname === '/api/tasks/control-video' ||
+    pathname === '/api/player/control' ||
+    pathname === '/api/notes/manage'
+  ) {
+    return true;
+  }
   if (pathname === '/api/notes/read') return true;
-  return /^\/api\/tasks\/[^/]+\/(?:status|retry|cancel)$/.test(pathname);
+  return /^\/api\/tasks\/[^/]+\/(?:status|retry|cancel|remove)$/.test(pathname);
 }
 
 function runningAsrMap(
@@ -405,7 +515,7 @@ function isTaskRunning(ctx: VideoMcpContext, task: DistillTask): boolean {
     isOfflineAsrRunning(ctx, task) ||
     ctx.service?.isRunningTask?.(task.id) === true ||
     task.status === 'queued' ||
-    task.status === 'preparing'
+    (task.status === 'preparing' && !isTaskAwaitingStrategy(task))
   );
 }
 
@@ -441,8 +551,30 @@ function runWithSourceStartLock<T>(
  * microtask that registers its AbortController) is neither advertised as
  * cancellable nor rejected halfway through a stop request.
  */
+function isCancellableCaptureLifecycle(
+  ctx: VideoMcpContext,
+  task: DistillTask
+): boolean {
+  const lifecycle = ctx.service?.getCaptureLifecycle?.(task.id) ?? null;
+  if (lifecycle && (lifecycle.kind === 'foreground' || lifecycle.kind === 'background')) {
+    return (
+      lifecycle.phase === 'starting' ||
+      lifecycle.phase === 'capturing' ||
+      lifecycle.phase === 'paused' ||
+      lifecycle.phase === 'boundary_pending' ||
+      lifecycle.phase === 'draining' ||
+      lifecycle.phase === 'suspended'
+    );
+  }
+  return false;
+}
+
 function isCancellableNow(ctx: VideoMcpContext, task: DistillTask): boolean {
   if (task.kind !== 'web_distill' || task.status === 'cancelled') return false;
+  if (isCancellableCaptureLifecycle(ctx, task)) return true;
+  if (task.source === 'web-auto-capture' && ctx.service?.isRunningTask?.(task.id) === true) {
+    return true;
+  }
   if (task.source !== DOWNLOAD_SOURCE && !isOfflineAsrRunning(ctx, task)) return false;
   const activeLease = getActiveTaskOperation('video-distill-task', task.id);
   if (activeLease && activeLease.kind !== 'asr') return false;
@@ -591,6 +723,7 @@ export async function buildVideoMcpStatus(options: VideoMcpStatusOptions): Promi
     platform: options.platform,
     protocol: 'studydesk-receiver-v1',
     video_api: VIDEO_API_VERSION,
+    ...(options.build !== undefined ? { build: options.build } : {}),
     plugins: {
       'video-distill': options.plugins.videoDistill ?? fallback,
       transcriber: options.plugins.transcriber ?? fallback
@@ -632,6 +765,7 @@ function countOf(value: unknown): number {
 }
 
 export function stageOfTask(task: DistillTask, running = false, asrRunning = false): string {
+  if (isTaskAwaitingStrategy(task)) return 'awaiting_strategy';
   const status = TASK_STATUSES.includes(task.status) ? task.status : 'failed';
   if (status === 'cancelled') return 'cancelled';
   if (asrRunning) return 'asr';
@@ -820,11 +954,12 @@ function errorProjectionFor(
               : /中断|退出|interrupted/i.test(raw)
                 ? 'TASK_INTERRUPTED'
                 : 'TASK_FAILED';
-  const messages: Record<string, { message: string; hint: string }> = {
+  const messages: Record<string, { message: string; hint: string; next_action?: string }> = {
     DOWNLOAD_TIMEOUT: { message: '视频下载超时，任务已中止', hint: '检查网络后重试；不会自动重试' },
     DOWNLOAD_REJECTED: {
       message: '视频下载被站点拒绝或需要登录',
-      hint: '请在桌面端用扩展或本地视频拆分'
+      hint: '可改用 start_video_distill(..., mode="auto_capture", output_muted=true) 通过已登录内置浏览器采集，或改用本地视频拆分',
+      next_action: DOWNLOAD_REJECTED_NEXT_ACTION
     },
     DOWNLOAD_FAILED: { message: '视频下载失败', hint: '检查链接与依赖后重试' },
     MEDIA_FAILED: { message: '媒体探测或拆分失败', hint: '检查 ffmpeg/ffprobe 与媒体文件后重试' },
@@ -840,7 +975,8 @@ function errorProjectionFor(
   return {
     code,
     message: fixed.message,
-    hint: fixed.hint
+    hint: fixed.hint,
+    ...(fixed.next_action ? { next_action: fixed.next_action } : {})
   };
 }
 
@@ -861,6 +997,60 @@ export function projectVideoTask(task: DistillTask, ctx: VideoMcpContext): Video
   const chunkCounts = audioChunkCounts(ctx, task);
   const running = isTaskRunning(ctx, task);
   const asrRunning = isOfflineAsrRunning(ctx, task);
+  const foregroundControl = ctx.foreground?.getSnapshot?.(task.id) ?? null;
+  const agentWindowHours = ctx.settings?.()?.agent?.mutableWindowHours ?? 1;
+  const windowDecision = evaluateAgentRemovalWindow({
+    createdAt: task.createdAt,
+    windowHours: agentWindowHours
+  });
+  const isVideoKind = task.kind === 'web_distill' || task.kind === 'local_video';
+  const canRemove =
+    isVideoKind &&
+    task.status !== 'distilled' &&
+    !running &&
+    !asrRunning &&
+    windowDecision.ok;
+  const previewSummary = task.preview
+    ? {
+        phase: task.preview.phase,
+        target_seconds: task.preview.targetSeconds,
+        captured_seconds:
+          typeof task.preview.capturedSeconds === 'number' &&
+          Number.isFinite(task.preview.capturedSeconds)
+            ? task.preview.capturedSeconds
+            : null,
+        source_mode: task.preview.sourceMode,
+        frame_count: countOf(task.preview.frameCount),
+        transcript_ready: task.preview.transcriptReady === true,
+        transcript_error: task.preview.transcriptError
+          ? sanitizeDisplay(task.preview.transcriptError, 240)
+          : null
+      }
+    : undefined;
+  const sampling: TaskSamplingSummary | undefined =
+    task.samplingStats ??
+    (task.maxFrames !== undefined && task.maxFrames !== null
+      ? {
+          policy:
+            task.contentProfile === 'audio_only'
+              ? 'none'
+              : task.maxFrames > 0
+                ? 'bounded'
+                : 'unlimited',
+          max_frames: task.maxFrames,
+          pool_active: task.maxFrames > 0,
+          replaced_frames: countOf(task.replacedFrames),
+          auto_frames: countOf(task.frameCount),
+          manual_frames: 0,
+          skipped_duplicates: 0,
+          target_video_ms:
+            task.contentProfile === 'audio_only'
+              ? 0
+              : task.detectionMode === 'interval' && task.intervalSeconds
+                ? Math.round(task.intervalSeconds * 1000)
+                : 500
+        }
+      : undefined);
   return {
     task_id: task.id,
     pack_id: task.packId ?? null,
@@ -878,12 +1068,23 @@ export function projectVideoTask(task: DistillTask, ctx: VideoMcpContext): Video
     pending_audio_chunks: chunkCounts.pending,
     failed_audio_chunks: chunkCounts.failed,
     frame_limit_reached: task.frameLimitReached === true,
+    ...(sampling ? { sampling } : {}),
     asr_mode: task.asrMode === 'offline' || task.asrMode === 'realtime' ? task.asrMode : null,
     asr_provider: task.asrProvider ?? null,
+    coverage_note: sanitizeDisplay(task.coverageNote, 1000),
+    audio_recorded_seconds:
+      task.audioRecordedSeconds !== null && Number.isFinite(task.audioRecordedSeconds)
+        ? task.audioRecordedSeconds
+        : null,
+    created_at: task.createdAt,
+    mutable_until: windowDecision.mutableUntil,
+    can_remove: canRemove,
+    ...(previewSummary !== undefined ? { preview: previewSummary } : {}),
     updated_at: task.updatedAt,
     retry_mode: retryModeOf(ctx, task),
     can_cancel: isCancellableNow(ctx, task),
-    error: errorProjectionFor(task, ctx)
+    error: errorProjectionFor(task, ctx),
+    ...(foregroundControl ? { foreground_control: foregroundControl } : {})
   };
 }
 
@@ -919,14 +1120,224 @@ function onlyKeys(body: Record<string, unknown>, allowed: readonly string[]): vo
   if (unknown.length > 0) fail(400, 'INVALID_ARGUMENT', '请求体包含未知字段');
 }
 
-function startBody(raw: Buffer): { url?: string; deskItemId?: string } {
+const VALID_ASR_MODES = ['realtime', 'offline'] as const;
+const VALID_ASR_PROVIDERS = ['local-whisper', 'macos-speech', 'openai-api'] as const;
+const VALID_DETECTION_MODES = ['scene', 'hybrid', 'interval'] as const;
+const VALID_SENSITIVITIES = ['low', 'medium', 'high'] as const;
+const FOREGROUND_ONLY_START_KEYS = [
+  'output_muted',
+  'playback_rate',
+  'auto_play',
+  'auto_finalize_on_ended',
+  'auto_run_offline_asr',
+  'allow_viewport_fallback'
+] as const;
+const START_VIDEO_ALLOWED_KEYS = [
+  'url',
+  'desk_item_id',
+  'mode',
+  'pre_sample',
+  'content_profile',
+  'max_frames',
+  'capture_audio',
+  'asr_mode',
+  'asr_provider',
+  'detection_mode',
+  'sensitivity',
+  'interval_seconds',
+  ...FOREGROUND_ONLY_START_KEYS
+] as const;
+const CONTROL_ACTIONS = [
+  'update',
+  'play',
+  'pause',
+  'stop',
+  'finish_preparation',
+  'continue_capture'
+] as const;
+const CONTROL_UPDATE_KEYS = [
+  'output_muted',
+  'playback_rate',
+  'auto_finalize_on_ended',
+  'auto_run_offline_asr'
+] as const;
+const CONTROL_STRATEGY_KEYS = [
+  'content_profile',
+  'capture_audio',
+  'asr_mode',
+  'asr_provider',
+  'detection_mode',
+  'sensitivity',
+  'interval_seconds',
+  'max_frames'
+] as const;
+const CONTROL_ALLOWED_KEYS = ['action', 'task_id', 'strategy', ...CONTROL_UPDATE_KEYS] as const;
+
+interface ParsedStartVideoRequest {
+  url?: string;
+  deskItemId?: string;
+  mode: 'download_url' | 'auto_capture' | 'local_video';
+  modeExplicit: boolean;
+  preSample?: boolean;
+  contentProfile?: DistillContentPresetId;
+  maxFrames?: number;
+  captureAudio?: boolean;
+  asrMode?: 'realtime' | 'offline';
+  asrProvider?: AsrProvider;
+  detectionMode?: WebDistillDetectionMode;
+  sensitivity?: SceneSensitivity;
+  intervalSeconds?: number;
+  hasAdvancedDetectionOverride: boolean;
+  outputMuted?: boolean;
+  playbackRate?: number;
+  autoPlay?: boolean;
+  autoFinalizeOnEnded?: boolean;
+  autoRunOfflineAsr?: boolean;
+  allowViewportFallback?: boolean;
+}
+
+function readOptionalBoolean(body: Record<string, unknown>, key: string): boolean | undefined {
+  if (!Object.prototype.hasOwnProperty.call(body, key)) return undefined;
+  if (typeof body[key] !== 'boolean') {
+    fail(400, 'INVALID_ARGUMENT', `${key} 必须是 boolean`);
+  }
+  return body[key] as boolean;
+}
+
+function readOptionalNumber(
+  body: Record<string, unknown>,
+  key: string,
+  min: number,
+  max: number
+): number | undefined {
+  if (!Object.prototype.hasOwnProperty.call(body, key)) return undefined;
+  const value = body[key];
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
+    fail(400, 'INVALID_ARGUMENT', `${key} 必须是 ${min}–${max} 之间的数字`);
+  }
+  return value;
+}
+
+function readOptionalEnum<T extends string>(
+  body: Record<string, unknown>,
+  key: string,
+  allowed: readonly T[]
+): T | undefined {
+  if (!Object.prototype.hasOwnProperty.call(body, key)) return undefined;
+  const value = body[key];
+  if (typeof value !== 'string' || !allowed.includes(value as T)) {
+    fail(400, 'INVALID_ARGUMENT', `${key} 必须是 ${allowed.join(' / ')} 之一`);
+  }
+  return value as T;
+}
+
+function startBody(raw: Buffer): ParsedStartVideoRequest {
   const body = parseBody(raw);
-  onlyKeys(body, ['url', 'desk_item_id']);
+  onlyKeys(body, START_VIDEO_ALLOWED_KEYS);
   const hasUrl = Object.prototype.hasOwnProperty.call(body, 'url');
   const hasDesk = Object.prototype.hasOwnProperty.call(body, 'desk_item_id');
   if (hasUrl === hasDesk) {
     fail(400, 'INVALID_ARGUMENT', 'url 与 desk_item_id 必须且只能提供一个');
   }
+  const explicitMode = readOptionalEnum(
+    body,
+    'mode',
+    ['download_url', 'auto_capture', 'local_video'] as const
+  );
+  const mode = explicitMode ?? 'download_url';
+  if (mode === 'local_video' && hasUrl) {
+    fail(400, 'INVALID_ARGUMENT', 'mode="local_video" 仅接受已入案头的 desk_item_id，拒绝 url');
+  }
+  const preSample = Object.prototype.hasOwnProperty.call(body, 'pre_sample')
+    ? readOptionalBoolean(body, 'pre_sample')
+    : undefined;
+  const allowViewportFallback = Object.prototype.hasOwnProperty.call(body, 'allow_viewport_fallback')
+    ? readOptionalBoolean(body, 'allow_viewport_fallback')
+    : undefined;
+  if (preSample === true && allowViewportFallback === true) {
+    fail(
+      400,
+      'INVALID_ARGUMENT',
+      'pre_sample=true 必须绑定可定位的视频播放器并确认回零，禁止与 allow_viewport_fallback=true 同时使用'
+    );
+  }
+  const forbiddenForeground = FOREGROUND_ONLY_START_KEYS.filter((key) =>
+    Object.prototype.hasOwnProperty.call(body, key)
+  );
+  if (mode !== 'auto_capture' && forbiddenForeground.length > 0) {
+    fail(
+      400,
+      'INVALID_ARGUMENT',
+      `参数 ${forbiddenForeground.join(', ')} 仅在 mode="auto_capture" 下允许传入`
+    );
+  }
+  let contentProfile: DistillContentPresetId | undefined;
+  if (Object.prototype.hasOwnProperty.call(body, 'content_profile')) {
+    if (!isDistillContentPresetId(body.content_profile)) {
+      fail(
+        400,
+        'INVALID_ARGUMENT',
+        'content_profile 必须是 slides / talking_head / short_action / code_demo / long_lecture / audio_only 之一'
+      );
+    }
+    contentProfile = body.content_profile;
+  }
+  const detectionMode = readOptionalEnum(body, 'detection_mode', VALID_DETECTION_MODES);
+  const sensitivity = readOptionalEnum(body, 'sensitivity', VALID_SENSITIVITIES);
+  const intervalSeconds = readOptionalNumber(body, 'interval_seconds', 3, 300);
+  let maxFrames: number | undefined;
+  if (Object.prototype.hasOwnProperty.call(body, 'max_frames')) {
+    const rawMax = body.max_frames;
+    if (typeof rawMax !== 'number' || !Number.isSafeInteger(rawMax) || rawMax < 0) {
+      fail(400, 'INVALID_ARGUMENT', 'max_frames 必须是非负安全整数（0 表示不限帧数）');
+    }
+    maxFrames = rawMax;
+  }
+  const captureAudioArg = Object.prototype.hasOwnProperty.call(body, 'capture_audio')
+    ? readOptionalBoolean(body, 'capture_audio')
+    : undefined;
+  if (contentProfile === 'audio_only' && maxFrames !== undefined && maxFrames > 0) {
+    fail(422, 'INVALID_ARGUMENT', 'audio_only 纯音频模式不支持正数 max_frames');
+  }
+  if (contentProfile === 'audio_only' && captureAudioArg === false) {
+    fail(422, 'INVALID_ARGUMENT', 'audio_only 纯音频模式与 capture_audio=false 冲突');
+  }
+  const common: ParsedStartVideoRequest = {
+    mode,
+    modeExplicit: explicitMode !== undefined,
+    ...(preSample !== undefined ? { preSample } : {}),
+    ...(contentProfile ? { contentProfile } : {}),
+    ...(maxFrames !== undefined ? { maxFrames } : {}),
+    ...(captureAudioArg !== undefined ? { captureAudio: captureAudioArg } : {}),
+    ...(Object.prototype.hasOwnProperty.call(body, 'asr_mode')
+      ? { asrMode: readOptionalEnum(body, 'asr_mode', VALID_ASR_MODES) }
+      : {}),
+    ...(Object.prototype.hasOwnProperty.call(body, 'asr_provider')
+      ? { asrProvider: readOptionalEnum(body, 'asr_provider', VALID_ASR_PROVIDERS) }
+      : {}),
+    ...(detectionMode ? { detectionMode } : {}),
+    ...(sensitivity ? { sensitivity } : {}),
+    ...(intervalSeconds !== undefined ? { intervalSeconds } : {}),
+    hasAdvancedDetectionOverride: Boolean(
+      detectionMode !== undefined || sensitivity !== undefined || intervalSeconds !== undefined
+    ),
+    ...(Object.prototype.hasOwnProperty.call(body, 'output_muted')
+      ? { outputMuted: readOptionalBoolean(body, 'output_muted') }
+      : {}),
+    ...(Object.prototype.hasOwnProperty.call(body, 'playback_rate')
+      ? { playbackRate: readOptionalNumber(body, 'playback_rate', 0.25, 4) }
+      : {}),
+    ...(Object.prototype.hasOwnProperty.call(body, 'auto_play')
+      ? { autoPlay: readOptionalBoolean(body, 'auto_play') }
+      : {}),
+    ...(Object.prototype.hasOwnProperty.call(body, 'auto_finalize_on_ended')
+      ? { autoFinalizeOnEnded: readOptionalBoolean(body, 'auto_finalize_on_ended') }
+      : {}),
+    ...(Object.prototype.hasOwnProperty.call(body, 'auto_run_offline_asr')
+      ? { autoRunOfflineAsr: readOptionalBoolean(body, 'auto_run_offline_asr') }
+      : {}),
+    ...(allowViewportFallback !== undefined ? { allowViewportFallback } : {})
+  };
   if (hasUrl) {
     if (typeof body.url !== 'string' || !body.url.trim()) {
       fail(400, 'INVALID_ARGUMENT', 'url 必须是非空字符串');
@@ -945,7 +1356,7 @@ function startBody(raw: Buffer): { url?: string; deskItemId?: string } {
       if (error instanceof VideoRouteError) throw error;
       fail(400, 'INVALID_URL', 'url 格式无效');
     }
-    return { url: value.trim() };
+    return { ...common, url: value.trim() };
   }
   if (
     typeof body.desk_item_id !== 'string' ||
@@ -955,7 +1366,7 @@ function startBody(raw: Buffer): { url?: string; deskItemId?: string } {
   ) {
     fail(400, 'INVALID_ARGUMENT', 'desk_item_id 格式无效');
   }
-  return { deskItemId: body.desk_item_id.trim() };
+  return { ...common, deskItemId: body.desk_item_id.trim() };
 }
 
 function parseWebUrl(raw: string): {
@@ -1146,28 +1557,217 @@ function ambiguous(taskIds: string[]): never {
   });
 }
 
+async function startLocalVideoFromDesk(
+  ctx: VideoMcpContext,
+  resolved: VideoMcpDeskInternalItem,
+  startOptions?: ParsedStartVideoRequest
+): Promise<StartVideoResult> {
+  const item = resolved.item;
+  if (item.hidden === true) fail(409, 'ITEM_HIDDEN', '案头条目已隐藏，请先在桌面恢复');
+  if (item.kind !== 'local_video') {
+    fail(409, 'UNSUPPORTED_TASK', 'mode="local_video" 仅支持已入案头的本地视频条目');
+  }
+  const desk = ctx.desk;
+  if (!desk) fail(503, 'FEATURE_UNAVAILABLE', '案头服务不可用');
+  const resolution = await desk.resolveStartDistill(item.id);
+  if (!resolution.ok) {
+    const code = typeof resolution.code === 'string' ? resolution.code : 'INVALID_STATE';
+    if (code === 'NOTE_CONFLICT') {
+      fail(409, 'NOTE_CONFLICT', '成品笔记绑定存在冲突，请先在 Vault 中修复', {
+        candidate_task_ids: item.taskId ? [item.taskId] : []
+      });
+    }
+    if (code === 'ALREADY_DISTILLED') {
+      const linked = item.taskId ? ctx.taskStore?.getTask(item.taskId) ?? null : null;
+      return {
+        ok: true,
+        outcome: 'already_distilled',
+        desk_item_id: item.id,
+        task: linked ? projectVideoTask(linked, ctx) : null,
+        note_rel_path:
+          typeof resolution.noteRelPath === 'string' ? resolution.noteRelPath : (item.noteRelPath ?? null),
+        note_missing: resolution.noteMissing === true || item.noteMissing === true,
+        warnings:
+          resolution.noteMissing === true || item.noteMissing === true
+            ? ['成品笔记待找回，请先在 Vault 中检索']
+            : []
+      };
+    }
+    if (code === 'LOCAL_FILE_MISSING' || code === 'FILE_MISSING') {
+      fail(422, 'SOURCE_MISSING', '案头本地视频原文件不存在或已不可访问');
+    }
+    fail(409, 'INVALID_STATE', '案头本地视频条目当前不可开始蒸馏');
+  }
+  const target = resolution.target as VideoMcpDeskStartTarget;
+  const referencedTaskIds = [
+    ...new Set([
+      ...(target.activeTaskIds ?? []),
+      ...(target.existingTaskId ? [target.existingTaskId] : [])
+    ])
+  ];
+  if (referencedTaskIds.length > 1) ambiguous(referencedTaskIds);
+  if (referencedTaskIds.length === 1) {
+    const existingTask = ctx.taskStore?.getTask(referencedTaskIds[0]!);
+    if (existingTask) {
+      const notePath = item.noteRelPath ?? item.note_rel_path ?? null;
+      if (existingTask.status === 'ready_for_agent' && notePath) {
+        return {
+          ok: true,
+          outcome: 'needs_mark',
+          desk_item_id: item.id,
+          task: projectVideoTask(existingTask, ctx),
+          note_rel_path: notePath,
+          note_missing: false,
+          warnings: ['稿已写成但任务尚未标记完成，请核对后补 mark_task_distilled']
+        };
+      }
+      if (existingTask.status === 'distilled' || notePath || item.noteMissing) {
+        return {
+          ok: true,
+          outcome: 'already_distilled',
+          desk_item_id: item.id,
+          task: projectVideoTask(existingTask, ctx),
+          note_rel_path: notePath,
+          note_missing: !notePath,
+          warnings: notePath ? [] : ['成品笔记待找回，请先在 Vault 中检索']
+        };
+      }
+      return {
+        ok: true,
+        outcome: 'existing',
+        desk_item_id: item.id,
+        task: projectVideoTask(existingTask, ctx),
+        note_rel_path: null,
+        note_missing: false,
+        warnings: [],
+        retry_mode: retryModeForTask(ctx, existingTask)
+      };
+    }
+  }
+  if (!target.localPath || typeof target.localPath !== 'string') {
+    fail(422, 'SOURCE_MISSING', '案头本地视频路径缺失或未校验通过');
+  }
+  const settingsSnapshot = ctx.settings();
+  const contentProfile = (startOptions?.contentProfile ??
+    settingsSnapshot.distill.contentProfile) as DistillContentPresetId | undefined;
+  const contentUseAdvanced = startOptions?.hasAdvancedDetectionOverride
+    ? true
+    : settingsSnapshot.distill.contentUseAdvanced;
+  const captureAudio = effectiveCaptureAudio(
+    contentProfile,
+    startOptions?.captureAudio !== undefined
+      ? startOptions.captureAudio
+      : settingsSnapshot.distill.captureAudio
+  );
+  const asrMode = startOptions?.asrMode ?? settingsSnapshot.asr.mode;
+  const asrProvider =
+    startOptions?.asrProvider ?? resolveVideoMcpAsrProvider(ctx, settingsSnapshot.asr.provider);
+  const [ffmpeg, ffprobe, asr] = await Promise.all([
+    ctx.probes.ffmpeg(),
+    ctx.probes.ffprobe(),
+    captureAudio ? ctx.probes.asr(asrProvider) : Promise.resolve(null)
+  ]);
+  const blockers = [
+    ...probeBlockers(
+      [
+        { component: 'ffmpeg', result: ffmpeg },
+        { component: 'ffprobe', result: ffprobe }
+      ],
+      ctx.platform
+    ),
+    ...(captureAudio && asr ? asrBlockers(asr) : [])
+  ];
+  if (blockers.length > 0) {
+    fail(422, 'DEPENDENCY_MISSING', '开始本地视频拆分前依赖预检失败', {
+      missing: blockers.map((b) => b.component),
+      hint: sanitize(blockers.map((b) => `${b.component}: ${b.hint}`).join('；'), 512)
+    });
+  }
+  const service = ctx.service;
+  if (!service?.submitLocalVideo) {
+    fail(503, 'FEATURE_UNAVAILABLE', '本地视频拆分服务尚未就绪');
+  }
+  const effectiveMaxFrames =
+    startOptions?.maxFrames !== undefined
+      ? startOptions.maxFrames
+      : contentProfile === 'audio_only'
+        ? 0
+        : settingsSnapshot.distill.defaultMaxFrames;
+  const detectionMode = startOptions?.detectionMode ?? settingsSnapshot.distill.defaultDetectionMode;
+  const sensitivity = startOptions?.sensitivity ?? settingsSnapshot.distill.defaultSensitivity;
+  const intervalSeconds = startOptions?.intervalSeconds ?? settingsSnapshot.distill.defaultIntervalSeconds;
+  const started = await service.submitLocalVideo(
+    {
+      filePath: target.localPath,
+      title: target.title || item.title || '本地视频',
+      ...(contentProfile ? { contentProfile } : {}),
+      ...(contentUseAdvanced !== undefined ? { contentUseAdvanced } : {}),
+      ...(detectionMode ? { frameMode: detectionMode, detectionMode } : {}),
+      ...(sensitivity ? { sensitivity } : {}),
+      ...(intervalSeconds !== undefined ? { intervalSeconds } : {}),
+      ...(effectiveMaxFrames !== undefined ? { maxFrames: effectiveMaxFrames } : {}),
+      runAsr: captureAudio && asrMode === 'realtime',
+      asrMode,
+      asrProvider,
+      ...(startOptions?.preSample === true ? { preSample: true } : {})
+    },
+    {
+      expectedSha256: target.sha256,
+      expectedBytes: target.bytes
+    }
+  );
+  if (!started.ok || !started.task) {
+    fail(422, 'START_FAILED', started.error ?? '启动本地视频蒸馏失败');
+  }
+  const attachRes = await desk.attachTaskToItem(item.id, started.task.id, started.task.packId ?? null);
+  const warnings = attachRes.ok === false
+    ? ['DESK_ATTACH_FAILED: 已启动本地视频任务，但案头关联失败']
+    : [];
+  if (attachRes.ok !== false) ctx.notifyDeskChanged?.();
+  return {
+    ok: true,
+    outcome: 'started',
+    desk_item_id: item.id,
+    task: projectVideoTask(ctx.taskStore?.getTask(started.task.id) ?? started.task, ctx),
+    note_rel_path: null,
+    note_missing: false,
+    warnings
+  };
+}
+
 async function resolveExistingForDesk(
   ctx: VideoMcpContext,
-  resolved: VideoMcpDeskInternalItem
+  resolved: VideoMcpDeskInternalItem,
+  startOptions?: ParsedStartVideoRequest
 ): Promise<StartVideoResult> {
   const item = resolved.item;
   if (item.hidden === true) fail(409, 'ITEM_HIDDEN', '案头条目已隐藏，请先在桌面恢复');
   if (item.kind === 'todo') fail(409, 'UNSUPPORTED_TASK', 'Todo 条目不能开始视频蒸馏');
-  if (item.kind === 'local_video')
-    fail(409, 'UNSUPPORTED_TASK', '仅支持网页视频，本地视频请在桌面处理');
-  if (item.kind !== 'web_video') fail(409, 'UNSUPPORTED_TASK', '仅支持网页视频');
+  if (item.kind === 'local_video') {
+    if (startOptions?.modeExplicit && startOptions.mode !== 'local_video') {
+      fail(409, 'UNSUPPORTED_TASK', '本地视频条目仅支持 mode="local_video"');
+    }
+    return runWithSourceStartLock(ctx, `local-desk:${item.id}`, () =>
+      startLocalVideoFromDesk(ctx, resolved, startOptions)
+    );
+  }
+  if (item.kind !== 'web_video') fail(409, 'UNSUPPORTED_TASK', '仅支持网页视频或已入案头的本地视频');
+  if (startOptions?.mode === 'local_video') {
+    fail(409, 'UNSUPPORTED_TASK', 'mode="local_video" 仅支持已入案头的本地视频条目');
+  }
   const itemSourceUrl = resolved.rawSourceUrl ?? item.sourceUrl ?? item.source_url ?? '';
   if (!itemSourceUrl) fail(400, 'INVALID_URL', '案头条目来源链接无效');
   const parsed = parseWebUrl(itemSourceUrl);
   return runWithSourceStartLock(ctx, parsed.sourceKey, () =>
-    resolveExistingForDeskLocked(ctx, resolved, parsed)
+    resolveExistingForDeskLocked(ctx, resolved, parsed, startOptions)
   );
 }
 
 async function resolveExistingForDeskLocked(
   ctx: VideoMcpContext,
   resolved: VideoMcpDeskInternalItem,
-  parsed: { sourceKey: string; sourceUrl: string; canonicalUrl: string; label: string }
+  parsed: { sourceKey: string; sourceUrl: string; canonicalUrl: string; label: string },
+  startOptions?: ParsedStartVideoRequest
 ): Promise<StartVideoResult> {
   const item = resolved.item;
   const liveLookup =
@@ -1180,7 +1780,8 @@ async function resolveExistingForDeskLocked(
   const itemTaskId = currentItem.taskId ?? currentItem.task_id ?? null;
   const itemNoteRelPath = currentItem.noteRelPath ?? currentItem.note_rel_path ?? null;
   const fromTasks = await resolveTaskCandidates(ctx, parsed, currentResolved, {
-    allowDeskMutation: true
+    allowDeskMutation: true,
+    startOptions
   });
   if (fromTasks) return fromTasks;
   const desk = ctx.desk;
@@ -1237,47 +1838,57 @@ async function resolveExistingForDeskLocked(
   if (referencedTaskIds.length === 1) {
     const task = ctx.taskStore?.getTask(referencedTaskIds[0]!);
     if (task) {
-      if (task.status === 'ready_for_agent' && itemNoteRelPath) {
+      const skipFailedDownloadForAutoCapture =
+        startOptions?.mode === 'auto_capture' &&
+        task.source === DOWNLOAD_SOURCE &&
+        RETRYABLE_STATUSES.has(task.status) &&
+        !hasMaterial(ctx, task);
+      if (!skipFailedDownloadForAutoCapture) {
+        if (task.status === 'ready_for_agent' && itemNoteRelPath) {
+          return {
+            ok: true,
+            outcome: 'needs_mark',
+            desk_item_id: item.id,
+            task: projectVideoTask(task, ctx),
+            note_rel_path: itemNoteRelPath,
+            note_missing: false,
+            warnings: ['稿已写成但任务尚未标记完成，请核对后补 mark_task_distilled']
+          };
+        }
+        if (task.status === 'distilled' || itemNoteRelPath || currentItem.noteMissing) {
+          return {
+            ok: true,
+            outcome: 'already_distilled',
+            desk_item_id: item.id,
+            task: projectVideoTask(task, ctx),
+            note_rel_path: itemNoteRelPath,
+            note_missing: !itemNoteRelPath,
+            warnings: itemNoteRelPath ? [] : ['成品笔记待找回，请先在 Vault 中检索']
+          };
+        }
+        const bound = await bindDeskItemForTask(ctx, parsed, task, currentResolved, false);
+        if (bound.changed) ctx.notifyDeskChanged?.();
         return {
           ok: true,
-          outcome: 'needs_mark',
-          desk_item_id: item.id,
+          outcome: 'existing',
+          desk_item_id: bound.desk_item_id ?? item.id,
           task: projectVideoTask(task, ctx),
-          note_rel_path: itemNoteRelPath,
+          note_rel_path: null,
           note_missing: false,
-          warnings: ['稿已写成但任务尚未标记完成，请核对后补 mark_task_distilled']
+          warnings: bound.warnings,
+          retry_mode: retryModeForTask(ctx, task)
         };
       }
-      if (task.status === 'distilled' || itemNoteRelPath || currentItem.noteMissing) {
-        return {
-          ok: true,
-          outcome: 'already_distilled',
-          desk_item_id: item.id,
-          task: projectVideoTask(task, ctx),
-          note_rel_path: itemNoteRelPath,
-          note_missing: !itemNoteRelPath,
-          warnings: itemNoteRelPath ? [] : ['成品笔记待找回，请先在 Vault 中检索']
-        };
-      }
-      const bound = await bindDeskItemForTask(ctx, parsed, task, currentResolved, false);
-      if (bound.changed) ctx.notifyDeskChanged?.();
-      return {
-        ok: true,
-        outcome: 'existing',
-        desk_item_id: bound.desk_item_id ?? item.id,
-        task: projectVideoTask(task, ctx),
-        note_rel_path: null,
-        note_missing: false,
-        warnings: bound.warnings,
-        retry_mode: retryModeForTask(ctx, task)
-      };
     }
   }
+  const rawTargetUrl = currentResolved.rawSourceUrl ?? target.sourceUrl;
   return startNewVideo(ctx, {
     parsed,
+    rawTargetUrl,
     deskItem: currentResolved,
     title: sanitizeSourceDisplayTitle(target.title, target.sourceUrl) || parsed.label,
-    projectId: target.projectId
+    projectId: target.projectId,
+    startOptions
   });
 }
 
@@ -1327,31 +1938,178 @@ async function resolveHiddenSourceItemForUrl(
 
 interface StartNewInput {
   parsed: { sourceKey: string; sourceUrl: string; canonicalUrl: string; label: string };
+  rawTargetUrl?: string;
   deskItem: VideoMcpDeskInternalItem | null;
   title: string;
   projectId?: string | null;
+  startOptions?: ParsedStartVideoRequest;
+}
+
+function rethrowForegroundError(error: unknown): never {
+  if (error instanceof ForegroundDistillError) {
+    fail(error.status, error.code, error.message, error.extra);
+  }
+  if (
+    error &&
+    typeof error === 'object' &&
+    typeof (error as { status?: unknown }).status === 'number' &&
+    typeof (error as { code?: unknown }).code === 'string'
+  ) {
+    const typed = error as {
+      status: number;
+      code: string;
+      message?: string;
+      extra?: Partial<McpRouteError>;
+    };
+    fail(typed.status, typed.code, typed.message ?? '前台蒸馏失败', typed.extra ?? {});
+  }
+  throw error;
+}
+
+async function startNewAutoCapture(
+  ctx: VideoMcpContext,
+  input: StartNewInput
+): Promise<StartVideoResult> {
+  const settingsSnapshot = ctx.settings();
+  const opts = input.startOptions;
+  const contentProfile = (opts?.contentProfile ??
+    settingsSnapshot.distill.contentProfile) as DistillContentPresetId | undefined;
+  const contentUseAdvanced = opts?.hasAdvancedDetectionOverride
+    ? true
+    : settingsSnapshot.distill.contentUseAdvanced;
+  const captureAudio = effectiveCaptureAudio(
+    contentProfile,
+    opts?.captureAudio !== undefined ? opts.captureAudio : settingsSnapshot.distill.captureAudio
+  );
+  const asrMode = opts?.asrMode ?? settingsSnapshot.asr.mode;
+  const asrProvider =
+    opts?.asrProvider ?? resolveVideoMcpAsrProvider(ctx, settingsSnapshot.asr.provider);
+  await assertStartDependencies(ctx, captureAudio, asrProvider, 'auto_capture');
+  const foreground = ctx.foreground;
+  if (!foreground) {
+    fail(503, 'FEATURE_UNAVAILABLE', '前台内置浏览器蒸馏控制器尚未就绪');
+  }
+  const targetUrl = input.rawTargetUrl ?? input.parsed.sourceUrl;
+  if (opts?.preSample === true && opts?.allowViewportFallback === true) {
+    fail(
+      400,
+      'INVALID_ARGUMENT',
+      'pre_sample=true 必须绑定可定位的视频播放器并确认回零，禁止与 allow_viewport_fallback=true 同时使用'
+    );
+  }
+  const title = sanitizeSourceDisplayTitle(input.title, targetUrl) || input.parsed.label;
+  const effectiveMaxFrames =
+    opts?.maxFrames !== undefined
+      ? opts.maxFrames
+      : contentProfile === 'audio_only'
+        ? 0
+        : settingsSnapshot.distill.defaultMaxFrames;
+  let fgResult: ForegroundDistillStartResult;
+  try {
+    fgResult = await foreground.start({
+      url: targetUrl,
+      title,
+      course: title,
+      lesson: title,
+      ...(contentProfile ? { contentProfile } : {}),
+      ...(effectiveMaxFrames !== undefined ? { maxFrames: effectiveMaxFrames } : {}),
+      ...(contentUseAdvanced !== undefined ? { contentUseAdvanced } : {}),
+      ...(opts?.detectionMode
+        ? { detectionMode: opts.detectionMode }
+        : settingsSnapshot.distill.defaultDetectionMode
+          ? { detectionMode: settingsSnapshot.distill.defaultDetectionMode }
+          : {}),
+      ...(opts?.sensitivity
+        ? { sensitivity: opts.sensitivity }
+        : settingsSnapshot.distill.defaultSensitivity
+          ? { sensitivity: settingsSnapshot.distill.defaultSensitivity }
+          : {}),
+      ...(opts?.intervalSeconds !== undefined
+        ? { intervalSeconds: opts.intervalSeconds }
+        : settingsSnapshot.distill.defaultIntervalSeconds !== undefined
+          ? { intervalSeconds: settingsSnapshot.distill.defaultIntervalSeconds }
+          : {}),
+      captureAudio,
+      asrMode,
+      asrProvider,
+      ...(opts?.outputMuted !== undefined ? { outputMuted: opts.outputMuted } : {}),
+      ...(opts?.playbackRate !== undefined ? { playbackRate: opts.playbackRate } : {}),
+      ...(opts?.autoPlay !== undefined ? { autoPlay: opts.autoPlay } : {}),
+      ...(opts?.autoFinalizeOnEnded !== undefined
+        ? { autoFinalizeOnEnded: opts.autoFinalizeOnEnded }
+        : {}),
+      ...(opts?.autoRunOfflineAsr !== undefined
+        ? { autoRunOfflineAsr: opts.autoRunOfflineAsr }
+        : {}),
+      ...(opts?.allowViewportFallback !== undefined
+        ? { allowViewportFallback: opts.allowViewportFallback }
+        : {}),
+      ...(opts?.preSample === true ? { preSample: true } : {})
+    });
+  } catch (error) {
+    rethrowForegroundError(error);
+  }
+  const task = ctx.taskStore?.getTask(fgResult.task.id) ?? fgResult.task;
+  const bound = await bindDeskItemForTask(ctx, input.parsed, task, input.deskItem, true);
+  if (bound.changed) ctx.notifyDeskChanged?.();
+  return {
+    ok: true,
+    outcome: fgResult.reused ? 'existing' : 'started',
+    desk_item_id: bound.desk_item_id,
+    task: projectVideoTask(task, ctx),
+    note_rel_path: null,
+    note_missing: false,
+    warnings: bound.warnings,
+    foreground_control: fgResult.foreground_control
+  };
 }
 
 async function startNewVideo(
   ctx: VideoMcpContext,
   input: StartNewInput
 ): Promise<StartVideoResult> {
+  if (input.startOptions?.mode === 'auto_capture') {
+    return startNewAutoCapture(ctx, input);
+  }
   const settingsSnapshot = ctx.settings();
-  const contentProfile = settingsSnapshot.distill
-    .contentProfile as StartWebDistillInput['contentProfile'];
+  const opts = input.startOptions;
+  const contentProfile = (opts?.contentProfile ??
+    settingsSnapshot.distill.contentProfile) as StartWebDistillInput['contentProfile'];
+  const contentUseAdvanced = opts?.hasAdvancedDetectionOverride
+    ? true
+    : settingsSnapshot.distill.contentUseAdvanced;
   const captureAudio = effectiveCaptureAudio(
     contentProfile,
-    settingsSnapshot.distill.captureAudio
+    opts?.captureAudio !== undefined ? opts.captureAudio : settingsSnapshot.distill.captureAudio
   );
-  const asrProvider = resolveVideoMcpAsrProvider(ctx, settingsSnapshot.asr.provider);
-  await assertStartDependencies(ctx, captureAudio, asrProvider);
+  const asrMode = opts?.asrMode ?? settingsSnapshot.asr.mode;
+  const asrProvider =
+    opts?.asrProvider ?? resolveVideoMcpAsrProvider(ctx, settingsSnapshot.asr.provider);
+  const detectionMode = opts?.detectionMode ?? settingsSnapshot.distill.defaultDetectionMode;
+  const sensitivity = opts?.sensitivity ?? settingsSnapshot.distill.defaultSensitivity;
+  const intervalSeconds = opts?.intervalSeconds ?? settingsSnapshot.distill.defaultIntervalSeconds;
+  await assertStartDependencies(ctx, captureAudio, asrProvider, 'download_url');
   const service = ctx.service;
   if (!service) fail(503, 'FEATURE_UNAVAILABLE', 'video-distill 插件尚未就绪');
   const title = sanitizeSourceDisplayTitle(input.title, input.parsed.sourceUrl) || input.parsed.label;
+  const effectiveMaxFrames =
+    opts?.maxFrames !== undefined
+      ? opts.maxFrames
+      : contentProfile === 'audio_only'
+        ? 0
+        : settingsSnapshot.distill.defaultMaxFrames;
   const started = await startDownload(ctx, service, input.parsed.sourceUrl, title, undefined, {
     settings: settingsSnapshot,
+    contentProfile,
+    ...(effectiveMaxFrames !== undefined ? { maxFrames: effectiveMaxFrames } : {}),
+    contentUseAdvanced,
+    detectionMode,
+    sensitivity,
+    intervalSeconds,
     captureAudio,
-    asrProvider
+    asrMode,
+    asrProvider,
+    ...(opts?.preSample === true ? { preSample: true } : {})
   });
   if (!started.ok || !started.task) {
     const startCode = (started as { code?: unknown }).code;
@@ -1364,6 +2122,12 @@ async function startNewVideo(
             : (started.error ?? 'yt-dlp 探测失败'),
           512
         )
+      });
+    }
+    if (DOWNLOAD_REJECTED_RE.test(String(started.error ?? ''))) {
+      fail(422, 'DOWNLOAD_REJECTED', started.error ?? '视频下载被站点拒绝或需要登录', {
+        hint: '可改用 start_video_distill(..., mode="auto_capture", output_muted=true) 通过已登录内置浏览器采集',
+        next_action: DOWNLOAD_REJECTED_NEXT_ACTION
       });
     }
     fail(422, 'START_FAILED', started.error ?? '开始下载失败');
@@ -1423,8 +2187,24 @@ function resolveVideoMcpAsrProvider(
 async function assertStartDependencies(
   ctx: VideoMcpContext,
   needsAsr = true,
-  asrProvider?: AsrProvider
+  asrProvider?: AsrProvider,
+  mode: 'download_url' | 'auto_capture' = 'download_url'
 ): Promise<void> {
+  if (mode === 'auto_capture') {
+    if (!needsAsr) return;
+    const asr = await ctx.probes.asr(asrProvider ?? resolveVideoMcpAsrProvider(ctx));
+    const blockers = asrBlockers(asr);
+    if (blockers.length > 0) {
+      fail(422, 'DEPENDENCY_MISSING', '开始前台蒸馏前 ASR 依赖预检失败', {
+        missing: blockers.map((blocker) => blocker.component),
+        hint: sanitize(
+          blockers.map((blocker) => `${blocker.component}: ${blocker.hint}`).join('；'),
+          512
+        )
+      });
+    }
+    return;
+  }
   const [ytDlp, ffmpeg, ffprobe, asr] = await Promise.all([
     ctx.probes.ytDlp(),
     ctx.probes.ffmpeg(),
@@ -1465,18 +2245,37 @@ async function startDownload(
   resumeTaskId?: string,
   snapshot?: {
     settings: VideoMcpSettingsSnapshot;
+    contentProfile?: StartWebDistillInput['contentProfile'];
+    maxFrames?: number;
+    contentUseAdvanced?: boolean;
+    detectionMode?: StartWebDistillInput['frameMode'];
+    sensitivity?: StartWebDistillInput['sensitivity'];
+    intervalSeconds?: number;
     captureAudio: boolean;
+    asrMode?: 'realtime' | 'offline';
     asrProvider: AsrProvider;
+    preSample?: boolean;
   }
 ): Promise<DistillTaskActionResult> {
   const settings = snapshot?.settings ?? ctx.settings();
-  const contentProfile = settings.distill
-    .contentProfile as StartWebDistillInput['contentProfile'];
+  const contentProfile = (snapshot?.contentProfile ??
+    settings.distill.contentProfile) as StartWebDistillInput['contentProfile'];
+  const contentUseAdvanced = snapshot?.contentUseAdvanced ?? settings.distill.contentUseAdvanced;
+  const detectionMode = snapshot?.detectionMode ?? settings.distill.defaultDetectionMode;
+  const sensitivity = snapshot?.sensitivity ?? settings.distill.defaultSensitivity;
+  const intervalSeconds = snapshot?.intervalSeconds ?? settings.distill.defaultIntervalSeconds;
   const captureAudio =
     snapshot?.captureAudio ??
     effectiveCaptureAudio(contentProfile, settings.distill.captureAudio);
+  const asrMode = snapshot?.asrMode ?? settings.asr.mode;
   const resolvedAsrProvider =
     snapshot?.asrProvider ?? resolveVideoMcpAsrProvider(ctx, settings.asr.provider);
+  const resolvedMaxFrames =
+    snapshot?.maxFrames !== undefined
+      ? snapshot.maxFrames
+      : contentProfile === 'audio_only'
+        ? 0
+        : settings.distill.defaultMaxFrames;
   const safeTitle = sanitizeSourceDisplayTitle(title, url) || safeLabelForUrl(url);
   const input: StartWebDistillInput = {
     mode: 'download_url',
@@ -1484,14 +2283,16 @@ async function startDownload(
     title: safeTitle,
     course: safeTitle,
     contentProfile,
-    contentUseAdvanced: settings.distill.contentUseAdvanced,
-    frameMode: settings.distill.defaultDetectionMode,
-    detectionMode: settings.distill.defaultDetectionMode,
-    sensitivity: settings.distill.defaultSensitivity,
-    intervalSeconds: settings.distill.defaultIntervalSeconds,
+    ...(resolvedMaxFrames !== undefined ? { maxFrames: resolvedMaxFrames } : {}),
+    contentUseAdvanced,
+    frameMode: detectionMode,
+    detectionMode,
+    sensitivity,
+    intervalSeconds,
     captureAudio,
-    asrMode: settings.asr.mode,
+    asrMode,
     asrProvider: resolvedAsrProvider,
+    ...(snapshot?.preSample === true ? { preSample: true } : {}),
     ...(resumeTaskId ? { resumeTaskId } : {})
   };
   return service.startWebDistill(input);
@@ -1545,19 +2346,29 @@ async function startVideo(ctx: VideoMcpContext, raw: Buffer): Promise<StartVideo
   if (input.deskItemId) {
     if (!ctx.desk) fail(503, 'FEATURE_UNAVAILABLE', '案头服务不可用');
     const resolved = await findDeskItemInternal(ctx, input.deskItemId);
-    return resolveExistingForDesk(ctx, resolved);
+    return resolveExistingForDesk(ctx, resolved, input);
   }
   if (!input.url) fail(400, 'INVALID_ARGUMENT', '缺少 url');
-  const parsed = parseWebUrl(input.url);
+  let targetUrl = input.url;
+  if (isDouyinShortUrl(targetUrl)) {
+    const resolvedShort = await (ctx.resolveDouyinShortUrl ?? resolveDouyinShortUrl)(targetUrl);
+    if (!resolvedShort.ok) {
+      fail(422, resolvedShort.code, resolvedShort.error, {
+        hint: '请复制抖音视频详情页完整链接（含 /video/）后重试'
+      });
+    }
+    targetUrl = resolvedShort.canonicalUrl;
+  }
+  const parsed = parseWebUrl(targetUrl);
   return runWithSourceStartLock(ctx, parsed.sourceKey, async () => {
     const deskEntry = await findSourceDeskItemInternal(ctx, parsed);
     if (deskEntry?.item.hidden === true) {
       return resolveHiddenSourceItemForUrl(ctx, parsed, deskEntry.item);
     }
     if (deskEntry) {
-      return resolveExistingForDeskLocked(ctx, deskEntry, parsed);
+      return resolveExistingForDeskLocked(ctx, deskEntry, parsed, input);
     }
-    const candidate = await resolveTaskCandidates(ctx, parsed, null);
+    const candidate = await resolveTaskCandidates(ctx, parsed, null, { startOptions: input });
     if (candidate) {
       if (candidate.desk_item_id && ctx.desk) {
         const liveLookup =
@@ -1577,12 +2388,14 @@ async function startVideo(ctx: VideoMcpContext, raw: Buffer): Promise<StartVideo
       if (rechecked.item.hidden === true) {
         return resolveHiddenSourceItemForUrl(ctx, parsed, rechecked.item);
       }
-      return resolveExistingForDeskLocked(ctx, rechecked, parsed);
+      return resolveExistingForDeskLocked(ctx, rechecked, parsed, input);
     }
     return startNewVideo(ctx, {
       parsed,
+      rawTargetUrl: targetUrl,
       deskItem: null,
-      title: parsed.label
+      title: parsed.label,
+      startOptions: input
     });
   });
 }
@@ -1682,10 +2495,11 @@ async function resolveTaskCandidates(
   ctx: VideoMcpContext,
   parsed: { sourceKey: string; sourceUrl: string; canonicalUrl: string; label: string },
   deskEntry: VideoMcpDeskInternalItem | null,
-  options: { allowDeskMutation?: boolean } = {}
+  options: { allowDeskMutation?: boolean; startOptions?: ParsedStartVideoRequest } = {}
 ): Promise<StartVideoResult | null> {
   const deskItem = deskEntry?.item ?? null;
   const allowDeskMutation = options.allowDeskMutation !== false && deskItem?.hidden !== true;
+  const startOptions = options.startOptions;
   const groups = await sourceTasks(ctx, parsed.sourceKey);
   const conflictIds = [
     ...new Set([
@@ -1737,6 +2551,33 @@ async function resolveTaskCandidates(
   if (groups.active.length > 1) ambiguous(groups.active.map((task) => task.id));
   if (groups.active.length === 1) {
     const task = groups.active[0]!;
+    let foregroundControl = ctx.foreground?.getSnapshot?.(task.id) ?? undefined;
+    if (startOptions?.mode === 'auto_capture' && foregroundControl && ctx.foreground) {
+      try {
+        const reused = await ctx.foreground.start({
+          url: deskEntry?.rawSourceUrl ?? startOptions.url ?? parsed.sourceUrl,
+          ...(startOptions.outputMuted !== undefined
+            ? { outputMuted: startOptions.outputMuted }
+            : {}),
+          ...(startOptions.playbackRate !== undefined
+            ? { playbackRate: startOptions.playbackRate }
+            : {}),
+          ...(startOptions.autoPlay !== undefined ? { autoPlay: startOptions.autoPlay } : {}),
+          ...(startOptions.autoFinalizeOnEnded !== undefined
+            ? { autoFinalizeOnEnded: startOptions.autoFinalizeOnEnded }
+            : {}),
+          ...(startOptions.autoRunOfflineAsr !== undefined
+            ? { autoRunOfflineAsr: startOptions.autoRunOfflineAsr }
+            : {}),
+          ...(startOptions.allowViewportFallback !== undefined
+            ? { allowViewportFallback: startOptions.allowViewportFallback }
+            : {})
+        });
+        foregroundControl = reused.foreground_control;
+      } catch (error) {
+        rethrowForegroundError(error);
+      }
+    }
     const bound = allowDeskMutation
       ? await bindDeskItemForTask(ctx, parsed, task, deskEntry, true)
       : { desk_item_id: deskItem?.id ?? null, warnings: [], changed: false };
@@ -1749,12 +2590,19 @@ async function resolveTaskCandidates(
       note_rel_path: null,
       note_missing: false,
       warnings: bound.warnings,
-      retry_mode: retryModeForTask(ctx, task)
+      retry_mode: retryModeForTask(ctx, task),
+      ...(foregroundControl ? { foreground_control: foregroundControl } : {})
     };
   }
-  if (groups.retryable.length > 1) ambiguous(groups.retryable.map((task) => task.id));
-  if (groups.retryable.length === 1) {
-    const task = groups.retryable[0]!;
+  const retryable =
+    startOptions?.mode === 'auto_capture'
+      ? groups.retryable.filter(
+          (task) => !(task.source === DOWNLOAD_SOURCE && !hasMaterial(ctx, task))
+        )
+      : groups.retryable;
+  if (retryable.length > 1) ambiguous(retryable.map((task) => task.id));
+  if (retryable.length === 1) {
+    const task = retryable[0]!;
     const bound = allowDeskMutation
       ? await bindDeskItemForTask(ctx, parsed, task, deskEntry, true)
       : { desk_item_id: deskItem?.id ?? null, warnings: [], changed: false };
@@ -2003,6 +2851,9 @@ async function retryDownloadVideo(
         taskId,
         {
           settings: settingsSnapshot,
+          ...(liveBefore.maxFrames !== undefined && liveBefore.maxFrames !== null
+            ? { maxFrames: liveBefore.maxFrames }
+            : {}),
           captureAudio: effectiveCapture,
           asrProvider: parseAsrProviderValue(liveBefore.asrProvider) ?? asrProvider
         }
@@ -2188,22 +3039,44 @@ async function cancelVideo(
     return { ok: true, outcome: 'already_cancelled', task: projectVideoTask(task, ctx) };
   }
   if (task.kind !== 'web_distill') {
-    fail(409, 'UNSUPPORTED_TASK', '只有网页视频下载或离线转写任务支持取消', { task_id: taskId });
+    fail(409, 'UNSUPPORTED_TASK', '只有网页视频采集、下载或离线转写任务支持取消', { task_id: taskId });
   }
   const asrRunning = isOfflineAsrRunning(ctx, task);
-  if (task.source !== DOWNLOAD_SOURCE && !asrRunning) {
-    fail(409, 'UNSUPPORTED_TASK', '只支持取消 URL 下载或离线转写任务', { task_id: taskId });
+  const captureRunning = isCancellableCaptureLifecycle(ctx, task);
+  const webAutoRunning =
+    task.source === 'web-auto-capture' && ctx.service?.isRunningTask?.(taskId) === true;
+  if (task.source !== DOWNLOAD_SOURCE && !asrRunning && !captureRunning && !webAutoRunning) {
+    const lifecycle = ctx.service?.getCaptureLifecycle?.(taskId) ?? null;
+    fail(409, 'UNSUPPORTED_TASK', '只支持取消运行中的网页采集、URL 下载或离线转写任务', {
+      task_id: taskId,
+      ...(lifecycle ? { phase: lifecycle.phase, allowed_actions: lifecycle.allowedActions } : {})
+    });
   }
   const activeLease = getActiveTaskOperation('video-distill-task', taskId);
-  if (activeLease && activeLease.kind !== 'asr') {
+  if (activeLease && activeLease.kind !== 'asr' && !captureRunning) {
     fail(409, 'INVALID_STATE', '任务正被其他操作占用，无法取消', { task_id: taskId });
   }
   const downloadRunning = isCancellableNow(ctx, task);
-  if (!downloadRunning && !asrRunning) {
-    fail(409, 'INVALID_STATE', '该任务当前不在运行中', { task_id: taskId });
+  if (!downloadRunning && !asrRunning && !captureRunning && !webAutoRunning) {
+    const lifecycle = ctx.service?.getCaptureLifecycle?.(taskId) ?? null;
+    fail(409, 'INVALID_STATE', '该任务当前不在运行中', {
+      task_id: taskId,
+      ...(lifecycle ? { phase: lifecycle.phase, allowed_actions: lifecycle.allowedActions } : {})
+    });
   }
   if (!ctx.service) fail(503, 'FEATURE_UNAVAILABLE', 'video-distill 插件尚未就绪');
-  const result = ctx.service.cancelTask(taskId);
+  // Best-effort pause ONLY for a foreground controlled player before freezing the task.
+  const preCancelLifecycle = ctx.service.getCaptureLifecycle?.(taskId) ?? null;
+  if (captureRunning && preCancelLifecycle?.kind === 'foreground' && ctx.foreground) {
+    try {
+      await ctx.foreground.control({ action: 'pause', taskId });
+    } catch {
+      // Never block task cancellation if the page is already gone or switched.
+    }
+  }
+  const result = ctx.service.cancelTaskAsync
+    ? await ctx.service.cancelTaskAsync(taskId)
+    : ctx.service.cancelTask(taskId);
   if (!result.ok || !result.task) {
     fail(409, 'INVALID_STATE', '取消任务失败', { task_id: taskId });
   }
@@ -2255,6 +3128,175 @@ export function readVideoNote(ctx: VideoMcpContext, bodyInput: unknown): ReadNot
   };
 }
 
+function parseContinueStrategy(raw: unknown): PreSampleStrategy {
+  if (raw === undefined) return {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    fail(400, 'INVALID_ARGUMENT', 'strategy 必须是 JSON 对象');
+  }
+  const obj = raw as Record<string, unknown>;
+  onlyKeys(obj, CONTROL_STRATEGY_KEYS);
+  const strategy: PreSampleStrategy = {};
+  if (Object.prototype.hasOwnProperty.call(obj, 'content_profile')) {
+    if (!isDistillContentPresetId(obj.content_profile)) {
+      fail(
+        400,
+        'INVALID_ARGUMENT',
+        'strategy.content_profile 必须是 slides / talking_head / short_action / code_demo / long_lecture / audio_only 之一'
+      );
+    }
+    strategy.contentProfile = obj.content_profile;
+  }
+  if (Object.prototype.hasOwnProperty.call(obj, 'capture_audio')) {
+    strategy.captureAudio = readOptionalBoolean(obj, 'capture_audio');
+  }
+  if (Object.prototype.hasOwnProperty.call(obj, 'asr_mode')) {
+    strategy.asrMode = readOptionalEnum(obj, 'asr_mode', VALID_ASR_MODES);
+  }
+  if (Object.prototype.hasOwnProperty.call(obj, 'asr_provider')) {
+    strategy.asrProvider = readOptionalEnum(obj, 'asr_provider', VALID_ASR_PROVIDERS);
+  }
+  if (Object.prototype.hasOwnProperty.call(obj, 'detection_mode')) {
+    strategy.detectionMode = readOptionalEnum(obj, 'detection_mode', VALID_DETECTION_MODES);
+    strategy.contentUseAdvanced = true;
+  }
+  if (Object.prototype.hasOwnProperty.call(obj, 'sensitivity')) {
+    strategy.sensitivity = readOptionalEnum(obj, 'sensitivity', VALID_SENSITIVITIES);
+    strategy.contentUseAdvanced = true;
+  }
+  if (Object.prototype.hasOwnProperty.call(obj, 'interval_seconds')) {
+    strategy.intervalSeconds = readOptionalNumber(obj, 'interval_seconds', 3, 300);
+    strategy.contentUseAdvanced = true;
+  }
+  if (Object.prototype.hasOwnProperty.call(obj, 'max_frames')) {
+    const rawMax = obj.max_frames;
+    if (typeof rawMax !== 'number' || !Number.isSafeInteger(rawMax) || rawMax < 0) {
+      fail(400, 'INVALID_ARGUMENT', 'strategy.max_frames 必须是非负安全整数（0 表示不限帧数）');
+    }
+    strategy.maxFrames = rawMax;
+  }
+  return strategy;
+}
+
+async function controlVideo(
+  ctx: VideoMcpContext,
+  raw: Buffer
+): Promise<Record<string, unknown>> {
+  const body = parseBody(raw);
+  onlyKeys(body, CONTROL_ALLOWED_KEYS);
+  const action = readOptionalEnum(body, 'action', CONTROL_ACTIONS);
+  if (!action) {
+    fail(
+      400,
+      'INVALID_ARGUMENT',
+      'action 必须是 update / play / pause / stop / finish_preparation / continue_capture 之一'
+    );
+  }
+  const taskId = Object.prototype.hasOwnProperty.call(body, 'task_id')
+    ? taskIdOf(body.task_id)
+    : undefined;
+  const presentUpdateKeys = CONTROL_UPDATE_KEYS.filter((key) =>
+    Object.prototype.hasOwnProperty.call(body, key)
+  );
+  // Route `continue_capture` BEFORE requiring ctx.foreground so download_url and
+  // local_video pre-sample tasks work even when the foreground controller is absent/idle.
+  if (action === 'continue_capture') {
+    if (presentUpdateKeys.length > 0) {
+      fail(400, 'INVALID_ARGUMENT', `action="continue_capture" 不接受参数：${presentUpdateKeys.join(', ')}`);
+    }
+    if (!taskId) fail(400, 'INVALID_ARGUMENT', 'action="continue_capture" 必须提供 task_id');
+    const strategy = parseContinueStrategy(body.strategy);
+    if (!ctx.service?.continuePreSample) {
+      fail(503, 'FEATURE_UNAVAILABLE', '预采样继续采集服务尚未就绪');
+    }
+    const continued = await ctx.service.continuePreSample(taskId, strategy);
+    if (!continued.ok) {
+      const code = continued.code ?? 'INVALID_STATE';
+      const status =
+        code === 'TASK_NOT_FOUND'
+          ? 404
+          : code === 'INVALID_ARGUMENT'
+            ? 400
+            : code === 'SOURCE_MISSING' || code === 'SEEK_TO_START_FAILED'
+              ? 422
+              : code === 'FEATURE_UNAVAILABLE'
+                ? 503
+                : 409;
+      fail(status, code, continued.error ?? '继续采集失败', { task_id: taskId });
+    }
+    if (continued.task && continued.task.id !== taskId) {
+      fail(
+        409,
+        'TASK_BUSY',
+        `续采返回的任务（${continued.task.id}）与目标预采样任务（${taskId}）不一致，已拒绝误报成功`,
+        { task_id: taskId }
+      );
+    }
+    const updatedTask = ctx.taskStore?.getTask(taskId) ?? continued.task ?? null;
+    if (updatedTask) ctx.onTasksChanged?.(taskId);
+    return {
+      ok: true,
+      action: 'continue_capture',
+      task_id: taskId,
+      ...(updatedTask ? { task: projectVideoTask(updatedTask, ctx) } : {})
+    };
+  }
+  if (Object.prototype.hasOwnProperty.call(body, 'strategy')) {
+    fail(400, 'INVALID_ARGUMENT', `action="${action}" 不接受参数：strategy`);
+  }
+  if (action === 'update') {
+    if (presentUpdateKeys.length === 0) {
+      fail(400, 'INVALID_ARGUMENT', 'control_video_distill action="update" 至少需要提供一个修改项');
+    }
+  } else if (action === 'stop') {
+    const disallowed = presentUpdateKeys.filter((key) => key !== 'auto_run_offline_asr');
+    if (disallowed.length > 0) {
+      fail(400, 'INVALID_ARGUMENT', `action="stop" 不接受参数：${disallowed.join(', ')}`);
+    }
+  } else if (presentUpdateKeys.length > 0) {
+    fail(400, 'INVALID_ARGUMENT', `action="${action}" 不接受参数：${presentUpdateKeys.join(', ')}`);
+  }
+  const outputMuted = readOptionalBoolean(body, 'output_muted');
+  const playbackRate = readOptionalNumber(body, 'playback_rate', 0.25, 4);
+  const autoFinalizeOnEnded = readOptionalBoolean(body, 'auto_finalize_on_ended');
+  const autoRunOfflineAsr = readOptionalBoolean(body, 'auto_run_offline_asr');
+  const foreground = ctx.foreground;
+  if (!foreground) {
+    fail(503, 'FEATURE_UNAVAILABLE', '前台内置浏览器蒸馏控制器尚未就绪');
+  }
+  let result: ForegroundControlActionResult;
+  try {
+    result = await foreground.control({
+      action,
+      ...(taskId ? { taskId } : {}),
+      ...(outputMuted !== undefined ? { outputMuted } : {}),
+      ...(playbackRate !== undefined ? { playbackRate } : {}),
+      ...(autoFinalizeOnEnded !== undefined ? { autoFinalizeOnEnded } : {}),
+      ...(autoRunOfflineAsr !== undefined ? { autoRunOfflineAsr } : {})
+    });
+  } catch (error) {
+    rethrowForegroundError(error);
+  }
+  return {
+    ok: true,
+    action: result.action,
+    task_id: result.task_id,
+    ...(result.stopped !== undefined ? { stopped: result.stopped } : {}),
+    ...(result.finalizing !== undefined ? { finalizing: result.finalizing } : {}),
+    ...(result.already_stopped !== undefined ? { already_stopped: result.already_stopped } : {}),
+    ...(result.phase !== undefined ? { phase: result.phase } : {}),
+    ...(result.allowed_actions?.length ? { allowed_actions: result.allowed_actions } : {}),
+    ...(result.offline_asr_triggered !== undefined
+      ? { offline_asr_triggered: result.offline_asr_triggered }
+      : {}),
+    ...(result.tail_confirmed !== undefined ? { tail_confirmed: result.tail_confirmed } : {}),
+    ...(result.warnings?.length
+      ? { warnings: result.warnings.map((item) => sanitize(item, 240)) }
+      : {}),
+    ...(result.task ? { task: projectVideoTask(result.task, ctx) } : {}),
+    ...(result.foreground_control ? { foreground_control: result.foreground_control } : {})
+  };
+}
+
 function respondError(error: VideoRouteError): { status: number; body: McpRouteError } {
   const code = error.code;
   const safe = sanitize(error.message, SAFE_ERROR_LIMIT);
@@ -2265,7 +3307,12 @@ function respondError(error: VideoRouteError): { status: number; body: McpRouteE
       code,
       error: safe,
       ...(error.extra.hint ? { hint: sanitize(error.extra.hint, 512) } : {}),
+      ...(error.extra.next_action ? { next_action: sanitize(error.extra.next_action, 512) } : {}),
       ...(error.extra.task_id ? { task_id: error.extra.task_id } : {}),
+      ...(error.extra.phase ? { phase: error.extra.phase } : {}),
+      ...(error.extra.allowed_actions?.length
+        ? { allowed_actions: error.extra.allowed_actions }
+        : {}),
       ...(error.extra.missing?.length ? { missing: error.extra.missing } : {}),
       ...(error.extra.candidate_task_ids?.length
         ? { candidate_task_ids: error.extra.candidate_task_ids }
@@ -2288,7 +3335,8 @@ export async function handleVideoMcpRoute(
   ctx: VideoMcpContext,
   methodRaw: string,
   pathname: string,
-  raw: Buffer | null
+  raw: Buffer | null,
+  query?: URLSearchParams
 ): Promise<{ status: number; body: Record<string, unknown> } | null> {
   const method = methodRaw.toUpperCase();
   try {
@@ -2298,8 +3346,30 @@ export async function handleVideoMcpRoute(
         platform: ctx.platform,
         probes: ctx.probes,
         plugins: ctx.plugins,
-        capabilities: ctx.resolveCapabilities()
+        capabilities: ctx.resolveCapabilities(),
+        ...(ctx.build !== undefined ? { build: ctx.build } : {})
       });
+      if (query?.get('include_player') === 'true') {
+        const snapshot = ctx.settings?.();
+        const extra = ctx.readPlayerStatus ? await ctx.readPlayerStatus() : null;
+        const lifecycle = ctx.service?.getCaptureLifecycle?.() ?? null;
+        const body: Record<string, unknown> = {
+          ...(status as unknown as Record<string, unknown>),
+          player:
+            extra && typeof extra.player === 'object' && extra.player !== null
+              ? extra.player
+              : (extra ?? { found: false, visible: false, stale: true }),
+          foreground:
+            extra && 'foreground' in extra && extra.foreground !== undefined
+              ? extra.foreground
+              : lifecycle,
+          permissions: {
+            agent_mutable_window_hours: snapshot?.agent?.mutableWindowHours ?? 1,
+            agent_vault_organize_enabled: snapshot?.agent?.vaultOrganizeEnabled === true
+          }
+        };
+        return { status: 200, body };
+      }
       return { status: 200, body: status as unknown as Record<string, unknown> };
     }
     if (method === 'POST' && pathname === '/api/tasks/start-video') {
@@ -2310,6 +3380,36 @@ export async function handleVideoMcpRoute(
         body: result as unknown as Record<string, unknown>
       };
     }
+    if (method === 'POST' && pathname === '/api/tasks/control-video') {
+      if (!raw) fail(400, 'INVALID_ARGUMENT', '缺少请求体');
+      const body = await controlVideo(ctx, raw);
+      return {
+        status: body.finalizing === true ? 202 : 200,
+        body
+      };
+    }
+    if (method === 'POST' && pathname === '/api/player/control') {
+      if (!raw) fail(400, 'INVALID_ARGUMENT', '缺少请求体');
+      if (!ctx.controlStudyPlayer) {
+        fail(503, 'FEATURE_UNAVAILABLE', '播放器控制服务尚未就绪');
+      }
+      return await ctx.controlStudyPlayer(parseBody(raw));
+    }
+    if (method === 'POST' && pathname === '/api/notes/manage') {
+      if (!raw) fail(400, 'INVALID_ARGUMENT', '缺少请求体');
+      const decision = evaluateAgentVaultOrganize({
+        agent: {
+          vaultOrganizeEnabled: ctx.settings?.()?.agent?.vaultOrganizeEnabled === true
+        }
+      });
+      if (!decision.ok) {
+        fail(decision.status, decision.code, decision.error);
+      }
+      if (!ctx.manageVault) {
+        fail(503, 'FEATURE_UNAVAILABLE', '笔记库整理服务尚未就绪');
+      }
+      return await ctx.manageVault(parseBody(raw));
+    }
     if (method === 'POST' && pathname === '/api/notes/read') {
       if (!raw) fail(400, 'INVALID_ARGUMENT', '缺少请求体');
       return {
@@ -2317,7 +3417,7 @@ export async function handleVideoMcpRoute(
         body: readVideoNote(ctx, parseBody(raw)) as unknown as Record<string, unknown>
       };
     }
-    const match = /^\/api\/tasks\/([^/]+)\/(status|retry|cancel)$/.exec(pathname);
+    const match = /^\/api\/tasks\/([^/]+)\/(status|retry|cancel|remove)$/.exec(pathname);
     if (match?.[1] && match[2]) {
       let decoded: string;
       try {
@@ -2328,6 +3428,35 @@ export async function handleVideoMcpRoute(
       const taskId = taskIdOf(decoded);
       if (match[2] === 'status' && method === 'GET') {
         const task = videoTaskOf(ctx, taskId);
+        const includePreview = query?.get('include_preview') === 'true';
+        if (includePreview) {
+          let offset = 0;
+          let limit = 4;
+          if (query?.has('offset')) {
+            const rawOffset = query.get('offset') ?? '';
+            if (!/^\d+$/.test(rawOffset)) {
+              fail(400, 'INVALID_ARGUMENT', 'offset 必须是非负整数');
+            }
+            offset = Number.parseInt(rawOffset, 10);
+          }
+          if (query?.has('limit')) {
+            const rawLimit = query.get('limit') ?? '';
+            if (!/^\d+$/.test(rawLimit)) {
+              fail(400, 'INVALID_ARGUMENT', 'limit 必须是 1–8 的整数');
+            }
+            limit = Number.parseInt(rawLimit, 10);
+            if (limit < 1 || limit > 8) {
+              fail(400, 'INVALID_ARGUMENT', 'limit 必须是 1–8 的整数');
+            }
+          }
+          const preview = ctx.readPreviewPage
+            ? ctx.readPreviewPage(taskId, { offset, limit })
+            : null;
+          return {
+            status: 200,
+            body: { ok: true, task: projectVideoTask(task, ctx), preview: preview ?? null }
+          };
+        }
         return { status: 200, body: { ok: true, task: projectVideoTask(task, ctx) } };
       }
       if (match[2] === 'retry' && method === 'POST') {
@@ -2346,6 +3475,17 @@ export async function handleVideoMcpRoute(
             unknown
           >
         };
+      }
+      if (match[2] === 'remove' && method === 'POST') {
+        const body = raw ? parseBody(raw) : {};
+        onlyKeys(body, ['delete_video']);
+        const deleteVideo = Object.prototype.hasOwnProperty.call(body, 'delete_video')
+          ? (readOptionalBoolean(body, 'delete_video') ?? false)
+          : false;
+        if (!ctx.removeTask) {
+          fail(503, 'FEATURE_UNAVAILABLE', '任务移除服务尚未就绪');
+        }
+        return await ctx.removeTask({ taskId, deleteVideo });
       }
       return null;
     }
@@ -2372,7 +3512,8 @@ export async function executeVideoRoute(
   ctx: VideoMcpContext,
   method: string,
   pathname: string,
-  raw: Buffer | null
+  raw: Buffer | null,
+  query?: URLSearchParams
 ): Promise<{ status: number; body: Record<string, unknown> } | null> {
-  return handleVideoMcpRoute(ctx, method, pathname, raw);
+  return handleVideoMcpRoute(ctx, method, pathname, raw, query);
 }

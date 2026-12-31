@@ -7,6 +7,8 @@ export const DEFAULT_ASSET_MAX_BYTES = 8 * 1024 * 1024;
 export const IMAGE_ASSET_MAX_BYTES = 64 * 1024 * 1024;
 export const AUDIO_ASSET_MAX_BYTES = 256 * 1024 * 1024;
 export const NOTE_READ_MAX_BYTES = 10 * 1024 * 1024;
+export const EXPORT_ASSETS_MAX_BYTES = 256 * 1024 * 1024;
+export const EXPORT_ASSETS_MAX_COUNT = 200;
 
 export function assetMaxBytesForContentType(contentType: string): number {
   const normalized = (contentType ?? '').toLowerCase();

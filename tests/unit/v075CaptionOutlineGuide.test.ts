@@ -548,11 +548,11 @@ describe('MCP capability profile, ToolAnnotations and studydesk://guide', () => 
     expect(STUDYDESK_GUIDE_URI).toBe('studydesk://guide');
   });
 
-  it('covers the 52 default core tools plus 2 opt-in frame-feedback tools', () => {
-    expect(registeredNames).toHaveLength(52);
-    expect(new Set(registeredNames).size).toBe(52);
+  it('covers the 56 default core tools plus 2 opt-in frame-feedback tools', () => {
+    expect(registeredNames).toHaveLength(56);
+    expect(new Set(registeredNames).size).toBe(56);
     expect([...registeredNames].sort()).toEqual([...STUDYDESK_CORE_TOOL_NAMES].sort());
-    expect(STUDYDESK_TOOL_NAMES).toHaveLength(54);
+    expect(STUDYDESK_TOOL_NAMES).toHaveLength(58);
     expect(Object.keys(TOOL_ANNOTATIONS).sort()).toEqual([...STUDYDESK_TOOL_NAMES].sort());
     expect(VPM_PACK_TOOL_NAMES.length + KB_TOOL_NAMES.length).toBe(17);
     expect(
@@ -593,7 +593,10 @@ describe('MCP capability profile, ToolAnnotations and studydesk://guide', () => 
         expect(typeof value, `${name}.${field}`).toBe('boolean');
       }
       expect(annotations?.openWorldHint, name).toBe(
-        name === 'start_video_distill' || name === 'retry_task'
+        name === 'start_video_distill' ||
+          name === 'retry_task' ||
+          name === 'control_video_distill' ||
+          name === 'control_study_player'
       );
       if (annotations?.readOnlyHint === true) {
         expect(annotations.destructiveHint, `${name} read-only cannot be destructive`).toBe(false);
@@ -666,11 +669,11 @@ describe('MCP capability profile, ToolAnnotations and studydesk://guide', () => 
   it('buildCapabilitiesSnapshot returns complete default metadata', () => {
     const snapshot = buildCapabilitiesSnapshot();
     expect(snapshot.profile).toBe('studydesk-captured-v1');
-    expect(snapshot.serverVersion).toBe('0.7.10');
-    expect(snapshot.toolCount).toBe(52);
+    expect(snapshot.serverVersion).toBe('0.7.11');
+    expect(snapshot.toolCount).toBe(56);
     expect(snapshot.availableTools).toEqual([...STUDYDESK_CORE_TOOL_NAMES]);
     const enabled = buildCapabilitiesSnapshot({ frameFeedbackEnabled: true });
-    expect(enabled.toolCount).toBe(54);
+    expect(enabled.toolCount).toBe(58);
     expect(enabled.availableTools).toEqual([...STUDYDESK_TOOL_NAMES]);
     expect(snapshot.notOfferedTools).toEqual(
       expect.arrayContaining(['prepare_video', 'analyze_pages', 'list_videos'])
@@ -745,7 +748,7 @@ describe('MCP capability profile, ToolAnnotations and studydesk://guide', () => 
     const guide = renderStudyDeskGuideMarkdown();
     expect(guide).toContain('`studydesk://guide`');
     expect(guide).toContain('`studydesk-captured-v1`');
-    expect(guide).toContain('Tools currently exposed: 52');
+    expect(guide).toContain('Tools currently exposed: 56');
     const lowered = guide.toLowerCase();
     for (const needle of [
       'tools/list',

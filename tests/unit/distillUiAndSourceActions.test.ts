@@ -435,8 +435,10 @@ describe('DistillQueueModule / TaskMaterialDrawer Phase 3 UI contracts', () => {
     expect(html).toContain('is-unnecessary');
     expect(html).toContain('从素材中删除这张画面');
     const css = readSource('src/renderer/src/styles/distill-subview.css');
-    expect(css).toMatch(/\.is-unnecessary \.material-frame-img\s*\{\s*opacity:\s*0?\.68/);
+    expect(css).toMatch(/\.is-unnecessary \.material-frame-img\s*\{\s*opacity:\s*0?\.45;\s*filter:\s*grayscale\(88%\)/);
+    expect(css).toMatch(/\.is-duplicate \.material-frame-img\s*\{\s*opacity:\s*0?\.56;\s*filter:\s*grayscale\(60%\)/);
     expect(css).toContain('.material-frame-card.is-unnecessary.is-selected .material-frame-img');
+    expect(css).toContain('.material-frame-card.is-duplicate.is-selected .material-frame-img');
   });
 
   it('renders a missing-video warning with relink action instead of open', () => {

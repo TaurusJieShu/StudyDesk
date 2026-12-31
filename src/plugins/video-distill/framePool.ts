@@ -235,9 +235,10 @@ function sat(value: number): number {
 }
 
 /**
- * Canonical hard-protection rule for a visual card. Only `web-auto-sample`
- * cards with a real image, no audio/transcript/captions, no references, and
- * no edited/archived/operation state are eligible for automatic eviction.
+ * Canonical hard-protection rule for a visual card. Only `web-auto-sample` or
+ * `local-auto-sample` cards with a real image, no audio/transcript/captions,
+ * no references, and no edited/archived/operation state are eligible for
+ * automatic eviction.
  */
 export function isFramePoolEntryLocked(
   entry: Pick<
@@ -268,7 +269,7 @@ export function isFramePoolEntryLocked(
     return true;
   }
   if (entry.hasImage === false) return true;
-  return entry.captureSource !== 'web-auto-sample';
+  return entry.captureSource !== 'web-auto-sample' && entry.captureSource !== 'local-auto-sample';
 }
 
 export class BoundedFramePool {

@@ -20,6 +20,9 @@ export interface EndpointSettingsFormProps {
   /** Optional embedding vector dimensions field (rendered only when provided). */
   dimensions?: number;
   onChangeDimensions?: (dims: number) => void;
+  /** Optional OpenAI-compatible ASR per-request timeout in seconds (rendered only on ASR endpoints). */
+  requestTimeoutSeconds?: string;
+  onChangeRequestTimeoutSeconds?: (value: string) => void;
   /** Render the test button inline (false when parent places test action in footer bar). */
   showInlineTestBar?: boolean;
   onChangeBaseUrl: (value: string) => void;
@@ -51,6 +54,8 @@ export function EndpointSettingsForm({
   feedback,
   dimensions,
   onChangeDimensions,
+  requestTimeoutSeconds,
+  onChangeRequestTimeoutSeconds,
   showInlineTestBar = true,
   onChangeBaseUrl,
   onChangeModel,
@@ -91,6 +96,22 @@ export function EndpointSettingsForm({
               max={4096}
               value={dimensions}
               onChange={(e) => onChangeDimensions(Number(e.target.value) || 1536)}
+            />
+          </label>
+        ) : null}
+        {kind === 'asr' && onChangeRequestTimeoutSeconds ? (
+          <label className="settings-field">
+            <span>单次请求超时（秒）</span>
+            <input
+              className="paper-input mono"
+              type="number"
+              min={15}
+              max={300}
+              step={1}
+              value={requestTimeoutSeconds ?? ''}
+              onChange={(e) => onChangeRequestTimeoutSeconds(e.target.value)}
+              placeholder="默认 45（15–300，留空回默认）"
+              data-testid="asr-request-timeout"
             />
           </label>
         ) : null}

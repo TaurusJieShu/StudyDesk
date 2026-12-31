@@ -380,8 +380,9 @@ describe('Astra 边界与 W8 集成接线', () => {
 
   it('wires main, preload, HomeModule and TaskStore to the shared contract', () => {
     const main = read('src/main/main.ts');
-    const wireStart = main.indexOf('registerStudyDeskHomeIpc(trustedIpc, deskService');
+    const wireStart = main.indexOf('registerStudyDeskHomeIpc(deskIpcProxy as typeof trustedIpc, deskService');
     expect(wireStart).toBeGreaterThan(-1);
+    expect(main).toContain('trustedIpc.handle(channel, listener)');
     const wire = main.slice(wireStart, wireStart + 12000);
     for (const needle of [
       'pickLocalVideos:',

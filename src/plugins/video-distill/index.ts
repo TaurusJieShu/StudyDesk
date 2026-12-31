@@ -2,8 +2,21 @@ import type { PluginKernelContext, VideoDistillPlugin } from '../../core/contrac
 import { createVideoDistillRoutes } from './routes';
 import { VideoDistillServiceImpl, type VideoDistillServiceOptions } from './service';
 
-export { VideoDistillServiceImpl } from './service';
-export type { CaptureFrameFn, VideoDistillServiceOptions } from './service';
+export { VideoDistillServiceImpl, classifyDownloadFailure } from './service';
+export type {
+  CaptureFrameFn,
+  DownloadFailureClassification,
+  QueuePreparedResult,
+  VideoDistillServiceOptions
+} from './service';
+export { PrepareQueueScheduler, platformKeyForSource, platformLabelForKey } from './prepareQueue';
+export type {
+  BackgroundWebPrepareRunResult,
+  BackgroundWebPrepareRunner,
+  PrepareQueueDeskResolver,
+  PrepareQueueDownloadRequest,
+  PrepareQueueSchedulerDeps
+} from './prepareQueue';
 
 /**
  * Frozen plugin entrypoint for `video-distill`.

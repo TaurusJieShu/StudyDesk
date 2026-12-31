@@ -337,12 +337,15 @@ describe('framePool serialization and scorer', () => {
     ).toMatchObject({ v: 1, anchorMs: 1, score: 1 });
   });
 
-  it('hard-locks anything not proven to be an unencumbered web-auto sample', () => {
+  it('hard-locks anything not proven to be an unencumbered auto sample', () => {
     const eligible = {
       captureSource: 'web-auto-sample',
       hasImage: true
     };
     expect(isFramePoolEntryLocked(eligible)).toBe(false);
+    expect(isFramePoolEntryLocked({ captureSource: 'local-auto-sample', hasImage: true })).toBe(
+      false
+    );
     for (const locked of [
       { ...eligible, locked: true },
       { ...eligible, isStart: true },

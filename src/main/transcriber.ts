@@ -7,6 +7,7 @@ import path from 'node:path';
 import { wavDurationSeconds } from '../plugins/transcriber/audioConvert';
 import {
   sanitizeAsrDiagnostic,
+  type AsrAttemptDiagnostic,
   type AsrErrorKind,
   type AsrFailure
 } from '../plugins/transcriber/diagnostics';
@@ -23,7 +24,13 @@ import {
   type TimedTextUnit,
   type TranscriptSegment
 } from '../entities/transcript/segment';
-import type { AsrProvider, OpenAiEndpointConfig, StudyDeskSettings } from '../shared/settings';
+import {
+  clampOpenAiAsrTimeoutSeconds,
+  DEFAULT_OPENAI_ASR_TIMEOUT_SECONDS,
+  type AsrProvider,
+  type OpenAiEndpointConfig,
+  type StudyDeskSettings
+} from '../shared/settings';
 import { parseAsrProviderPreference, resolveDispatchAsrProvider } from '../shared/asrProvider';
 import { sanitizeAsrCourseText } from '../shared/urlPrivacy';
 
@@ -111,6 +118,8 @@ export interface TranscribeContext {
    * Unavailable macOS Speech may fall back to local Whisper.
    */
   provider?: AsrProvider;
+  /** Optional external cancellation signal (e.g. task cancel / capture stop). */
+  abortSignal?: AbortSignal;
 }
 
 export interface Transcriber {
@@ -841,7 +850,91 @@ export class MacSpeechTranscriber implements Transcriber {
 
 const OPENAI_ASR_MISSING_CONFIG =
   '未配置 OpenAI 兼容 ASR API 地址或 Key，请在「设置 → ASR 与转写」配置';
-const OPENAI_ASR_TIMEOUT_MS = 45_000;
+const OPENAI_ASR_DEFAULT_TIMEOUT_SECONDS = DEFAULT_OPENAI_ASR_TIMEOUT_SECONDS;
+const OPENAI_FORMAT_CACHE_FILENAME = 'asr-format-cache.json';
+const OPENAI_FORMAT_CACHE_VERSION = 1;
+const OPENAI_FORMAT_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const OPENAI_FORMAT_CACHE_MAX_BYTES = 128 * 1024;
+
+function resolveOpenAiAsrTimeoutSeconds(config: OpenAiEndpointConfig): number {
+  return config.requestTimeoutSeconds === undefined
+    ? OPENAI_ASR_DEFAULT_TIMEOUT_SECONDS
+    : clampOpenAiAsrTimeoutSeconds(config.requestTimeoutSeconds);
+}
+
+/**
+ * Normalizes an endpoint base URL to `protocol//host[:nonDefaultPort]/basePath`
+ * so concurrent requests targeting the same OpenAI-compatible ASR server share
+ * one FIFO serial queue regardless of trailing slashes or default ports.
+ */
+export function normalizeOpenAiEndpointQueueKey(baseUrl: string): string {
+  const parsed = new URL(baseUrl);
+  const protocol = parsed.protocol.toLowerCase();
+  const rawHost = parsed.hostname.toLowerCase();
+  const host = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
+  const port =
+    parsed.port &&
+    !((protocol === 'http:' && parsed.port === '80') ||
+      (protocol === 'https:' && parsed.port === '443'))
+      ? `:${parsed.port}`
+      : '';
+  const basePath = parsed.pathname.replace(/\/+$/, '');
+  return `${protocol}//${host}${port}${basePath}`;
+}
+
+interface EndpointQueueEntry {
+  running: boolean;
+  waiters: Array<() => void>;
+}
+
+const openAiEndpointQueues = new Map<string, EndpointQueueEntry>();
+
+async function acquireOpenAiEndpointSlot(
+  queueKey: string,
+  abortSignal?: AbortSignal
+): Promise<(() => void) | null> {
+  if (abortSignal?.aborted) return null;
+  let entry = openAiEndpointQueues.get(queueKey);
+  if (!entry) {
+    entry = { running: false, waiters: [] };
+    openAiEndpointQueues.set(queueKey, entry);
+  }
+  const release = (): void => {
+    const next = entry!.waiters.shift();
+    if (next) {
+      next();
+      return;
+    }
+    entry!.running = false;
+    if (openAiEndpointQueues.get(queueKey) === entry && entry!.waiters.length === 0) {
+      openAiEndpointQueues.delete(queueKey);
+    }
+  };
+  if (!entry.running) {
+    entry.running = true;
+    return release;
+  }
+  const acquired = await new Promise<boolean>((resolve) => {
+    const onAbort = (): void => {
+      const idx = entry!.waiters.indexOf(grant);
+      if (idx >= 0) entry!.waiters.splice(idx, 1);
+      resolve(false);
+    };
+    const grant = (): void => {
+      if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
+      if (abortSignal?.aborted) {
+        // Hand the slot straight to the next waiter without running a cancelled call.
+        release();
+        resolve(false);
+        return;
+      }
+      resolve(true);
+    };
+    entry!.waiters.push(grant);
+    if (abortSignal) abortSignal.addEventListener('abort', onAbort, { once: true });
+  });
+  return acquired ? release : null;
+}
 
 function parseStrictIpv4(host: string): number[] | null {
   const parts = host.split('.');
@@ -962,32 +1055,182 @@ const OPENAI_RESPONSE_FORMAT_CHAIN: readonly OpenAiResponseFormat[] = [
 ];
 
 const OPENAI_FORMAT_CACHE_LIMIT = 100;
+const OPENAI_VALID_FORMATS: ReadonlySet<string> = new Set(OPENAI_RESPONSE_FORMAT_CHAIN);
 
-/**
- * Lightweight in-process memory of the response_format a baseUrl/model accepted
- * after a compatibility downgrade, so later chunks do not repeat failed probes.
- * Keyed by normalized base URL + model + explicit language; API keys are never
- * stored here.
- */
-const openAiAcceptedFormats = new Map<string, OpenAiResponseFormat>();
-
-function openAiFormatCacheKey(base: string, model: string, language: string): string {
-  return `${base}\u0000${model}\u0000${language}`;
+interface OpenAiFormatCacheEntry {
+  format: OpenAiResponseFormat;
+  expiresAt: number;
 }
 
-function rememberOpenAiFormat(key: string, format: OpenAiResponseFormat): void {
-  if (openAiAcceptedFormats.has(key)) openAiAcceptedFormats.delete(key);
-  openAiAcceptedFormats.set(key, format);
-  while (openAiAcceptedFormats.size > OPENAI_FORMAT_CACHE_LIMIT) {
-    const oldest = openAiAcceptedFormats.keys().next().value;
-    if (oldest === undefined) break;
-    openAiAcceptedFormats.delete(oldest);
+class OpenAiFormatCacheStore {
+  private readonly entries = new Map<string, OpenAiFormatCacheEntry>();
+  private loaded = false;
+
+  constructor(private readonly filePath: string | null) {}
+
+  private ensureLoaded(): void {
+    if (this.loaded) return;
+    this.loaded = true;
+    if (!this.filePath) return;
+    try {
+      const stat = fs.statSync(this.filePath);
+      if (!stat.isFile() || stat.size > OPENAI_FORMAT_CACHE_MAX_BYTES) return;
+      const raw = JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as unknown;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+      const record = raw as { version?: unknown; entries?: unknown };
+      if (record.version !== OPENAI_FORMAT_CACHE_VERSION || !Array.isArray(record.entries)) return;
+      const now = Date.now();
+      for (const item of record.entries) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const entry = item as { keyDigest?: unknown; format?: unknown; expiresAt?: unknown };
+        if (
+          typeof entry.keyDigest !== 'string' ||
+          !/^[0-9a-f]{64}$/.test(entry.keyDigest) ||
+          typeof entry.format !== 'string' ||
+          !OPENAI_VALID_FORMATS.has(entry.format) ||
+          typeof entry.expiresAt !== 'number' ||
+          !Number.isFinite(entry.expiresAt) ||
+          entry.expiresAt <= now
+        ) {
+          continue;
+        }
+        if (this.entries.has(entry.keyDigest)) this.entries.delete(entry.keyDigest);
+        this.entries.set(entry.keyDigest, {
+          format: entry.format as OpenAiResponseFormat,
+          expiresAt: entry.expiresAt
+        });
+      }
+      this.trimToLimit();
+    } catch {
+      // Corrupt or unreadable cache file: discard silently and fall back to memory.
+      this.entries.clear();
+    }
+  }
+
+  private trimToLimit(): void {
+    while (this.entries.size > OPENAI_FORMAT_CACHE_LIMIT) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+  }
+
+  private persist(): void {
+    if (!this.filePath) return;
+    const now = Date.now();
+    for (const [digest, entry] of this.entries) {
+      if (entry.expiresAt <= now) this.entries.delete(digest);
+    }
+    this.trimToLimit();
+    const payload = JSON.stringify({
+      version: OPENAI_FORMAT_CACHE_VERSION,
+      entries: Array.from(this.entries.entries()).map(([keyDigest, entry]) => ({
+        keyDigest,
+        format: entry.format,
+        expiresAt: entry.expiresAt
+      }))
+    });
+    const dir = path.dirname(this.filePath);
+    const tmpPath = path.join(
+      dir,
+      `.${path.basename(this.filePath)}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`
+    );
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmpPath, this.filePath);
+    } catch {
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // best effort cleanup
+      }
+    }
+  }
+
+  get(keyDigest: string): OpenAiResponseFormat | undefined {
+    this.ensureLoaded();
+    const hit = this.entries.get(keyDigest);
+    if (!hit) return undefined;
+    if (hit.expiresAt <= Date.now()) {
+      this.entries.delete(keyDigest);
+      this.persist();
+      return undefined;
+    }
+    // Refresh recency for true LRU eviction.
+    this.entries.delete(keyDigest);
+    this.entries.set(keyDigest, hit);
+    return hit.format;
+  }
+
+  set(keyDigest: string, format: OpenAiResponseFormat): void {
+    this.ensureLoaded();
+    if (this.entries.has(keyDigest)) this.entries.delete(keyDigest);
+    this.entries.set(keyDigest, { format, expiresAt: Date.now() + OPENAI_FORMAT_CACHE_TTL_MS });
+    this.trimToLimit();
+    this.persist();
+  }
+
+  delete(keyDigest: string): void {
+    this.ensureLoaded();
+    if (!this.entries.delete(keyDigest)) return;
+    this.persist();
+  }
+
+  clearMemoryOnly(): void {
+    this.entries.clear();
+    this.loaded = false;
   }
 }
 
-/** Test helper: drops process-local response_format memory. */
+/**
+ * Process-local and optionally disk-persisted LRU memory of accepted
+ * `response_format` values. Stores ONLY SHA-256 digests + format + expiry —
+ * never API keys, plaintext URLs, IPs, model names, or paths.
+ */
+const defaultOpenAiFormatCache = new OpenAiFormatCacheStore(null);
+const openAiDiskFormatCaches = new Map<string, OpenAiFormatCacheStore>();
+
+function getOpenAiFormatCache(cachePath: string | null): OpenAiFormatCacheStore {
+  if (!cachePath) return defaultOpenAiFormatCache;
+  const resolved = path.resolve(cachePath);
+  let store = openAiDiskFormatCaches.get(resolved);
+  if (!store) {
+    store = new OpenAiFormatCacheStore(resolved);
+    openAiDiskFormatCaches.set(resolved, store);
+  }
+  return store;
+}
+
+function openAiFormatCacheDigest(base: string, model: string, language: string): string {
+  return crypto
+    .createHash('sha256')
+    .update(`${base}\u0000${model}\u0000${language}`, 'utf8')
+    .digest('hex');
+}
+
+function resolveElectronUserDataDirFallback(): string | null {
+  if (typeof process.versions?.electron !== 'string') return null;
+  try {
+    // Dynamically read Electron's userData path only inside an actual Electron runtime.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const electronMod = require('electron') as {
+      app?: { isReady?: () => boolean; getPath?: (name: string) => string };
+    };
+    const userData = electronMod?.app?.getPath?.('userData');
+    return typeof userData === 'string' && userData.trim() ? userData.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Test helper: drops in-memory response_format caches without touching disk files. */
 export function resetOpenAiResponseFormatCache(): void {
-  openAiAcceptedFormats.clear();
+  defaultOpenAiFormatCache.clearMemoryOnly();
+  for (const store of openAiDiskFormatCaches.values()) {
+    store.clearMemoryOnly();
+  }
+  openAiDiskFormatCaches.clear();
 }
 
 /** Empty for unset or `auto`; otherwise the explicit language to forward. */
@@ -998,14 +1241,90 @@ export function normalizeOpenAiLanguage(raw: unknown): string {
   return trimmed;
 }
 
-const OPENAI_FORMAT_FALLBACK_HINT =
-  /verbose[_\s-]?json|response[_\s-]?format|language|not[_\s-]?implemented|unsupported|not\s+supported/i;
+const OPENAI_FORMAT_CAPABILITY_ERROR =
+  /\b(?:verbose[_\s-]?json|response[_\s-]?format)\b|\b(?:unsupported|invalid|unknown|unrecognized|not\s+implemented|not\s+supported)\s+(?:output\s+)?format\b|\b(?:output\s+)?format\b[^.\n]{0,40}\b(?:unsupported|invalid|unknown|unrecognized|not\s+implemented|not\s+supported)\b/i;
+
+const OPENAI_INVALID_LANGUAGE_ERROR =
+  /\b(?:invalid|unsupported|unrecognized|unknown|illegal|bad|malformed)\s+language(?:\s+(?:code|value|parameter|param|tag))?\b|\blanguage(?:\s+(?:code|value|parameter|param|tag))?\s+(?:is\s+)?(?:invalid|not\s+valid|not\s+supported|unsupported|unrecognized|unknown|must\s+be|should\s+be)\b|\blanguage\b[^.\n]{0,40}\b(?:invalid|not\s+valid|not\s+supported|unsupported|unrecognized|unknown|must\s+be|should\s+be)\b/i;
+
+function extractStructuredOpenAiErrorInfo(body: string): {
+  params: string[];
+  messages: string[];
+} | null {
+  const trimmed = String(body ?? '').trim();
+  if (!trimmed || (!trimmed.startsWith('{') && !trimmed.startsWith('['))) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  const params: string[] = [];
+  const messages: string[] = [];
+  const pushParam = (value: unknown): void => {
+    if (typeof value !== 'string') return;
+    const normalized = value.trim().toLowerCase();
+    if (normalized) params.push(normalized);
+  };
+  const pushMessage = (value: unknown): void => {
+    if (typeof value !== 'string') return;
+    const normalized = value.trim();
+    if (normalized) messages.push(normalized);
+  };
+  const inspectEntry = (entry: unknown): void => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return;
+    const rec = entry as Record<string, unknown>;
+    pushParam(rec.param);
+    pushParam(rec.field);
+    if (Array.isArray(rec.loc)) {
+      for (const seg of rec.loc) {
+        if (typeof seg === 'string') pushParam(seg);
+      }
+    }
+    pushMessage(rec.message);
+    pushMessage(rec.msg);
+    pushMessage(rec.error);
+  };
+  if (Array.isArray(parsed)) {
+    for (const item of parsed) inspectEntry(item);
+    return { params, messages };
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  const root = parsed as Record<string, unknown>;
+  inspectEntry(root);
+  if (root.error && typeof root.error === 'object' && !Array.isArray(root.error)) {
+    const errObj = root.error as Record<string, unknown>;
+    inspectEntry(errObj);
+    if (Array.isArray(errObj.details)) {
+      for (const item of errObj.details) inspectEntry(item);
+    }
+  }
+  if (Array.isArray(root.detail)) {
+    for (const item of root.detail) inspectEntry(item);
+  }
+  if (Array.isArray(root.details)) {
+    for (const item of root.details) inspectEntry(item);
+  }
+  if (Array.isArray(root.errors)) {
+    for (const item of root.errors) inspectEntry(item);
+  }
+  return { params, messages };
+}
+
+function paramTargetsName(param: string, name: 'language' | 'response_format'): boolean {
+  if (param === name) return true;
+  if (name === 'language') {
+    return param === 'lang' || param.endsWith('.language') || param.endsWith('[language]');
+  }
+  return param.endsWith('.response_format') || param.endsWith('[response_format]');
+}
 
 /**
- * 501 is always treated as a format-capability signal. 400/422 only trigger a
- * downgrade when the upstream message points at verbose_json / response_format
- * / language or an unimplemented option. Auth, routing, quota, rate-limit and
- * server failures (401/403/404/429/500/502/503) never downgrade.
+ * 501 is always treated as a format-capability signal. 400/422 inspect
+ * structured JSON `error.param` / `detail[].loc` first, immediately stop when
+ * pointing at `language` (or another non-format parameter), and only downgrade
+ * when there is explicit `response_format` / `verbose_json` / format capability
+ * evidence. Auth, routing, quota, rate-limit and server failures never downgrade.
  */
 export function shouldFallbackOpenAiResponseFormat(
   status: number,
@@ -1015,7 +1334,39 @@ export function shouldFallbackOpenAiResponseFormat(
   if (current === 'text') return false;
   if (status === 501) return true;
   if (status !== 400 && status !== 422) return false;
-  return OPENAI_FORMAT_FALLBACK_HINT.test(body);
+  const structured = extractStructuredOpenAiErrorInfo(body);
+  if (structured) {
+    if (structured.params.some((p) => paramTargetsName(p, 'language'))) {
+      return false;
+    }
+    if (structured.params.some((p) => paramTargetsName(p, 'response_format'))) {
+      return true;
+    }
+    const combinedText = structured.messages.join('\n');
+    if (combinedText && OPENAI_INVALID_LANGUAGE_ERROR.test(combinedText)) {
+      return false;
+    }
+    if (combinedText && OPENAI_FORMAT_CAPABILITY_ERROR.test(combinedText)) {
+      return true;
+    }
+    if (structured.params.length > 0) {
+      return false;
+    }
+  }
+  if (OPENAI_INVALID_LANGUAGE_ERROR.test(body)) return false;
+  return OPENAI_FORMAT_CAPABILITY_ERROR.test(body);
+}
+
+function formatAttemptChain(attempts: ReadonlyArray<AsrAttemptDiagnostic>): string {
+  return attempts
+    .map((attempt) => {
+      if (attempt.kind === 'redirect') return `${attempt.format}(redirect ${attempt.status ?? '?'})`;
+      if (attempt.status !== undefined && attempt.kind === 'http-error') {
+        return `${attempt.format}(${attempt.status})`;
+      }
+      return `${attempt.format}(${attempt.kind})`;
+    })
+    .join(' → ');
 }
 
 /** Redacts the API key and any `Bearer ...` token from error/diagnostic text (A13). */
@@ -1220,6 +1571,13 @@ function parseOpenAiResponseBody(
     : missingText;
 }
 
+export interface OpenAiApiTranscriberOptions {
+  /** Optional app userData directory where `asr-format-cache.json` is persisted. */
+  appDataDir?: string;
+  /** Explicit cache file path (overrides `appDataDir` when provided). */
+  cachePath?: string | null;
+}
+
 /**
  * OpenAI-compatible `/audio/transcriptions` provider. The endpoint config is
  * read lazily so settings changes apply without rebuilding the app graph.
@@ -1227,11 +1585,21 @@ function parseOpenAiResponseBody(
 export class OpenAiApiTranscriber implements Transcriber {
   readonly name = 'openai-api';
   readonly kind = 'openai-api' as const;
+  private readonly cachePath: string | null;
 
   constructor(
     private readonly getConfig: () => OpenAiEndpointConfig,
-    private readonly getCustomTerms: () => string[] = () => []
-  ) {}
+    private readonly getCustomTerms: () => string[] = () => [],
+    options: OpenAiApiTranscriberOptions = {}
+  ) {
+    if (options.cachePath !== undefined) {
+      this.cachePath = options.cachePath;
+    } else if (typeof options.appDataDir === 'string' && options.appDataDir.trim()) {
+      this.cachePath = path.join(options.appDataDir.trim(), OPENAI_FORMAT_CACHE_FILENAME);
+    } else {
+      this.cachePath = null;
+    }
+  }
 
   get detail(): string {
     try {
@@ -1244,13 +1612,17 @@ export class OpenAiApiTranscriber implements Transcriber {
 
   async transcribe(wavPath: string, context?: TranscribeContext): Promise<TranscribeResult> {
     let detail = this.name;
+    let chunkDurationSeconds: number | undefined;
+    const attempts: AsrAttemptDiagnostic[] = [];
     const fail = (error: string, errorKind: AsrErrorKind, timedOut = false): AsrFailure => ({
       ok: false,
       error,
       errorKind,
       timedOut,
       engine: this.name,
-      detail
+      detail,
+      ...(chunkDurationSeconds !== undefined ? { chunkDurationSeconds } : {}),
+      ...(attempts.length > 0 ? { attempts: attempts.map((item) => ({ ...item })) } : {})
     });
     // Keep the legacy configuration-error shape for direct callers that
     // compare it by value. Adapters can still read the structured fields.
@@ -1276,6 +1648,7 @@ export class OpenAiApiTranscriber implements Transcriber {
     if (!baseRaw) return invalidConfig(OPENAI_ASR_MISSING_CONFIG);
     const apiKey = config.apiKey.trim();
     let base: string;
+    let queueKey: string;
     let allowKeyless = false;
     try {
       const parsed = new URL(baseRaw);
@@ -1284,10 +1657,17 @@ export class OpenAiApiTranscriber implements Transcriber {
       }
       allowKeyless = isLoopbackOrPrivateBaseUrl(baseRaw);
       base = parsed.toString().replace(/\/+$/, '');
+      queueKey = normalizeOpenAiEndpointQueueKey(base);
     } catch {
       return invalidConfig('OpenAI 兼容 ASR API 地址无效');
     }
     if (!apiKey && !allowKeyless) return invalidConfig(OPENAI_ASR_MISSING_CONFIG);
+    const timeoutSeconds = resolveOpenAiAsrTimeoutSeconds(config);
+    const timeoutMs = timeoutSeconds * 1000;
+    const externalSignal = context?.abortSignal;
+    if (externalSignal?.aborted) {
+      return fail('OpenAI 兼容 ASR 请求已取消', 'cancelled', false);
+    }
     let wav: Buffer;
     try {
       wav = fs.readFileSync(wavPath);
@@ -1298,6 +1678,17 @@ export class OpenAiApiTranscriber implements Transcriber {
       );
     }
     if (wav.length === 0) return fail('音频文件为空', 'input-error');
+    const parsedDuration = wavDurationSeconds(wavPath);
+    if (parsedDuration !== null && Number.isFinite(parsedDuration) && parsedDuration > 0) {
+      chunkDurationSeconds = parsedDuration;
+    }
+    const durationLabel =
+      chunkDurationSeconds !== undefined ? `${chunkDurationSeconds.toFixed(1)}s` : '未知';
+    const formatMeta = (): string => {
+      const chain = attempts.length > 0 ? `；已尝试 ${formatAttemptChain(attempts)}` : '';
+      return `块时长 ${durationLabel}；超时上限 ${timeoutSeconds}s${chain}`;
+    };
+
     let customTerms: string[] = [];
     try {
       customTerms = this.getCustomTerms().filter((term) => term.trim().length > 0);
@@ -1306,12 +1697,20 @@ export class OpenAiApiTranscriber implements Transcriber {
     }
     const prompt = buildWhisperPrompt(context?.course, [...(context?.terms ?? []), ...customTerms]);
     const language = normalizeOpenAiLanguage(config.language);
-    const cacheKey = openAiFormatCacheKey(base, model, language);
-    const remembered = openAiAcceptedFormats.get(cacheKey);
-    const startIndex = remembered ? OPENAI_RESPONSE_FORMAT_CHAIN.indexOf(remembered) : 0;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), OPENAI_ASR_TIMEOUT_MS);
+    const formatCache = getOpenAiFormatCache(this.cachePath);
+    const cacheDigest = openAiFormatCacheDigest(base, model, language);
+
+    // Queue wait time is excluded from the per-request timeout budget; each
+    // normalized endpoint processes one chunk's full compatibility chain at a time.
+    const releaseSlot = await acquireOpenAiEndpointSlot(queueKey, externalSignal);
+    if (!releaseSlot) {
+      return fail(`OpenAI 兼容 ASR 请求已取消（${formatMeta()}）`, 'cancelled', false);
+    }
     try {
+      const remembered = formatCache.get(cacheDigest);
+      const startIndex = remembered ? OPENAI_RESPONSE_FORMAT_CHAIN.indexOf(remembered) : 0;
+      let lastSafeExcerpt = '';
+
       for (
         let index = Math.max(0, startIndex);
         index < OPENAI_RESPONSE_FORMAT_CHAIN.length;
@@ -1319,6 +1718,9 @@ export class OpenAiApiTranscriber implements Transcriber {
       ) {
         const format = OPENAI_RESPONSE_FORMAT_CHAIN[index];
         if (!format) break;
+        if (externalSignal?.aborted) {
+          return fail(`OpenAI 兼容 ASR 请求已取消（${formatMeta()}）`, 'cancelled', false);
+        }
         const form = new FormData();
         form.append(
           'file',
@@ -1330,84 +1732,156 @@ export class OpenAiApiTranscriber implements Transcriber {
         if (language) form.append('language', language);
         if (prompt.trim()) form.append('prompt', prompt);
 
-        // Astra R1 P0-4: disable automatic redirect following so a local
-        // keyless server can never 307/308-redirect POST audio to an unvalidated
-        // public origin without passing the API key / host boundary check.
-        const response = await fetch(`${base}/audio/transcriptions`, {
-          method: 'POST',
-          ...(apiKey ? { headers: { Authorization: `Bearer ${apiKey}` } } : {}),
-          body: form,
-          redirect: 'manual',
-          signal: controller.signal
-        });
-        if (response.status >= 300 && response.status < 400) {
-          if (remembered) openAiAcceptedFormats.delete(cacheKey);
-          return fail(
-            `OpenAI 兼容 ASR 端点返回重定向（HTTP ${response.status}），为防音频或密钥外泄已拒绝自动跳转`,
-            'http-error'
-          );
-        }
-        const raw = await response.text();
-        if (!response.ok) {
-          const safeRaw = redactApiSecrets(raw, apiKey);
-          const nextFormat = OPENAI_RESPONSE_FORMAT_CHAIN[index + 1];
-          if (nextFormat && shouldFallbackOpenAiResponseFormat(response.status, raw, format)) {
-            continue;
-          }
-          if (remembered) openAiAcceptedFormats.delete(cacheKey);
-          return fail(
-            `ASR API 返回 HTTP ${response.status}${safeRaw ? `：${safeRaw.slice(0, 300)}` : ''}`,
-            'http-error'
-          );
-        }
-        const parsedAttempt = parseOpenAiResponseBody(
-          format,
-          raw,
-          response.headers.get('content-type')
-        );
-        if (!parsedAttempt.ok) {
-          if (remembered) openAiAcceptedFormats.delete(cacheKey);
-          return fail(parsedAttempt.error, 'invalid-output');
-        }
-        if (format !== 'verbose_json') rememberOpenAiFormat(cacheKey, format);
-        const parsedTranscript = parsedAttempt.parsed;
-        const formatNote =
-          format === 'verbose_json' ? '' : ` · response_format=${format}（兼容降级）`;
-        const timingNote = parsedTranscript.timingUnknown
-          ? parsedTranscript.timingEstimated
-            ? ' · timingUnknown（时间戳按顺序估算）'
-            : ' · timingUnknown'
-          : '';
-        const segments = parsedTranscript.segments.map(withCompatSegmentFlags);
-        return {
-          ok: true,
-          segments,
-          rawUnits: segments.map((segment) => ({
-            start: segment.time,
-            end: segment.time + 1,
-            text: segment.text
-          })),
-          engine: this.name,
-          detail: `${detail}${formatNote}${timingNote}`,
-          ...(segments.length === 0 ? { silent: true } : {})
+        // Issue #31: give each response_format hop its own independent timeout
+        // budget while honoring external cancellation immediately.
+        const controller = new AbortController();
+        let hopTimedOut = false;
+        let externalAborted = false;
+        const onExternalAbort = (): void => {
+          externalAborted = true;
+          controller.abort();
         };
+        if (externalSignal) {
+          if (externalSignal.aborted) {
+            return fail(`OpenAI 兼容 ASR 请求已取消（${formatMeta()}）`, 'cancelled', false);
+          }
+          externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+        const timer = setTimeout(() => {
+          hopTimedOut = true;
+          controller.abort();
+        }, timeoutMs);
+        const hopStartedAt = Date.now();
+        try {
+          // Astra R1 P0-4: disable automatic redirect following so a local
+          // keyless server can never 307/308-redirect POST audio to an unvalidated
+          // public origin without passing the API key / host boundary check.
+          const response = await fetch(`${base}/audio/transcriptions`, {
+            method: 'POST',
+            ...(apiKey ? { headers: { Authorization: `Bearer ${apiKey}` } } : {}),
+            body: form,
+            redirect: 'manual',
+            signal: controller.signal
+          });
+          if (response.status >= 300 && response.status < 400) {
+            attempts.push({
+              format,
+              status: response.status,
+              elapsedMs: Math.max(0, Date.now() - hopStartedAt),
+              kind: 'redirect'
+            });
+            if (remembered) formatCache.delete(cacheDigest);
+            return fail(
+              `OpenAI 兼容 ASR 端点返回重定向（HTTP ${response.status}），为防音频或密钥外泄已拒绝自动跳转（${formatMeta()}）`,
+              'http-error'
+            );
+          }
+          const raw = await response.text();
+          if (!response.ok) {
+            const safeRaw = redactApiSecrets(raw, apiKey).slice(0, 300);
+            if (safeRaw) lastSafeExcerpt = safeRaw;
+            attempts.push({
+              format,
+              status: response.status,
+              elapsedMs: Math.max(0, Date.now() - hopStartedAt),
+              kind: 'http-error'
+            });
+            const nextFormat = OPENAI_RESPONSE_FORMAT_CHAIN[index + 1];
+            if (nextFormat && shouldFallbackOpenAiResponseFormat(response.status, raw, format)) {
+              continue;
+            }
+            if (remembered) formatCache.delete(cacheDigest);
+            const httpErrorKind: AsrErrorKind =
+              response.status >= 500 && response.status <= 599
+                ? 'http-5xx'
+                : response.status >= 400 && response.status <= 499
+                  ? 'http-4xx'
+                  : 'http-error';
+            return fail(
+              `ASR API 返回 HTTP ${response.status}${safeRaw ? `：${safeRaw}` : ''}（${formatMeta()}）`,
+              httpErrorKind
+            );
+          }
+          const parsedAttempt = parseOpenAiResponseBody(
+            format,
+            raw,
+            response.headers.get('content-type')
+          );
+          if (!parsedAttempt.ok) {
+            attempts.push({
+              format,
+              status: response.status,
+              elapsedMs: Math.max(0, Date.now() - hopStartedAt),
+              kind: 'invalid-output'
+            });
+            if (remembered) formatCache.delete(cacheDigest);
+            return fail(`${parsedAttempt.error}（${formatMeta()}）`, 'invalid-output');
+          }
+          attempts.push({
+            format,
+            status: response.status,
+            elapsedMs: Math.max(0, Date.now() - hopStartedAt),
+            kind: 'ok'
+          });
+          if (format !== 'verbose_json') formatCache.set(cacheDigest, format);
+          const parsedTranscript = parsedAttempt.parsed;
+          const formatNote =
+            format === 'verbose_json' ? '' : ` · response_format=${format}（兼容降级）`;
+          const timingNote = parsedTranscript.timingUnknown
+            ? parsedTranscript.timingEstimated
+              ? ' · timingUnknown（时间戳按顺序估算）'
+              : ' · timingUnknown'
+            : '';
+          const segments = parsedTranscript.segments.map(withCompatSegmentFlags);
+          return {
+            ok: true,
+            segments,
+            rawUnits: segments.map((segment) => ({
+              start: segment.time,
+              end: segment.time + 1,
+              text: segment.text
+            })),
+            engine: this.name,
+            detail: `${detail}${formatNote}${timingNote}`,
+            ...(segments.length === 0 ? { silent: true } : {})
+          };
+        } catch (error) {
+          const elapsedMs = Math.max(0, Date.now() - hopStartedAt);
+          if (externalAborted || externalSignal?.aborted) {
+            attempts.push({ format, elapsedMs, kind: 'cancelled' });
+            return fail(`OpenAI 兼容 ASR 请求已取消（${formatMeta()}）`, 'cancelled', false);
+          }
+          const aborted =
+            hopTimedOut ||
+            controller.signal.aborted ||
+            (error instanceof Error && error.name === 'AbortError');
+          if (aborted) {
+            attempts.push({ format, elapsedMs, kind: 'timeout' });
+            const excerpt = lastSafeExcerpt ? `；末次端点响应：${lastSafeExcerpt}` : '';
+            return fail(
+              `OpenAI 兼容 ASR 请求超时（${timeoutSeconds}s；${formatMeta()}${excerpt}）`,
+              'timeout',
+              true
+            );
+          }
+          attempts.push({ format, elapsedMs, kind: 'request-failed' });
+          const safeMessage = redactApiSecrets(
+            error instanceof Error ? error.message : String(error),
+            apiKey
+          ).slice(0, 300);
+          return fail(
+            `OpenAI 兼容 ASR 请求失败：${safeMessage}（${formatMeta()}）`,
+            'request-failed',
+            false
+          );
+        } finally {
+          clearTimeout(timer);
+          if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+        }
       }
-      return fail('ASR API 没有返回转写文本', 'no-speech');
-    } catch (error) {
-      const aborted =
-        controller.signal.aborted || (error instanceof Error && error.name === 'AbortError');
-      return fail(
-        aborted
-          ? 'OpenAI 兼容 ASR 请求超时（45s）'
-          : `OpenAI 兼容 ASR 请求失败：${redactApiSecrets(
-              error instanceof Error ? error.message : String(error),
-              apiKey
-            )}`,
-        aborted ? 'timeout' : 'request-failed',
-        aborted
-      );
+      return fail(`ASR API 没有返回转写文本（${formatMeta()}）`, 'no-speech');
     } finally {
-      clearTimeout(timer);
+      releaseSlot();
     }
   }
 }
@@ -1586,6 +2060,21 @@ export function resolveAsrEffectiveDiagnostic(
   };
 }
 
+export function resolveEffectiveWhisperModelPath(options: {
+  env?: NodeJS.ProcessEnv;
+  config?: { whisperModelPath?: string };
+  modelDirs?: string[];
+}): string | null {
+  const env = options.env ?? process.env;
+  const config = options.config ?? {};
+  return (
+    [env.STUDYDESK_WHISPER_MODEL, config.whisperModelPath]
+      .map((candidate) => candidate?.trim())
+      .find((candidate) => candidate && whisperModelSize(candidate) !== null) ??
+    findWhisperModel(options.modelDirs ?? [])
+  );
+}
+
 /**
  * Cross-platform baseline is whisper.cpp. macOS SpeechAnalyzer is an optional
  * accelerator: off by default, enabled with STUDYDESK_TRANSCRIBER=macos-speech
@@ -1633,8 +2122,12 @@ export function createTranscriber(options: TranscriberOptions): Transcriber {
     : undefined;
   const speech = new MacSpeechTranscriber(options.helperPath, locale, env);
   const getSettings = options.getSettings;
+  const effectiveOpenAiAppDataDir =
+    options.appDataDir?.trim() || resolveElectronUserDataDirFallback() || undefined;
   const openai = getSettings
-    ? new OpenAiApiTranscriber(() => getSettings().asr.openai, customTerms)
+    ? new OpenAiApiTranscriber(() => getSettings().asr.openai, customTerms, {
+        appDataDir: effectiveOpenAiAppDataDir
+      })
     : new UnavailableTranscriber(OPENAI_ASR_MISSING_CONFIG);
 
   // Re-probe local assets on selection so installing or replacing a model
@@ -1648,11 +2141,11 @@ export function createTranscriber(options: TranscriberOptions): Transcriber {
       appDataDir: options.appDataDir,
       extraCandidates: options.extraCliPaths ?? []
     });
-    const model =
-      [env.STUDYDESK_WHISPER_MODEL, config.whisperModelPath]
-        .map((candidate) => candidate?.trim())
-        .find((candidate) => candidate && whisperModelSize(candidate) !== null) ??
-      findWhisperModel(options.modelDirs ?? []);
+    const model = resolveEffectiveWhisperModelPath({
+      env,
+      config,
+      modelDirs: options.modelDirs
+    });
     if (cli && model) {
       return new WhisperCliTranscriber(
         cli,

@@ -35,6 +35,11 @@ export interface MediaIdentity {
   pageUrl?: string;
   anchorSeconds?: number | null;
   paused?: boolean;
+  titleSource?: string;
+  titleOwnerId?: string;
+  titleVerified?: boolean;
+  observedDomVideoId?: string;
+  identityConflict?: boolean;
 }
 
 export type MediaIdentityLike = Partial<MediaIdentity>;
@@ -162,7 +167,7 @@ function normalizedHost(hostname: string): string {
 function cleanVideoId(value: string | null | undefined): string | null {
   const raw = (value ?? '').trim();
   if (!raw) return null;
-  if (!/^[A-Za-z0-9_-]{1,80}$/.test(raw)) return null;
+  if (!/^[A-Za-z0-9_-]{1,80}(?:#p\d{1,5})?$/.test(raw)) return null;
   return raw;
 }
 
@@ -267,7 +272,8 @@ export function platformVideoIdFromUrl(rawUrl: string): PlatformVideoInfo {
       /^\/video\/([^/?#]+)/i
     ]);
     const rawPage = (url.searchParams.get('p') ?? '').trim();
-    const page = /^\d+$/.test(rawPage) ? rawPage : null;
+    const parsedPage = /^\d+$/.test(rawPage) ? Number(rawPage) : NaN;
+    const page = Number.isInteger(parsedPage) && parsedPage >= 1 ? String(parsedPage) : null;
     const compositeId = videoId ? (page && page !== '1' ? `${videoId}#p${page}` : videoId) : null;
     return {
       platform: 'bilibili',
@@ -296,6 +302,19 @@ export function buildMediaKey(
     return { mediaKey: `${platform}:${videoId}`, stable: true };
   }
   return { mediaKey: `${platform}:${videoToken}`, stable: false };
+}
+
+/**
+ * Extracts a stable cross-session `mediaKey` (`platform:videoId`) using the
+ * exact same URL rules as foreground capture (`bilibili:BV...`,
+ * `bilibili:BV...#p2`, `douyin:...`, `youtube:...`, etc.). Returns null for
+ * generic pages or feed roots that have no stable video ID.
+ */
+export function stableMediaKeyFromUrl(rawUrl: string | null | undefined): string | null {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+  const info = platformVideoIdFromUrl(rawUrl);
+  if (info.platform === 'generic' || !info.videoId) return null;
+  return buildMediaKey(info.platform, info.videoId, '').mediaKey;
 }
 
 export function singleVideoUrlFor(
@@ -551,6 +570,17 @@ export function normalizeMediaIdentity(raw: unknown, fallbackUrl?: string): Medi
   const derivedKey = buildMediaKey(platform, videoId, token);
   const mediaKey = mediaKeyRaw ?? derivedKey.mediaKey;
   if (!mediaKey) return null;
+  const titleSource = textOrNull(record.titleSource, 64);
+  const titleOwnerId = cleanVideoId(
+    typeof record.titleOwnerId === 'string' ? record.titleOwnerId : null
+  );
+  const observedDomVideoId = cleanVideoId(
+    typeof record.observedDomVideoId === 'string' ? record.observedDomVideoId : null
+  );
+  const titleVerified =
+    typeof record.titleVerified === 'boolean' ? record.titleVerified : undefined;
+  const identityConflict =
+    typeof record.identityConflict === 'boolean' ? record.identityConflict : undefined;
   return {
     platform,
     isFeedEntry: record.isFeedEntry === true || (fromUrl?.isFeedEntry === true && !videoId),
@@ -575,6 +605,11 @@ export function normalizeMediaIdentity(raw: unknown, fallbackUrl?: string): Medi
     ...(typeof record.anchorSeconds === 'number' && Number.isFinite(record.anchorSeconds)
       ? { anchorSeconds: record.anchorSeconds }
       : {}),
-    ...(typeof record.paused === 'boolean' ? { paused: record.paused } : {})
+    ...(typeof record.paused === 'boolean' ? { paused: record.paused } : {}),
+    ...(titleSource ? { titleSource } : {}),
+    ...(titleOwnerId ? { titleOwnerId } : {}),
+    ...(titleVerified !== undefined ? { titleVerified } : {}),
+    ...(observedDomVideoId ? { observedDomVideoId } : {}),
+    ...(identityConflict !== undefined ? { identityConflict } : {})
   };
 }

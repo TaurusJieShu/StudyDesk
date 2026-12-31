@@ -134,6 +134,7 @@ export interface AudioGateInput {
   mediaKey?: string | null;
   taskMediaKey?: string | null;
   pausedForLessonSwitch?: boolean;
+  quarantined?: boolean;
   prevPlaying?: boolean;
 }
 
@@ -157,14 +158,17 @@ export function deriveAudioGate(input: AudioGateInput): AudioGateState {
   const paused = input.paused === true;
   const ended = input.ended === true;
   const seeking = input.seeking === true;
+  const quarantined = input.quarantined === true;
   const playing = found && !paused && !ended;
-  const allowRing = found ? playing && !seeking : !seeking;
-  const mediaMatches =
-    !input.mediaKey || !input.taskMediaKey || input.mediaKey === input.taskMediaKey;
+  const allowRing = found ? playing && !seeking && !quarantined : !seeking && !quarantined;
+  const mediaMatches = input.taskMediaKey
+    ? Boolean(input.mediaKey && input.mediaKey === input.taskMediaKey)
+    : true;
   const allowAuto =
     found &&
     playing &&
     !seeking &&
+    !quarantined &&
     input.autoActive !== false &&
     input.captureAudio !== false &&
     input.pausedForLessonSwitch !== true &&
@@ -269,9 +273,34 @@ export function useCourseAudio(options?: UseCourseAudioOptions): {
   const sessionMediaKeyRef = useRef<string | null>(null);
   const sessionCourseUrlRef = useRef<string>('');
   const pausedForLessonSwitchRef = useRef(false);
+  const quarantinedRef = useRef(false);
+  const lastQuarantinedRef = useRef(false);
+  const quarantineSessionKeyRef = useRef<string | null>(null);
+  const quarantineEpochRef = useRef(0);
+  const lastRemoteQuarantineEpochRef = useRef(0);
+  const segmentQuarantineEpochRef = useRef(0);
+  const localQuarantineCutRef = useRef(0);
+  const segmentQuarantineCutRef = useRef(0);
   const currentCourseUrlRef = useRef<string>(options?.courseUrl ?? '');
   const chunkSeqRef = useRef(0);
   const captureSessionIdRef = useRef<string | null>(null);
+  const pendingStopTailRef = useRef<{
+    sessionKey: string;
+    taskId: string;
+    captureSessionId: string | null;
+    chunks: Float32Array[];
+    sampleCount: number;
+    segSnapshot: {
+      videoStart: number | null;
+      videoEnd: number;
+      playbackRate: number;
+      courseUrl: string;
+      mediaKey: string | null;
+    };
+    quarantineEpoch: number;
+    courseUrl: string;
+    mediaKey: string | null;
+  } | null>(null);
   const flushChainRef = useRef<Promise<void>>(Promise.resolve());
   const flushRef = useRef<
     | ((
@@ -289,6 +318,21 @@ export function useCourseAudio(options?: UseCourseAudioOptions): {
           flushRequestId?: string;
           /** P1-2/R6: capture session active when main requested the flush. */
           captureSessionId?: string;
+          /** Pre-snapshotted clean tail preserved across Effect #1 session reset (Astra Final P1-1). */
+          preSnapshottedTail?: {
+            chunks: Float32Array[];
+            sampleCount: number;
+            segSnapshot: {
+              videoStart: number | null;
+              videoEnd: number;
+              playbackRate: number;
+              courseUrl: string;
+              mediaKey: string | null;
+            };
+            quarantineEpoch: number;
+            courseUrl: string;
+            mediaKey: string | null;
+          };
         }
       ) => Promise<void>)
     | null
@@ -344,6 +388,91 @@ export function useCourseAudio(options?: UseCourseAudioOptions): {
   const nextCaptureAudio = options?.autoCapture?.captureAudio !== false;
   const nextCaptureSessionId = autoCaptureSessionIdOf(options?.autoCapture);
   const nextAutoMediaKey = normalizeMediaKey(options?.autoCapture?.mediaKey);
+  const nextQuarantined = Boolean(
+    options?.playback?.media?.identityConflict === true ||
+      options?.autoCapture?.audioQuarantined === true
+  );
+  const rawRemoteEpoch = Number(options?.autoCapture?.audioQuarantineEpoch ?? 0);
+  const nextRemoteQuarantineEpoch =
+    Number.isFinite(rawRemoteEpoch) && rawRemoteEpoch > 0 ? Math.floor(rawRemoteEpoch) : 0;
+  quarantinedRef.current = nextQuarantined;
+
+  // P1-02 / Astra Final P1-1: reset quarantine epoch tracking per capture session
+  // and treat the server-issued `audioQuarantineEpoch` as the single source of truth.
+  // Local `identityConflict` still cuts and discards buffers immediately via
+  // `localQuarantineCutRef`, without drifting the epoch sent to the server.
+  const currentQuarantineSessionKey =
+    nextAutoActive && nextAutoTaskId ? `${nextAutoTaskId}|${nextCaptureSessionId ?? ''}` : null;
+  useEffect(() => {
+    if (!enabled) return;
+    if (currentQuarantineSessionKey !== quarantineSessionKeyRef.current) {
+      // Astra Final P1-1: snapshot non-quarantined pending PCM tail under the
+      // previous session & epoch BEFORE resetting buffers/cuts, so auto-stop
+      // or session switch flushes real audio instead of an empty final packet.
+      const prevKey = quarantineSessionKeyRef.current;
+      const prevTaskId = sessionTaskIdRef.current ?? autoCaptureRef.current.taskId ?? null;
+      const prevSessionId =
+        captureSessionIdRef.current ?? autoCaptureRef.current.captureSessionId ?? null;
+      const prevTailClean =
+        Boolean(prevKey) &&
+        Boolean(prevTaskId) &&
+        autoCaptureRef.current.active &&
+        autoCaptureRef.current.captureAudio &&
+        !lastQuarantinedRef.current &&
+        !nextQuarantined &&
+        segmentQuarantineCutRef.current === localQuarantineCutRef.current &&
+        segmentQuarantineEpochRef.current === quarantineEpochRef.current &&
+        sessionSamplesRef.current > 0;
+      if (prevTailClean && prevKey && prevTaskId) {
+        pendingStopTailRef.current = {
+          sessionKey: prevKey,
+          taskId: prevTaskId,
+          captureSessionId: prevSessionId,
+          chunks: sessionChunksRef.current,
+          sampleCount: sessionSamplesRef.current,
+          segSnapshot: { ...segmentMetaRef.current },
+          quarantineEpoch: segmentQuarantineEpochRef.current,
+          courseUrl: sessionCourseUrlRef.current || currentCourseUrlRef.current,
+          mediaKey: autoCaptureRef.current.mediaKey ?? segmentMetaRef.current.mediaKey
+        };
+      } else {
+        pendingStopTailRef.current = null;
+      }
+      quarantineSessionKeyRef.current = currentQuarantineSessionKey;
+      sessionChunksRef.current = [];
+      sessionSamplesRef.current = 0;
+      segmentMetaRef.current.videoStart = null;
+      clearRingWithSpans();
+      quarantineEpochRef.current = nextRemoteQuarantineEpoch;
+      lastRemoteQuarantineEpochRef.current = nextRemoteQuarantineEpoch;
+      segmentQuarantineEpochRef.current = nextRemoteQuarantineEpoch;
+      localQuarantineCutRef.current += 1;
+      segmentQuarantineCutRef.current = localQuarantineCutRef.current;
+      lastQuarantinedRef.current = nextQuarantined;
+      return;
+    }
+    const enteringQuarantine = nextQuarantined && !lastQuarantinedRef.current;
+    const remoteEpochChanged = nextRemoteQuarantineEpoch !== lastRemoteQuarantineEpochRef.current;
+    if (enteringQuarantine || remoteEpochChanged) {
+      pendingStopTailRef.current = null;
+      sessionChunksRef.current = [];
+      sessionSamplesRef.current = 0;
+      segmentMetaRef.current.videoStart = null;
+      clearRingWithSpans();
+      localQuarantineCutRef.current += 1;
+      if (remoteEpochChanged) {
+        quarantineEpochRef.current = nextRemoteQuarantineEpoch;
+        lastRemoteQuarantineEpochRef.current = nextRemoteQuarantineEpoch;
+      }
+      segmentQuarantineEpochRef.current = quarantineEpochRef.current;
+      segmentQuarantineCutRef.current = localQuarantineCutRef.current;
+    } else if (!nextQuarantined && lastQuarantinedRef.current) {
+      segmentMetaRef.current.videoStart = null;
+      segmentQuarantineEpochRef.current = quarantineEpochRef.current;
+      segmentQuarantineCutRef.current = localQuarantineCutRef.current;
+    }
+    lastQuarantinedRef.current = nextQuarantined;
+  }, [enabled, currentQuarantineSessionKey, nextQuarantined, nextRemoteQuarantineEpoch]);
 
   const processPlaybackSample = useCallback((input: {
     liveFound: boolean;
@@ -379,6 +508,7 @@ export function useCourseAudio(options?: UseCourseAudioOptions): {
       mediaKey: currentMediaKey,
       taskMediaKey: sessionMediaKeyRef.current ?? autoCaptureRef.current.mediaKey,
       pausedForLessonSwitch: pausedForLessonSwitchRef.current,
+      quarantined: quarantinedRef.current,
       prevPlaying: prev?.playing
     });
     lastPlaybackSampleRef.current = {
@@ -463,20 +593,27 @@ export function useCourseAudio(options?: UseCourseAudioOptions): {
     if (splitReason) {
       const seg = segmentMetaRef.current;
       const preJumpEnd = Math.max(seg.videoStart ?? prev.time, prev.time);
+      // P1-05: at EOF, send tail audio via the `final: true` channel instead of
+      // `pause, final: false` so a concurrent freeze never drops the tail audio.
+      const isEofTailFlush = splitReason === 'pause' && liveEnded;
       if (
         autoCaptureRef.current.active &&
         autoCaptureRef.current.captureAudio &&
         activeTask &&
         sessionSamplesRef.current > 0 &&
+        !quarantinedRef.current &&
         flushRef.current
       ) {
-        void flushRef.current(activeTask, false, {
+        void flushRef.current(activeTask, isEofTailFlush, {
           videoStartSeconds: seg.videoStart ?? undefined,
           videoEndSeconds: preJumpEnd,
           playbackRate: seg.playbackRate,
-          splitReason,
+          splitReason: isEofTailFlush ? 'stop' : splitReason,
           courseUrl: seg.courseUrl || lastCourseUrlRef.current || sessionCourseUrlRef.current,
-          mediaKey: seg.mediaKey ?? prev.mediaKey
+          mediaKey: seg.mediaKey ?? prev.mediaKey,
+          ...(isEofTailFlush && captureSessionIdRef.current
+            ? { captureSessionId: captureSessionIdRef.current }
+            : {})
         });
       } else {
         sessionChunksRef.current = [];
@@ -690,6 +827,38 @@ export function useCourseAudio(options?: UseCourseAudioOptions): {
         sessionTaskIdRef.current !== nextAutoTaskId ||
         (nextCaptureSessionId !== null && nextCaptureSessionId !== captureSessionIdRef.current);
       if (sessionChanged) {
+        const prevSessionTaskId = sessionTaskIdRef.current;
+        const prevSessionCaptureId = captureSessionIdRef.current;
+        const snap = pendingStopTailRef.current;
+        const matchingSnap =
+          snap &&
+          prevSessionTaskId &&
+          snap.taskId === prevSessionTaskId &&
+          (snap.captureSessionId ?? null) === (prevSessionCaptureId ?? null)
+            ? snap
+            : null;
+        if (matchingSnap && prevSessionTaskId && prev.active && prev.captureAudio && flushRef.current) {
+          pendingStopTailRef.current = null;
+          void flushRef.current(prevSessionTaskId, true, {
+            videoStartSeconds: matchingSnap.segSnapshot.videoStart ?? undefined,
+            videoEndSeconds: matchingSnap.segSnapshot.videoEnd || playbackSecondsRef.current,
+            playbackRate: matchingSnap.segSnapshot.playbackRate,
+            splitReason: prevSessionTaskId === nextAutoTaskId ? 'stop' : 'lesson_switch',
+            courseUrl: matchingSnap.courseUrl || sessionCourseUrlRef.current || currentCourseUrl,
+            mediaKey: matchingSnap.mediaKey ?? prev.mediaKey ?? matchingSnap.segSnapshot.mediaKey,
+            ...(prevSessionCaptureId ? { captureSessionId: prevSessionCaptureId } : {}),
+            preSnapshottedTail: {
+              chunks: matchingSnap.chunks,
+              sampleCount: matchingSnap.sampleCount,
+              segSnapshot: matchingSnap.segSnapshot,
+              quarantineEpoch: matchingSnap.quarantineEpoch,
+              courseUrl: matchingSnap.courseUrl,
+              mediaKey: matchingSnap.mediaKey
+            }
+          });
+        } else {
+          pendingStopTailRef.current = null;
+        }
         sessionChunksRef.current = [];
         sessionSamplesRef.current = 0;
         sessionTaskIdRef.current = nextAutoTaskId;
@@ -702,6 +871,13 @@ export function useCourseAudio(options?: UseCourseAudioOptions): {
         pausedForLessonSwitchRef.current = false;
         chunkSeqRef.current = 0;
         captureSessionIdRef.current = nextCaptureSessionId;
+        quarantineSessionKeyRef.current = `${nextAutoTaskId}|${nextCaptureSessionId ?? ''}`;
+        quarantineEpochRef.current = nextRemoteQuarantineEpoch;
+        lastRemoteQuarantineEpochRef.current = nextRemoteQuarantineEpoch;
+        segmentQuarantineEpochRef.current = nextRemoteQuarantineEpoch;
+        localQuarantineCutRef.current += 1;
+        segmentQuarantineCutRef.current = localQuarantineCutRef.current;
+        lastQuarantinedRef.current = nextQuarantined;
         segmentMetaRef.current = {
           videoStart:
             !playbackFoundRef.current ||
@@ -720,15 +896,36 @@ export function useCourseAudio(options?: UseCourseAudioOptions): {
         void startRef.current();
       }
     } else if (prev.active && prev.taskId && prev.captureAudio && !nextAutoActive) {
+      const snap = pendingStopTailRef.current;
+      const matchingSnap =
+        snap &&
+        snap.taskId === prev.taskId &&
+        (snap.captureSessionId ?? null) === (prev.captureSessionId ?? null)
+          ? snap
+          : null;
+      pendingStopTailRef.current = null;
       if (flushRef.current) {
-        const seg = segmentMetaRef.current;
+        const seg = matchingSnap?.segSnapshot ?? segmentMetaRef.current;
         void flushRef.current(prev.taskId, true, {
           videoStartSeconds: seg.videoStart ?? undefined,
           videoEndSeconds: seg.videoEnd || playbackSecondsRef.current,
           playbackRate: seg.playbackRate,
           splitReason: 'stop',
-          courseUrl: sessionCourseUrlRef.current || currentCourseUrl,
-          mediaKey: prev.mediaKey ?? seg.mediaKey
+          courseUrl: matchingSnap?.courseUrl || sessionCourseUrlRef.current || currentCourseUrl,
+          mediaKey: matchingSnap?.mediaKey ?? prev.mediaKey ?? seg.mediaKey,
+          ...(prev.captureSessionId ? { captureSessionId: prev.captureSessionId } : {}),
+          ...(matchingSnap
+            ? {
+                preSnapshottedTail: {
+                  chunks: matchingSnap.chunks,
+                  sampleCount: matchingSnap.sampleCount,
+                  segSnapshot: matchingSnap.segSnapshot,
+                  quarantineEpoch: matchingSnap.quarantineEpoch,
+                  courseUrl: matchingSnap.courseUrl,
+                  mediaKey: matchingSnap.mediaKey
+                }
+              }
+            : {})
         });
       }
       sessionTaskIdRef.current = null;
@@ -824,19 +1021,66 @@ export function useCourseAudio(options?: UseCourseAudioOptions): {
         trimTailMs?: number;
         flushRequestId?: string;
         captureSessionId?: string;
+        preSnapshottedTail?: {
+          chunks: Float32Array[];
+          sampleCount: number;
+          segSnapshot: {
+            videoStart: number | null;
+            videoEnd: number;
+            playbackRate: number;
+            courseUrl: string;
+            mediaKey: string | null;
+          };
+          quarantineEpoch: number;
+          courseUrl: string;
+          mediaKey: string | null;
+        };
       }
     ): Promise<void> => {
+      // Guard against stale flush calls from a superseded task/session before
+      // snapshotting or clearing the active session's audio buffer.
+      const currentTaskId = sessionTaskIdRef.current ?? autoCaptureRef.current.taskId ?? null;
+      const currentCaptureSessionId =
+        captureSessionIdRef.current ?? autoCaptureRef.current.captureSessionId ?? null;
+      const requestedCaptureSessionId = flushOptions?.captureSessionId;
+      if (!currentTaskId || currentTaskId !== taskId) {
+        return Promise.resolve();
+      }
+      if (
+        requestedCaptureSessionId &&
+        currentCaptureSessionId &&
+        requestedCaptureSessionId !== currentCaptureSessionId
+      ) {
+        return Promise.resolve();
+      }
+      if (requestedCaptureSessionId && !currentCaptureSessionId) {
+        return Promise.resolve();
+      }
       // Snapshot & clear synchronously BEFORE queuing IPC so concurrent chunks never interleave.
-      const chunks = sessionChunksRef.current;
-      const sampleCount = sessionSamplesRef.current;
-      const segSnapshot = { ...segmentMetaRef.current };
+      const preTail = flushOptions?.preSnapshottedTail;
+      const chunks = preTail ? preTail.chunks : sessionChunksRef.current;
+      const sampleCount = preTail ? preTail.sampleCount : sessionSamplesRef.current;
+      const segSnapshot = preTail ? { ...preTail.segSnapshot } : { ...segmentMetaRef.current };
+      const chunkQuarantineEpoch = preTail
+        ? preTail.quarantineEpoch
+        : segmentQuarantineEpochRef.current;
+      const chunkQuarantineCut = segmentQuarantineCutRef.current;
+      const dropForQuarantine = preTail
+        ? false
+        : quarantinedRef.current ||
+          chunkQuarantineCut !== localQuarantineCutRef.current ||
+          chunkQuarantineEpoch !== quarantineEpochRef.current;
+      const effectiveSendChunks = dropForQuarantine ? [] : chunks;
+      const effectiveRawSampleCount = dropForQuarantine ? 0 : sampleCount;
       const chunkCourseUrl =
         flushOptions?.courseUrl ||
+        preTail?.courseUrl ||
         segSnapshot.courseUrl ||
         currentCourseUrlRef.current ||
         sessionCourseUrlRef.current;
       const chunkMediaKey =
         normalizeMediaKey(flushOptions?.mediaKey) ??
+        normalizeMediaKey(preTail?.mediaKey) ??
         normalizeMediaKey(segSnapshot.mediaKey) ??
         normalizeMediaKey(playbackMediaKeyRef.current) ??
         normalizeMediaKey(sessionMediaKeyRef.current);
@@ -858,7 +1102,7 @@ export function useCourseAudio(options?: UseCourseAudioOptions): {
 
       const sampleRate = ringRef.current?.sampleRate ?? contextRef.current?.sampleRate ?? 48000;
       const effectiveSampleCount = trimTailMillisecondsFromSamples(
-        sampleCount,
+        effectiveRawSampleCount,
         sampleRate,
         flushOptions?.trimTailMs
       );
@@ -919,9 +1163,12 @@ export function useCourseAudio(options?: UseCourseAudioOptions): {
 
         try {
           const merged =
-            effectiveSampleCount === sampleCount
-              ? concatFloat32(chunks, sampleCount)
-              : concatFloat32(chunks, sampleCount).subarray(0, effectiveSampleCount);
+            effectiveSampleCount === effectiveRawSampleCount
+              ? concatFloat32(effectiveSendChunks, effectiveRawSampleCount)
+              : concatFloat32(effectiveSendChunks, effectiveRawSampleCount).subarray(
+                  0,
+                  effectiveSampleCount
+                );
           const downsampled = downsampleTo16k(merged, sampleRate);
           const wav = encodeWav16Bit(downsampled, TARGET_SAMPLE_RATE);
           const payload = {
@@ -936,6 +1183,7 @@ export function useCourseAudio(options?: UseCourseAudioOptions): {
             chunkSeq,
             courseUrl: chunkCourseUrl || undefined,
             mediaKey: chunkMediaKey || undefined,
+            quarantineEpoch: chunkQuarantineEpoch,
             ...(captureSessionId ? { captureSessionId } : {}),
             ...(flushRequestId ? { flushRequestId } : {}),
             sampleRate: TARGET_SAMPLE_RATE,
@@ -1046,7 +1294,8 @@ export function useCourseAudio(options?: UseCourseAudioOptions): {
             captureAudio: auto.captureAudio,
             mediaKey: playbackMediaKeyRef.current,
             taskMediaKey: sessionMediaKeyRef.current ?? auto.mediaKey,
-            pausedForLessonSwitch: pausedForLessonSwitchRef.current
+            pausedForLessonSwitch: pausedForLessonSwitchRef.current,
+            quarantined: quarantinedRef.current
           });
 
           // Gate paused/seeking silence BEFORE pushing into the manual ring buffer (Round 1 P0-4).
@@ -1124,6 +1373,10 @@ export function useCourseAudio(options?: UseCourseAudioOptions): {
               segmentMetaRef.current.mediaKey = auto.mediaKey ?? playbackMediaKeyRef.current;
             }
             segmentMetaRef.current.videoEnd = playbackSecondsRef.current;
+            if (sessionSamplesRef.current === 0) {
+              segmentQuarantineEpochRef.current = quarantineEpochRef.current;
+              segmentQuarantineCutRef.current = localQuarantineCutRef.current;
+            }
             sessionChunksRef.current.push(new Float32Array(data));
             sessionSamplesRef.current += data.length;
             const chunkLimitSeconds = targetWallChunkSeconds(segmentMetaRef.current.playbackRate);
@@ -1298,6 +1551,27 @@ export function useCourseAudio(options?: UseCourseAudioOptions): {
           ? Math.max(0, flushMeta.trimTailMs)
           : undefined;
       if (taskId && flushRef.current) {
+        // Reject stale flush requests BEFORE pausing accumulation or clearing buffers.
+        const currentTaskId = sessionTaskIdRef.current ?? autoCaptureRef.current.taskId ?? null;
+        const currentCaptureSessionId =
+          captureSessionIdRef.current ?? autoCaptureRef.current.captureSessionId ?? null;
+        if (!currentTaskId || currentTaskId !== taskId) {
+          return;
+        }
+        if (
+          captureSessionId &&
+          currentCaptureSessionId &&
+          captureSessionId !== currentCaptureSessionId
+        ) {
+          return;
+        }
+        if (captureSessionId && !currentCaptureSessionId) {
+          return;
+        }
+        // Iron law: synchronously close audio accumulation on flush boundary before IPC send.
+        if (reason === 'stop' || reason === 'lesson_switch' || reason === 'media_switch') {
+          pausedForLessonSwitchRef.current = true;
+        }
         const splitReason: DistillAudioSplitReason =
           reason === 'stop' ? 'stop' : reason === 'media_switch' ? 'media_switch' : 'lesson_switch';
         void flushRef.current(taskId, true, {

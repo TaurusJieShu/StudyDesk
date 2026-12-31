@@ -136,6 +136,28 @@ export function buildPlaybackTick(
  *   clock subscribers — never a full AppState rebuild or task/pipeline query.
  * - Paused with an unchanged clock emits NOTHING at all.
  */
+export interface PlaybackProbeContextSnapshot {
+  wc: unknown;
+  url: string | null;
+  navigationGeneration: number;
+}
+
+/**
+ * Astra Final P2-2: confirms a playback probe result belongs to the exact
+ * same WebContents, URL, and navigation generation as before the probe ran.
+ */
+export function isPlaybackProbeFresh(
+  before: PlaybackProbeContextSnapshot,
+  after: PlaybackProbeContextSnapshot
+): boolean {
+  if (!before.wc || !after.wc) return false;
+  return (
+    before.wc === after.wc &&
+    before.navigationGeneration === after.navigationGeneration &&
+    before.url === after.url
+  );
+}
+
 export function decidePollBroadcast(input: {
   previousSnapshot: PollStructuralSnapshot | null;
   nextSnapshot: PollStructuralSnapshot;

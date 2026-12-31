@@ -14,6 +14,7 @@ export const VAULT_WORKSPACE_IPC = {
   PatchProperties: 'vault-workspace:patch-properties',
   SavePastedImage: 'vault-workspace:save-pasted-image',
   OpenInObsidian: 'vault-workspace:open-in-obsidian',
+  ExportDocument: 'vault-workspace:export-document',
   ChangedEvent: 'vault-workspace:changed'
 } as const;
 
@@ -229,6 +230,28 @@ export type VaultSavePastedImageResult =
   | { ok: true; relPath: string; assetRelPath: string; markdownSnippet: string }
   | { ok: false; code: string; error: string };
 export type VaultOpenInObsidianResult = { ok: true } | { ok: false; error: string };
+export type VaultExportFormat = 'markdown' | 'pdf';
+export type VaultExportDocumentRequest = {
+  relPath: string;
+  format: VaultExportFormat;
+  /** Optional latest editor buffer when exporting an active document after flush. */
+  markdown?: string;
+  /** Allowed strictly when silent E2E test mode is enabled; ignored otherwise. */
+  targetPath?: string;
+};
+export type VaultExportDocumentResult =
+  | {
+      ok: true;
+      canceled?: false;
+      format: VaultExportFormat;
+      outputPath: string;
+      fileName: string;
+      assetsDir?: string;
+      assetCount: number;
+      warning?: string;
+    }
+  | { ok: true; canceled: true }
+  | { ok: false; code: 'missing' | 'invalid_path' | 'error'; error: string };
 export interface VaultWorkspaceApi {
   clearStaleLock?(
     relPath: string
@@ -236,6 +259,7 @@ export interface VaultWorkspaceApi {
   patchProperties?(request: VaultPatchPropertiesRequest): Promise<VaultPatchPropertiesResult>;
   savePastedImage?(request: VaultSavePastedImageRequest): Promise<VaultSavePastedImageResult>;
   openInObsidian?(request: { relPath: string }): Promise<VaultOpenInObsidianResult>;
+  exportDocument?(request: VaultExportDocumentRequest): Promise<VaultExportDocumentResult>;
   tree(): Promise<VaultTreeResult>;
   readDocument(relPath: string): Promise<VaultReadDocumentResult>;
   saveDocument(request: VaultSaveDocumentRequest): Promise<VaultSaveDocumentResult>;

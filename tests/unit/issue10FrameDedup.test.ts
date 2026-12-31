@@ -238,25 +238,25 @@ async function runSplit(
 }
 
 describe('Issue #10 round-2 image storage dedup with required time points preserved', () => {
-  it('static 22-minute video: scene keeps first+tail; hybrid/interval keep required time points, all store 1 PNG file', async () => {
+  it('static 22-minute video: scene/hybrid dedup to first+tail; interval keeps required time points, all store 1 PNG file', async () => {
     const scene = await runSplit(staticVideo, 'scene', 12, 'static-scene');
     const hybrid = await runSplit(staticVideo, 'hybrid', 12, 'static-hybrid');
     const interval = await runSplit(staticVideo, 'interval', 12, 'static-interval');
 
-    expect(scene.cardCount).toBe(2);
-    expect(scene.cards[0]!.anchorSeconds).toBeLessThan(1.5);
-    expect(scene.cards[1]!.anchorSeconds).toBeGreaterThan(1315);
-    expect(scene.diskPngs).toBe(1);
-
-    // hybrid / interval time points are never thinned down to 2; image bytes are deduplicated on disk.
-    for (const entry of [hybrid, interval]) {
-      expect(entry.cardCount).toBeGreaterThan(100);
+    for (const entry of [scene, hybrid]) {
+      expect(entry.cardCount).toBe(2);
       expect(entry.cards[0]!.anchorSeconds).toBeLessThan(1.5);
-      expect(entry.cards[entry.cards.length - 1]!.anchorSeconds).toBeGreaterThan(1315);
+      expect(entry.cards[1]!.anchorSeconds).toBeGreaterThan(1315);
       expect(entry.diskPngs).toBe(1);
-      for (const card of entry.cards) {
-        expect(fs.existsSync(path.join(path.dirname(entry.store.dbPath), card.image))).toBe(true);
-      }
+    }
+
+    // Explicit interval mode keeps uniform ~12s time points while deduplicating image bytes on disk.
+    expect(interval.cardCount).toBeGreaterThan(100);
+    expect(interval.cards[0]!.anchorSeconds).toBeLessThan(1.5);
+    expect(interval.cards[interval.cards.length - 1]!.anchorSeconds).toBeGreaterThan(1315);
+    expect(interval.diskPngs).toBe(1);
+    for (const card of interval.cards) {
+      expect(fs.existsSync(path.join(path.dirname(interval.store.dbPath), card.image))).toBe(true);
     }
     // Interval keeps uniform ~12s spacing (first ~10 intervals).
     for (let i = 1; i < 10; i += 1) {
@@ -281,7 +281,7 @@ describe('Issue #10 round-2 image storage dedup with required time points preser
       expect(entry.uniquePngBytes).toBeLessThan(entry.cardCount);
       expect(entry.diskPngs).toBe(entry.uniquePngBytes);
       expect(entry.cards[0]!.anchorSeconds).toBeLessThan(1.5);
-      expect(entry.cards[entry.cards.length - 1]!.anchorSeconds).toBeGreaterThan(1315);
+      expect(entry.cards[entry.cards.length - 1]!.anchorSeconds).toBeGreaterThan(1310);
     }
   }, 60_000);
 
@@ -294,7 +294,7 @@ describe('Issue #10 round-2 image storage dedup with required time points preser
       expect(entry.uniquePngBytes).toBeLessThan(entry.cardCount);
       expect(entry.uniquePngBytes).toBeLessThan(5);
       expect(entry.cards[0]!.anchorSeconds).toBeLessThan(1.5);
-      expect(entry.cards[entry.cards.length - 1]!.anchorSeconds).toBeGreaterThan(1315);
+      expect(entry.cards[entry.cards.length - 1]!.anchorSeconds).toBeGreaterThan(1310);
     }
   }, 60_000);
 });

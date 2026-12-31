@@ -401,7 +401,7 @@ describe('video-distill plugin', () => {
           if (!png) throw new Error('missing frame');
           return {
             png,
-            anchorSeconds: call,
+            anchorSeconds: call * 3,
             durationSeconds: 20,
             title: 'Web 去重测试',
             url: 'http://127.0.0.1:9/course.html'
@@ -497,8 +497,9 @@ describe('video-distill plugin', () => {
       expect(stopElapsedMs).toBeLessThan(150);
       expect(fixture.plugin.service.getAutoCaptureState().active).toBe(false);
       expect(results.every((result) => result.ok)).toBe(true);
-      expect(results.filter((result) => result.stoppedTaskId === taskId)).toHaveLength(1);
-      expect(results.filter((result) => result.stoppedTaskId === null)).toHaveLength(4);
+      // Stage 1C idempotent finalizeOnce join: concurrent stop calls await the same finalization promise.
+      expect(results.filter((result) => result.stoppedTaskId === taskId)).toHaveLength(5);
+      expect(results.filter((result) => result.stoppedTaskId === null)).toHaveLength(0);
 
       const preparingTask = fixture.tasks.getTask(taskId);
       expect(preparingTask?.status).toBe('preparing');
@@ -876,7 +877,7 @@ describe('v0.3.2 P0–P3 regressions', () => {
     }
   });
 
-  it('demo server notes API, origin/token guards, save_path bundle, issue hint and 52 MCP tools', async () => {
+  it('demo server notes API, origin/token guards, save_path bundle, issue hint and 53 MCP tools', async () => {
     demoRoot = path.join(tmpRoot, 'demo-server');
     const storeRoot = path.join(demoRoot, 'store');
     const seeded = seedDemoPack({
@@ -1012,7 +1013,7 @@ describe('v0.3.2 P0–P3 regressions', () => {
       result: { tools: Array<{ name: string }> };
     };
     const names = listed.result.tools.map((tool) => tool.name);
-    expect(names).toHaveLength(52);
+    expect(names).toHaveLength(56);
     expect(names).toContain('list_distill_tasks');
     expect(names).toContain('mark_task_distilled');
     expect(names).toContain('search_knowledge_base');

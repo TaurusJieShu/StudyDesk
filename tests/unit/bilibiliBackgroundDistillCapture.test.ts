@@ -565,7 +565,8 @@ describe('Bilibili 3x background distillation frame capture', () => {
           contentProfile: 'slides',
           contentUseAdvanced: false,
           captureAudio: true,
-          asrMode: 'offline'
+          asrMode: 'offline',
+          maxFrames: 69
         },
         captureFrame
       );

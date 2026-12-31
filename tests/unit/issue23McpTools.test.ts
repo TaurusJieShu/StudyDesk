@@ -133,6 +133,7 @@ const STATUS_PAYLOAD = {
     'retry_task',
     'cancel_task',
     'read_note',
+    'control_video_distill',
     'get_task_coverage',
     'write_note',
     'mark_task_distilled',
@@ -171,18 +172,22 @@ const TASK = {
 };
 
 describe('Issue #23 MCP tool catalog and annotations', () => {
-  it('exposes 52 core / 54 optional tools with six frozen contracts and exact annotations', () => {
-    expect(STUDYDESK_CORE_TOOL_NAMES).toHaveLength(52);
-    expect(STUDYDESK_TOOL_NAMES).toHaveLength(54);
-    expect(CORE_MCP_TOOLS).toHaveLength(52);
-    expect(EXPECTED_MCP_TOOLS).toHaveLength(54);
+  it('exposes 56 core / 58 optional tools with ten frozen contracts and exact annotations', () => {
+    expect(STUDYDESK_CORE_TOOL_NAMES).toHaveLength(56);
+    expect(STUDYDESK_TOOL_NAMES).toHaveLength(58);
+    expect(CORE_MCP_TOOLS).toHaveLength(56);
+    expect(EXPECTED_MCP_TOOLS).toHaveLength(58);
     expect(VIDEO_DISTILL_TOOL_NAMES).toEqual([
       'get_app_status',
       'start_video_distill',
       'get_task',
       'retry_task',
       'cancel_task',
-      'read_note'
+      'read_note',
+      'control_video_distill',
+      'control_study_player',
+      'remove_task',
+      'manage_vault'
     ]);
     expect(VIDEO_DISTILL_TOOL_ANNOTATIONS).toEqual({
       get_app_status: {
@@ -220,6 +225,30 @@ describe('Issue #23 MCP tool catalog and annotations', () => {
         idempotentHint: true,
         destructiveHint: false,
         openWorldHint: false
+      },
+      control_video_distill: {
+        readOnlyHint: false,
+        idempotentHint: false,
+        destructiveHint: false,
+        openWorldHint: true
+      },
+      control_study_player: {
+        readOnlyHint: false,
+        idempotentHint: false,
+        destructiveHint: false,
+        openWorldHint: true
+      },
+      remove_task: {
+        readOnlyHint: false,
+        idempotentHint: false,
+        destructiveHint: true,
+        openWorldHint: false
+      },
+      manage_vault: {
+        readOnlyHint: false,
+        idempotentHint: false,
+        destructiveHint: false,
+        openWorldHint: false
       }
     });
     for (const name of VIDEO_DISTILL_TOOL_NAMES) {
@@ -229,7 +258,12 @@ describe('Issue #23 MCP tool catalog and annotations', () => {
       .filter(([, annotations]) => annotations.openWorldHint === true)
       .map(([name]) => name)
       .sort();
-    expect(openWorld).toEqual(['retry_task', 'start_video_distill']);
+    expect(openWorld).toEqual([
+      'control_study_player',
+      'control_video_distill',
+      'retry_task',
+      'start_video_distill'
+    ]);
   });
 
   it('keeps start schema strict: object, additionalProperties=false, url/desk_item_id optional', () => {
@@ -242,11 +276,12 @@ describe('Issue #23 MCP tool catalog and annotations', () => {
       additionalProperties: false,
       properties: {
         url: { type: 'string' },
-        desk_item_id: { type: 'string' }
+        desk_item_id: { type: 'string' },
+        mode: { type: 'string', enum: ['download_url', 'auto_capture', 'local_video'] }
       }
     });
     expect(start.inputSchema).not.toHaveProperty('required');
-    for (const name of ['get_task', 'retry_task', 'cancel_task', 'read_note']) {
+    for (const name of ['get_task', 'retry_task', 'cancel_task', 'read_note', 'control_video_distill']) {
       const tool = tools.tools.find((entry: { name: string }) => entry.name === name) as {
         inputSchema: Record<string, unknown>;
       };
@@ -292,19 +327,20 @@ describe('Issue #23 MCP tool catalog and annotations', () => {
     ).toThrow(/annotations|ToolAnnotations/);
   });
 
-  it('builds guide snapshots from the live tool snapshot and keeps 52/54 consistent', async () => {
+  it('builds guide snapshots from the live tool snapshot and keeps 56/58 consistent', async () => {
     const defaultSnapshot = buildCapabilitiesSnapshot();
-    expect(defaultSnapshot.toolCount).toBe(52);
+    expect(defaultSnapshot.toolCount).toBe(56);
     expect(defaultSnapshot.availableTools).toEqual(STUDYDESK_CORE_TOOL_NAMES);
     const enabledSnapshot = buildCapabilitiesSnapshot({ frameFeedbackEnabled: true });
-    expect(enabledSnapshot.toolCount).toBe(54);
+    expect(enabledSnapshot.toolCount).toBe(58);
     const defaultGuide = renderStudyDeskGuideMarkdown();
     const enabledGuide = renderStudyDeskGuideMarkdown({ frameFeedbackEnabled: true });
-    expect(defaultGuide).toContain('Tools currently exposed: 52');
-    expect(enabledGuide).toContain('Tools currently exposed: 54');
+    expect(defaultGuide).toContain('Tools currently exposed: 56');
+    expect(enabledGuide).toContain('Tools currently exposed: 58');
     for (const guide of [defaultGuide, enabledGuide]) {
       expect(guide).toContain('get_app_status');
       expect(guide).toContain('start_video_distill');
+      expect(guide).toContain('control_video_distill');
       expect(guide).toContain('retry_task');
       expect(guide).toContain('mode:"asr"');
       expect(guide).toContain('read_note');
@@ -320,9 +356,9 @@ describe('Issue #23 MCP tool catalog and annotations', () => {
       { jsonrpc: '2.0', id: 1, method: 'resources/read', params: { uri: STUDYDESK_GUIDE_URI } },
       disabled
     )) as { result: { contents: Array<{ text: string }> } };
-    expect(disabledRead.result.contents[0]?.text).toContain('Tools currently exposed: 52');
+    expect(disabledRead.result.contents[0]?.text).toContain('Tools currently exposed: 56');
     expect(disabledRead.result.contents[0]?.text).not.toContain(
-      '`mark_frame_feedback`\n- The six Issue #23'
+      '`mark_frame_feedback`\n- The seven single-video'
     );
 
     const enabled = createNoteTools({
@@ -334,7 +370,7 @@ describe('Issue #23 MCP tool catalog and annotations', () => {
       { jsonrpc: '2.0', id: 2, method: 'resources/read', params: { uri: STUDYDESK_GUIDE_URI } },
       enabled
     )) as { result: { contents: Array<{ text: string }> } };
-    expect(enabledRead.result.contents[0]?.text).toContain('Tools currently exposed: 54');
+    expect(enabledRead.result.contents[0]?.text).toContain('Tools currently exposed: 58');
   });
 });
 
@@ -722,7 +758,7 @@ describe('Issue #23 read_note', () => {
 });
 
 describe('Issue #23 offline demo check', () => {
-  it('node scripts/mcp.mjs --demo --check passes with 52 tools and marks registration-only mode', () => {
+  it('node scripts/mcp.mjs --demo --check passes with 53 tools and marks registration-only mode', () => {
     const root = makeTmpDir('studydesk-issue23-demo-');
     const result = spawnSync(process.execPath, [MCP_SCRIPT, '--demo', '--check'], {
       cwd: REPO_ROOT,
@@ -738,8 +774,8 @@ describe('Issue #23 offline demo check', () => {
     });
     const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
     expect(result.status, output.slice(-3000)).toBe(0);
-    expect(output).toContain('MCP 工具：52 个（全部带 annotations）');
-    expect(output).toContain('离线演示模式仅验证工具注册（52 工具），未连接桌面端');
+    expect(output).toContain('MCP 工具：56 个（全部带 annotations）');
+    expect(output).toContain('离线演示模式仅验证工具注册（56 工具），未连接桌面端');
     expect(output).toContain('离线演示模式未连接桌面端，未验证后端闭环');
     const workflowLine = output.split('\n').find((line) => line.startsWith('单视频工具：')) ?? '';
     expect(workflowLine).toContain('cancel_task');

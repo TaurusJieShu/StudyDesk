@@ -19,6 +19,17 @@ const SENSITIVE_QUERY_KEYS = new Set([
   'secret',
   'client_secret',
   'refresh_token',
+  'refresh-token',
+  'id_token',
+  'id-token',
+  'idtoken',
+  'oauth_token',
+  'oauth-token',
+  'csrf_token',
+  'csrf-token',
+  'xsrf_token',
+  'xsrf-token',
+  'jwt',
   'session',
   'session_id',
   'sign',
@@ -39,13 +50,13 @@ const SENSITIVE_QUERY_KEYS = new Set([
 ]);
 
 const SENSITIVE_KEY_PATTERN =
-  '(?:token|access[_-]?token|access[_-]?key|auth(?:[_-]?key|[_-]?token|orization)?|bearer|api[_-]?key|apikey|cookie|credentials?|key|secret|client_secret|refresh_token|session(?:_id)?|sign|signature|sig|ticket|password|passwd|expires|expiry|exp|policy|x-amz-(?:signature|credential|security-token)|x-goog-(?:signature|credential))';
+  '(?:token|access[_-]?token|access[_-]?key|id[_-]?token|idtoken|oauth[_-]?token|csrf[_-]?token|xsrf[_-]?token|jwt|auth(?:[_-]?key|[_-]?token|orization)?|bearer|api[_-]?key|apikey|cookie|credentials?|key|secret|client_secret|refresh[_-]?token|session(?:_id)?|sign|signature|sig|ticket|password|passwd|expires|expiry|exp|policy|x-amz-(?:signature|credential|security-token)|x-goog-(?:signature|credential))';
 
-const SENSITIVE_QUERY_RE = new RegExp(`[?&]${SENSITIVE_KEY_PATTERN}=`, 'i');
+const SENSITIVE_QUERY_RE = new RegExp(`[?&#]${SENSITIVE_KEY_PATTERN}=`, 'i');
 
-/** Matches key=value for credential keys whether preceded by ?/& or whitespace/start. */
+/** Matches key=value for credential keys whether preceded by ?/&/# or whitespace/start. */
 const SENSITIVE_ASSIGNMENT_RE = new RegExp(
-  `(?:^|[?&\\s,，;；"'\\\`（(：:])${SENSITIVE_KEY_PATTERN}\\s*=\\s*[^\\s"'\\\`<>&，。；,;)]*`,
+  `(?:^|[?&#\\s,，;；"'\\\`（(：:])${SENSITIVE_KEY_PATTERN}\\s*=\\s*[^\\s"'\\\`<>&#，。；,;)]*`,
   'gi'
 );
 

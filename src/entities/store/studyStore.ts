@@ -73,6 +73,13 @@ export interface CardCaptureMeta {
   transcriptCoverageRanges?: Array<[number, number]>;
   /** Internal read flag: sidecar file existed but was unreadable or malformed. */
   transcriptCoverageCorrupt?: boolean;
+  /** Optional audio sidecar metadata parsed from `<card.audio>.meta.json`. */
+  audioPlaybackRate?: number;
+  audioNormalized?: boolean;
+  audioAsrNormalizedTo1x?: boolean;
+  audioRawDurationSeconds?: number;
+  audioVideoStartSeconds?: number;
+  audioVideoEndSeconds?: number;
 }
 
 export interface CardWithMeta extends CardRecord, CardCaptureMeta {}
@@ -1264,6 +1271,12 @@ export class StudyStore {
   private readTranscriptCoverageMeta(audioRelative: string | null): {
     ranges?: Array<[number, number]>;
     corrupt?: boolean;
+    audioPlaybackRate?: number;
+    audioNormalized?: boolean;
+    audioAsrNormalizedTo1x?: boolean;
+    audioRawDurationSeconds?: number;
+    audioVideoStartSeconds?: number;
+    audioVideoEndSeconds?: number;
   } {
     if (!audioRelative) return {};
     try {
@@ -1271,25 +1284,73 @@ export class StudyStore {
       if (!fs.existsSync(metaPath)) return {};
       const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as {
         transcriptCoverageRanges?: unknown;
+        playbackRate?: unknown;
+        normalized?: unknown;
+        asrNormalizedTo1x?: unknown;
+        rawDurationSeconds?: unknown;
+        videoStartSeconds?: unknown;
+        videoEndSeconds?: unknown;
       };
       if (!parsed || typeof parsed !== 'object') return { corrupt: true };
+      const audioMeta: {
+        audioPlaybackRate?: number;
+        audioNormalized?: boolean;
+        audioAsrNormalizedTo1x?: boolean;
+        audioRawDurationSeconds?: number;
+        audioVideoStartSeconds?: number;
+        audioVideoEndSeconds?: number;
+      } = {};
+      if (
+        typeof parsed.playbackRate === 'number' &&
+        Number.isFinite(parsed.playbackRate) &&
+        parsed.playbackRate > 0
+      ) {
+        audioMeta.audioPlaybackRate = parsed.playbackRate;
+      }
+      if (typeof parsed.normalized === 'boolean') {
+        audioMeta.audioNormalized = parsed.normalized;
+      }
+      if (typeof parsed.asrNormalizedTo1x === 'boolean') {
+        audioMeta.audioAsrNormalizedTo1x = parsed.asrNormalizedTo1x;
+      }
+      if (
+        typeof parsed.rawDurationSeconds === 'number' &&
+        Number.isFinite(parsed.rawDurationSeconds) &&
+        parsed.rawDurationSeconds >= 0
+      ) {
+        audioMeta.audioRawDurationSeconds = parsed.rawDurationSeconds;
+      }
+      if (
+        typeof parsed.videoStartSeconds === 'number' &&
+        Number.isFinite(parsed.videoStartSeconds) &&
+        parsed.videoStartSeconds >= 0
+      ) {
+        audioMeta.audioVideoStartSeconds = parsed.videoStartSeconds;
+      }
+      if (
+        typeof parsed.videoEndSeconds === 'number' &&
+        Number.isFinite(parsed.videoEndSeconds) &&
+        parsed.videoEndSeconds >= 0
+      ) {
+        audioMeta.audioVideoEndSeconds = parsed.videoEndSeconds;
+      }
       // Ordinary recording sidecars (sessionId/playbackRate/rawDurationSeconds)
       // omit transcriptCoverageRanges and are not transcript-coverage sidecars.
-      if (!('transcriptCoverageRanges' in parsed)) return {};
+      if (!('transcriptCoverageRanges' in parsed)) return audioMeta;
       if (!Array.isArray(parsed.transcriptCoverageRanges)) {
-        return { corrupt: true };
+        return { ...audioMeta, corrupt: true };
       }
       const ranges: Array<[number, number]> = [];
       for (const entry of parsed.transcriptCoverageRanges) {
-        if (!Array.isArray(entry) || entry.length < 2) return { corrupt: true };
+        if (!Array.isArray(entry) || entry.length < 2) return { ...audioMeta, corrupt: true };
         const start = Number(entry[0]);
         const end = Number(entry[1]);
         if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) {
-          return { corrupt: true };
+          return { ...audioMeta, corrupt: true };
         }
         ranges.push([start, end]);
       }
-      return { ranges };
+      return { ...audioMeta, ranges };
     } catch {
       return { corrupt: true };
     }
@@ -1297,9 +1358,13 @@ export class StudyStore {
 
   private cardWithMeta(row: Row): CardWithMeta {
     const card = rowToCardWithMeta(row);
-    const meta = this.readTranscriptCoverageMeta(card.audio);
-    if (meta.ranges !== undefined) return { ...card, transcriptCoverageRanges: meta.ranges };
-    return meta.corrupt ? { ...card, transcriptCoverageCorrupt: true } : card;
+    const { ranges, corrupt, ...audioMeta } = this.readTranscriptCoverageMeta(card.audio);
+    if (ranges !== undefined) {
+      return { ...card, ...audioMeta, transcriptCoverageRanges: ranges };
+    }
+    return corrupt
+      ? { ...card, ...audioMeta, transcriptCoverageCorrupt: true }
+      : { ...card, ...audioMeta };
   }
 
   /** Read-only lookup of chunk coverage and transcript provenance for VPM. */
@@ -1311,6 +1376,7 @@ export class StudyStore {
     status: string;
     source: string;
     segments: TranscriptSegment[];
+    playbackRate?: number | null;
   }> {
     if (!taskId) return [];
     try {
@@ -1318,10 +1384,15 @@ export class StudyStore {
         .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_audio_chunks'")
         .get();
       if (!table) return [];
+      const columns = this.database()
+        .prepare('PRAGMA table_info(task_audio_chunks)')
+        .all() as Array<{ name?: unknown }>;
+      const hasPlaybackRate = columns.some((column) => column.name === 'playback_rate');
+      const selectCols = hasPlaybackRate
+        ? 'card_id, chunk_index, start_sec, end_sec, status, source, segments_json, playback_rate'
+        : 'card_id, chunk_index, start_sec, end_sec, status, source, segments_json';
       const rows = this.database()
-        .prepare(
-          'SELECT card_id, chunk_index, start_sec, end_sec, status, source, segments_json FROM task_audio_chunks WHERE task_id = ? ORDER BY chunk_index ASC'
-        )
+        .prepare(`SELECT ${selectCols} FROM task_audio_chunks WHERE task_id = ? ORDER BY chunk_index ASC`)
         .all(taskId) as Row[];
       return rows.map((row) => ({
         cardId: typeof row.card_id === 'string' ? row.card_id : '',
@@ -1330,7 +1401,8 @@ export class StudyStore {
         endSec: numberOrNull(row.end_sec),
         status: typeof row.status === 'string' ? row.status : '',
         source: typeof row.source === 'string' ? row.source : '',
-        segments: parseList<TranscriptSegment>(row.segments_json)
+        segments: parseList<TranscriptSegment>(row.segments_json),
+        ...(hasPlaybackRate ? { playbackRate: numberOrNull(row.playback_rate) } : {})
       }));
     } catch {
       return [];

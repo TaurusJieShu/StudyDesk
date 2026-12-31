@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { computeBuildInfo, readBuildInfo } from './build-info.mjs';
 import { verifyStrictPayload } from './verify-mac-payload.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -24,6 +25,8 @@ const HDIUTIL_TIMEOUT_MS = 55_000;
 const PACKAGE_JSON = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 const VERSION =
   typeof PACKAGE_JSON.version === 'string' && PACKAGE_JSON.version ? PACKAGE_JSON.version : '0.0.0';
+const BUILD_INFO =
+  readBuildInfo(ROOT) ?? computeBuildInfo({ repoRoot: ROOT, env: process.env, version: VERSION });
 const ARCH = 'arm64';
 const DMG_NAME = `StudyDesk-${VERSION}-macos-${ARCH}.dmg`;
 const ARGS = new Set(process.argv.slice(2));
@@ -38,12 +41,14 @@ const REQUIRE_HELPERS = process.env.STUDYDESK_REQUIRE_HELPERS === '1';
 const RUNTIME_SCRIPTS = [
   'mcp.mjs',
   'mcp-guide.mjs',
+  'mcp-transport-error.mjs',
   'notes-mcp-server.mjs',
   'video-mcp-tools.mjs',
   'practice-mcp-tools.mjs',
   'desk-mcp-tools.mjs',
   'vpm-pack-tools.mjs',
-  'demo-pack.mjs'
+  'demo-pack.mjs',
+  'build-info.mjs'
 ];
 const RUNTIME_DOCS = ['连接Agent.md', '笔记写回约定.md', 'Chrome扩展使用指南.md'];
 const RUNTIME_MODULES = ['jpeg-js', 'pngjs', 'ws'];
@@ -56,7 +61,7 @@ const PLIST_VALUES = {
   CFBundleIconFile: 'StudyDesk.icns',
   CFBundlePackageType: 'APPL',
   CFBundleShortVersionString: VERSION,
-  CFBundleVersion: VERSION,
+  CFBundleVersion: String(BUILD_INFO.buildNumber),
   LSApplicationCategoryType: 'public.app-category.education',
   LSMinimumSystemVersion: MIN_MACOS_VERSION,
   NSHumanReadableCopyright:
@@ -318,12 +323,17 @@ function verifyRuntimePayload() {
   const requiredFiles = [
     'package.json',
     'dist/main/main.js',
+    'dist/build-info.json',
     'dist/main/vpmDemoServer.js',
     'dist/entities/vpm/demoPack.js',
     'dist/entities/vpm/demoSample.js',
     'dist/preload/app.js',
+    'dist/preload/bgRecorder.js',
+    'dist/main/bgRecorder/host.js',
+    'dist/main/bgRecorder/electronAdapter.js',
     'dist/renderer/index.html',
     'resources/start.html',
+    'resources/bg-recorder/recorder.html',
     'resources/skills/video-notes/SKILL.md',
     'resources/skills/video-notes/references/tools.md',
     'resources/skills/video-notes/references/note-formats.md',
@@ -620,6 +630,8 @@ function printSummary({ dmg, notarized }) {
   console.log(
     `    CFBundleShortVersionString = ${plistPrint(plistPath, 'CFBundleShortVersionString')}`
   );
+  console.log(`    CFBundleVersion = ${plistPrint(plistPath, 'CFBundleVersion')}`);
+  console.log(`    build = ${BUILD_INFO.displayVersion} (${BUILD_INFO.buildId})`);
   console.log(`    CFBundlePackageType = ${plistPrint(plistPath, 'CFBundlePackageType')}`);
   console.log(`    LSMinimumSystemVersion = ${plistPrint(plistPath, 'LSMinimumSystemVersion')}`);
   console.log(`  Contents/Resources/StudyDesk.icns`);
@@ -765,10 +777,18 @@ function main() {
   copyLicenses();
 
   verifyRuntimePayload();
+  const packagedBuildInfo = readBuildInfo(APP_PAYLOAD_DIR);
+  if (!packagedBuildInfo) {
+    throw new Error('Contents/Resources/app/dist/build-info.json 缺失或校验失败');
+  }
   if (REQUIRE_HELPERS) {
-    verifyStrictPayload(CONTENTS_DIR, (binary) => {
-      verifyArm64(binary);
-    });
+    verifyStrictPayload(
+      CONTENTS_DIR,
+      (binary) => {
+        verifyArm64(binary);
+      },
+      { requireBuildInfo: true }
+    );
   }
 
   log('signing bottom-up (helpers → Frameworks → Helper apps → main executable → app)');

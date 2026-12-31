@@ -66,6 +66,24 @@ export function mergeTimeRanges(
 }
 
 /**
+ * Returns the end of the contiguous audio range anchored at the start of the
+ * media (`firstStart <= startToleranceSeconds`). Gaps larger than
+ * `gapToleranceSeconds` stop the frontier so resume never skips unrecorded
+ * audio intervals even when visual frames already moved further ahead.
+ */
+export function computeContinuousAudioCoveredEnd(
+  ranges: ReadonlyArray<TimeRange>,
+  startToleranceSeconds = 1.0,
+  gapToleranceSeconds = 0.5
+): number {
+  const merged = mergeTimeRanges(ranges, gapToleranceSeconds);
+  if (merged.length === 0) return 0;
+  const [firstStart, firstEnd] = merged[0]!;
+  if (firstStart > startToleranceSeconds) return 0;
+  return Math.max(0, firstEnd);
+}
+
+/**
  * Fraction (0..1) of `[start, end]` already covered by `covered`. Overlapping
  * entries in `covered` are merged first so they never double-count.
  */
@@ -349,15 +367,22 @@ export interface AudioChunkPlanOptions {
   wavHeaderBytes?: number;
 }
 
-/**
- * Splits a long recording into sequential chunks that respect both a duration
- * budget and an upload byte budget. Keep every chunk strictly below both.
- */
-export function planAudioChunks(
-  durationSeconds: number,
-  options: AudioChunkPlanOptions
-): AudioChunkPlan[] {
-  if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) return [];
+export interface FrameAlignedAudioChunkPlan {
+  index: number;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  ownerFrameIndex: number;
+}
+
+export interface FrameAlignedAudioChunkPlanOptions extends AudioChunkPlanOptions {
+  /** Soft preferred maximum chunk duration in seconds (default: Math.min(60, maxSeconds)). */
+  targetMaxSeconds?: number;
+  /** Minimum preferred chunk duration before aligning to a keyframe (default: 20). */
+  minSeconds?: number;
+}
+
+function resolveEffectiveMaxSeconds(options: AudioChunkPlanOptions): number {
   const bytesPerSecond =
     typeof options.bytesPerSecond === 'number' &&
     Number.isFinite(options.bytesPerSecond) &&
@@ -377,19 +402,218 @@ export function planAudioChunks(
       Math.floor((options.maxBytes - headerBytes) / bytesPerSecond)
     );
   }
-  const step = Math.max(1, Math.floor(maxSeconds));
-  const plan: AudioChunkPlan[] = [];
-  let start = 0;
-  let index = 0;
-  while (start < durationSeconds - 0.001) {
-    const end = Math.min(durationSeconds, start + step);
-    plan.push({ index, startSeconds: round3(start), endSeconds: round3(end) });
-    start = end;
-    index += 1;
-  }
-  return plan;
+  return Math.max(1, Math.floor(maxSeconds));
 }
 
-function round3(value: number): number {
-  return Math.round(value * 1000) / 1000;
+/**
+ * Splits a long recording into sequential chunks aligned to keyframe/slide-flip
+ * boundaries inside `[cursor + minSeconds, cursor + targetMaxSeconds]`, while
+ * strictly obeying the provider's `maxSeconds` (and optional `maxBytes`) limit.
+ *
+ * - Degenerates gracefully to `planAudioChunks` when `frameTimes.length <= 1`.
+ * - Falls back to cutting at `cursor + targetMaxSeconds` when no keyframe falls
+ *   inside the preferred window.
+ * - Merges a trailing short chunk (`< minSeconds`) into the previous chunk when
+ *   the combined length still fits within `maxSeconds`.
+ */
+export function planFrameAlignedAudioChunks(
+  totalSeconds: number,
+  frameTimes: ReadonlyArray<number>,
+  options: FrameAlignedAudioChunkPlanOptions
+): FrameAlignedAudioChunkPlan[] {
+  if (!Number.isFinite(totalSeconds) || totalSeconds <= 0) return [];
+  // Perform all boundary comparisons and splits in integer milliseconds so a
+  // 1ms overrun (e.g. total=60.001, maxSeconds=60) never exceeds maxSeconds or
+  // drops the final millisecond.
+  const totalMs = toMs(totalSeconds);
+  if (totalMs <= 0) return [];
+
+  const effectiveMaxMs = resolveEffectiveMaxSeconds(options) * 1000;
+  const rawTarget =
+    typeof options.targetMaxSeconds === 'number' &&
+    Number.isFinite(options.targetMaxSeconds) &&
+    options.targetMaxSeconds > 0
+      ? options.targetMaxSeconds
+      : 60;
+  const targetMaxMs = Math.min(effectiveMaxMs, Math.max(1000, toMs(rawTarget)));
+  const rawMin =
+    typeof options.minSeconds === 'number' &&
+    Number.isFinite(options.minSeconds) &&
+    options.minSeconds >= 0
+      ? options.minSeconds
+      : 20;
+  const minMs = Math.min(targetMaxMs, Math.max(0, toMs(rawMin)));
+
+  // Preserve original frame indices while sorting and deduplicating valid times.
+  const sortedFrames = frameTimes
+    .map((time, origIndex) => ({ time: Number(time), origIndex }))
+    .filter((entry) => Number.isFinite(entry.time) && entry.time >= 0)
+    .map((entry) => ({ timeMs: toMs(entry.time), origIndex: entry.origIndex }))
+    .filter((entry) => entry.timeMs >= 0 && entry.timeMs < totalMs)
+    .sort((a, b) => a.timeMs - b.timeMs || a.origIndex - b.origIndex);
+  const frames: Array<{ timeMs: number; origIndex: number }> = [];
+  for (const entry of sortedFrames) {
+    const prev = frames[frames.length - 1];
+    if (prev && prev.timeMs === entry.timeMs) continue;
+    frames.push(entry);
+  }
+
+  if (frames.length <= 1) {
+    const fallbackOwner = frames.length === 1 ? frames[0]!.origIndex : 0;
+    const fallbackOptions =
+      typeof options.targetMaxSeconds === 'number' &&
+      Number.isFinite(options.targetMaxSeconds) &&
+      options.targetMaxSeconds > 0
+        ? { ...options, maxSeconds: fromMs(targetMaxMs) }
+        : options;
+    return planAudioChunks(totalSeconds, fallbackOptions).map((chunk) => ({
+      index: chunk.index,
+      startSec: chunk.startSeconds,
+      endSec: chunk.endSeconds,
+      durationSec: fromMs(toMs(chunk.endSeconds) - toMs(chunk.startSeconds)),
+      ownerFrameIndex: fallbackOwner
+    }));
+  }
+
+  const findOwnerFrameIndex = (startMs: number): number => {
+    let owner = frames[0]!.origIndex;
+    for (const frame of frames) {
+      if (frame.timeMs <= startMs) {
+        owner = frame.origIndex;
+      } else {
+        break;
+      }
+    }
+    return owner;
+  };
+
+  const chunks: Array<{ startMs: number; endMs: number; ownerFrameIndex: number }> = [];
+  let cursorMs = 0;
+  while (cursorMs < totalMs) {
+    const remainingMs = totalMs - cursorMs;
+    if (remainingMs <= targetMaxMs) {
+      chunks.push({
+        startMs: cursorMs,
+        endMs: totalMs,
+        ownerFrameIndex: findOwnerFrameIndex(cursorMs)
+      });
+      break;
+    }
+    const windowLowMs = cursorMs + minMs;
+    const windowHighMs = cursorMs + targetMaxMs;
+    let bestCutMs: number | null = null;
+    for (const frame of frames) {
+      if (
+        frame.timeMs > cursorMs &&
+        frame.timeMs >= windowLowMs &&
+        frame.timeMs <= windowHighMs &&
+        frame.timeMs < totalMs &&
+        frame.timeMs - cursorMs <= targetMaxMs
+      ) {
+        bestCutMs = frame.timeMs;
+      }
+    }
+    let endMs =
+      bestCutMs !== null
+        ? Math.min(bestCutMs, cursorMs + effectiveMaxMs)
+        : Math.min(totalMs, cursorMs + targetMaxMs);
+    if (endMs <= cursorMs) {
+      endMs = Math.min(totalMs, cursorMs + Math.max(1000, targetMaxMs));
+    }
+    endMs = Math.min(totalMs, endMs);
+    chunks.push({
+      startMs: cursorMs,
+      endMs,
+      ownerFrameIndex: findOwnerFrameIndex(cursorMs)
+    });
+    cursorMs = endMs;
+  }
+
+  // Merge a short tail into the previous chunk when still within maxSeconds;
+  // otherwise rebalance a tiny (< 1s) tail across the last two chunks so no
+  // chunk exceeds maxSeconds and no degenerate millisecond sliver is emitted.
+  if (chunks.length >= 2) {
+    const last = chunks[chunks.length - 1]!;
+    const prev = chunks[chunks.length - 2]!;
+    const lastDurationMs = last.endMs - last.startMs;
+    const combinedMs = last.endMs - prev.startMs;
+    // Rebalance tiny (< 3s, e.g. AAC padding pushed a 59s+1s tail just over 60s)
+    // trailing chunks across the last two windows so Whisper never receives a ~1s sliver.
+    const rebalanceThresholdMs = Math.min(3000, Math.floor(effectiveMaxMs * 0.1));
+    if (lastDurationMs < minMs && combinedMs <= effectiveMaxMs) {
+      prev.endMs = last.endMs;
+      chunks.pop();
+    } else if (lastDurationMs < rebalanceThresholdMs && combinedMs <= effectiveMaxMs * 2) {
+      const midMs = rebalanceLastTwoChunks(prev, last);
+      last.ownerFrameIndex = findOwnerFrameIndex(midMs);
+    }
+  }
+
+  return chunks.map((chunk, index) => ({
+    index,
+    startSec: fromMs(chunk.startMs),
+    endSec: fromMs(chunk.endMs),
+    durationSec: fromMs(chunk.endMs - chunk.startMs),
+    ownerFrameIndex: chunk.ownerFrameIndex
+  }));
+}
+
+/**
+ * Splits a long recording into sequential chunks that respect both a duration
+ * budget and an upload byte budget. Keep every chunk strictly below both.
+ */
+export function planAudioChunks(
+  durationSeconds: number,
+  options: AudioChunkPlanOptions
+): AudioChunkPlan[] {
+  if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) return [];
+  const totalMs = toMs(durationSeconds);
+  if (totalMs <= 0) return [];
+  const stepMs = Math.max(1000, resolveEffectiveMaxSeconds(options) * 1000);
+  const ranges: Array<{ startMs: number; endMs: number }> = [];
+  let startMs = 0;
+  while (startMs < totalMs) {
+    const endMs = Math.min(totalMs, startMs + stepMs);
+    ranges.push({ startMs, endMs });
+    startMs = endMs;
+  }
+  // Issue #26 (Astra R2 P1-1): rebalance a tiny (< 1s) tail across the last
+  // two chunks so fixed zero-/single-frame planning never emits a 1ms sliver
+  // while keeping every chunk <= maxSeconds and coverage contiguous.
+  if (ranges.length >= 2) {
+    const last = ranges[ranges.length - 1]!;
+    const prev = ranges[ranges.length - 2]!;
+    const lastDurationMs = last.endMs - last.startMs;
+    const combinedMs = last.endMs - prev.startMs;
+    if (lastDurationMs < tinyTailThresholdMs(stepMs) && combinedMs <= stepMs * 2) {
+      rebalanceLastTwoChunks(prev, last);
+    }
+  }
+  return ranges.map((range, index) => ({
+    index,
+    startSeconds: fromMs(range.startMs),
+    endSeconds: fromMs(range.endMs)
+  }));
+}
+
+function tinyTailThresholdMs(maxMs: number): number {
+  return Math.min(1000, Math.floor(maxMs * 0.1));
+}
+
+function rebalanceLastTwoChunks(
+  prev: { startMs: number; endMs: number },
+  last: { startMs: number; endMs: number }
+): number {
+  const midMs = prev.startMs + Math.ceil((last.endMs - prev.startMs) / 2);
+  prev.endMs = midMs;
+  last.startMs = midMs;
+  return midMs;
+}
+
+function toMs(seconds: number): number {
+  return Math.round(seconds * 1000);
+}
+
+function fromMs(ms: number): number {
+  return ms / 1000;
 }

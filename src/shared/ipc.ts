@@ -62,6 +62,21 @@ import type {
 } from './webOps';
 import type { MediaIdentity } from './mediaIdentity';
 import { DESK_EVENT_CHANNELS, DESK_IPC_CHANNELS } from './studyDeskHomeContract';
+import type {
+  PrepareBatchCounts,
+  PrepareBatchItemRecord,
+  PrepareBatchItemRoute,
+  PrepareBatchItemStatus,
+  PrepareBatchReasonCode,
+  PrepareBatchRecord,
+  PrepareBatchStatus,
+  PrepareBatchView,
+  PrepareQueueActionResult,
+  PrepareQueueBridgeApi,
+  PrepareQueueChangedEvent,
+  PrepareQueueEnqueueInput,
+  PrepareQueueEnqueueResult
+} from './types';
 
 export interface CardDto extends CardRecord {
   imageUrl: string;
@@ -85,6 +100,7 @@ export interface PlaybackState {
   playbackRate?: number;
   seeking?: boolean;
   readyState?: number;
+  elementMuted?: boolean;
   media?: MediaIdentity | null;
   mediaKey?: string | null;
   mediaTitle?: string | null;
@@ -275,6 +291,15 @@ export interface DistillAudioChunkPayload {
   flushRequestId?: string;
   /** Media identity that produced this chunk; prevents same-URL cross-video mixing. */
   mediaKey?: string;
+  /** Quarantine epoch when this chunk's audio samples began accumulating (P1-02). */
+  quarantineEpoch?: number;
+}
+
+export interface DistillManualStopPayload {
+  url: string;
+  mediaKey?: string | null;
+  videoId?: string | null;
+  stopped: boolean;
 }
 
 export interface DistillAudioChunkResult {
@@ -677,8 +702,25 @@ declare module './api' {
     insertInlineImageCard(input: InsertInlineImageCardInput): Promise<InsertInlineImageCardResult>;
     flashcards: FlashcardsBridgeApi;
     syncLessonNoteRefs?(payload: LessonNoteSyncRefsPayload): Promise<boolean>;
+    prepareQueue?: PrepareQueueBridgeApi;
   }
 }
+
+export type {
+  PrepareBatchCounts,
+  PrepareBatchItemRecord,
+  PrepareBatchItemRoute,
+  PrepareBatchItemStatus,
+  PrepareBatchReasonCode,
+  PrepareBatchRecord,
+  PrepareBatchStatus,
+  PrepareBatchView,
+  PrepareQueueActionResult,
+  PrepareQueueBridgeApi,
+  PrepareQueueChangedEvent,
+  PrepareQueueEnqueueInput,
+  PrepareQueueEnqueueResult
+};
 
 export type {
   AiDraftResult,
@@ -866,6 +908,7 @@ export const IPC = {
   FlashcardsListReviews: 'flashcards:list-reviews',
   PracticeV3Changed: 'practice-v3:changed',
   AudioOutputMuteChanged: 'audio:output-mute-changed',
+  DistillManualStop: 'tasks:distill-manual-stop',
   CourseEditableFocus: 'course:editable-focus',
   // PDF / PPT module channels — must stay byte-identical to PDF_PPT_IPC_CHANNELS.
   PdfPick: 'pdf:pick',
@@ -934,5 +977,14 @@ export const IPC = {
   DeskOpenNote: DESK_IPC_CHANNELS.openNote,
   // Main -> renderer desk notifications (one-way; not request handlers).
   StudyDeskChanged: DESK_EVENT_CHANNELS.changed,
-  StudyDeskAction: DESK_EVENT_CHANNELS.action
+  StudyDeskAction: DESK_EVENT_CHANNELS.action,
+  // Unified batch background prepare queue (Item 310 Phase 1 / A1).
+  PrepareQueueList: 'prepareQueue:list',
+  PrepareQueueEnqueue: 'prepareQueue:enqueue',
+  PrepareQueuePause: 'prepareQueue:pause',
+  PrepareQueueResume: 'prepareQueue:resume',
+  PrepareQueueCancel: 'prepareQueue:cancel',
+  PrepareQueueRetryItem: 'prepareQueue:retryItem',
+  PrepareQueueDismissBatch: 'prepareQueue:dismissBatch',
+  PrepareQueueChanged: 'prepareQueue:changed'
 } as const;

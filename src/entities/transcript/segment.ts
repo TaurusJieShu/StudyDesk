@@ -25,6 +25,8 @@ export interface TranscriptSegment {
   source?: CaptionSource;
   /** Whether `to` is a real cue end (`exact`) or an estimate (`estimated`). */
   precision?: TranscriptPrecision;
+  /** Local zero-egress fallback engine used when a remote chunk failed deterministically (Issue #34). */
+  fallback_engine?: 'local-whisper' | 'macos-speech';
 }
 
 export interface CaptionCue {

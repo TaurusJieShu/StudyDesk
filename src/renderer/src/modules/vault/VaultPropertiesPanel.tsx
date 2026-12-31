@@ -8,7 +8,15 @@ export type VaultPropertyPatchOp =
   | { op: 'add_property'; key: string; valueType: 'string' | 'list'; value: string | string[] }
   | { op: 'delete_property'; key: string };
 
-const reservedKeys = new Set(['studydesk', 'distill_task_id', 'distill_pack_id', 'type']);
+const reservedKeys = new Set([
+  'studydesk',
+  'distill_task_id',
+  'distill_pack_id',
+  'distill_task_ids',
+  'distill_pack_ids',
+  'distill_source_urls',
+  'type'
+]);
 const standardKeys = new Set(['subject', 'course', 'lesson', 'kind', 'tags', 'aliases']);
 export function isReservedSystemPropertyKey(key: string): boolean {
   return reservedKeys.has(key.trim().toLowerCase());
@@ -226,9 +234,14 @@ export function VaultPropertiesPanel({
             {properties.map((p, i) => {
               const locked =
                 !!p.isSystemBinding ||
-                ['studydesk', 'distill_task_id', 'distill_pack_id'].includes(
-                  p.key.trim().toLowerCase()
-                ) ||
+                [
+                  'studydesk',
+                  'distill_task_id',
+                  'distill_pack_id',
+                  'distill_task_ids',
+                  'distill_pack_ids',
+                  'distill_source_urls'
+                ].includes(p.key.trim().toLowerCase()) ||
                 (p.key.trim().toLowerCase() === 'type' &&
                   p.displayValue.trim().toLowerCase() === 'course_moc') ||
                 (p.valueType === 'list' && !p.items) ||

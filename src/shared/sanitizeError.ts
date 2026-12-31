@@ -60,7 +60,7 @@ export function redactSecretsForDiagnostics(raw: string): string {
   text = sanitizeUrlCredentialsInText(text);
   text = text
     .replace(
-      /((?:api[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|authorization|auth|bearer|cookie|credential|password|passwd|secret|session|signature|sig|token|ticket)\s*[:=]\s*)(["']?)([^"'\s,;&}]+)/gi,
+      /((?:api[_-]?key|access[_-]?key|access[_-]?token|id[_-]?token|idtoken|oauth[_-]?token|csrf[_-]?token|xsrf[_-]?token|jwt|refresh[_-]?token|authorization|auth|bearer|cookie|credential|password|passwd|secret|session|signature|sig|token|ticket)\s*[:=]\s*)(["']?)([^"'\s,;&#}]+)/gi,
       '$1$2[redacted]'
     )
     .replace(/\b(x-amz-(?:credential|security-token|signature))\s*=\s*[^&\s]+/gi, '$1=[redacted]');
@@ -86,7 +86,7 @@ export function sanitizeUserErrorSummary(raw: string, maxLen = 240): string {
         '[已脱敏]@'
       )
       .replace(
-        /([?&](?:api[_-]?key|apikey|access[_-]?token|access[_-]?key|auth(?:[_-]?key|[_-]?token|orization)?|bearer|cookie|credentials?|key|passwd|password|secret|client_secret|sig|sign|signature|ticket|token|x-amz-(?:signature|credential|security-token)|x-goog-(?:signature|credential|security-token))=)[^&\s"'<>]+/gi,
+        /([?&#](?:api[_-]?key|apikey|access[_-]?token|access[_-]?key|id[_-]?token|idtoken|oauth[_-]?token|csrf[_-]?token|xsrf[_-]?token|jwt|auth(?:[_-]?key|[_-]?token|orization)?|bearer|cookie|credentials?|key|passwd|password|secret|client_secret|refresh[_-]?token|session(?:_id)?|sig|sign|signature|ticket|token|x-amz-(?:signature|credential|security-token)|x-goog-(?:signature|credential|security-token))=)[^&#\s"'<>]+/gi,
         '$1[已脱敏]'
       ),
     '[本地路径]'

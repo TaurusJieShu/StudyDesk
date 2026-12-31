@@ -4,6 +4,80 @@ All notable changes to StudyDesk (学习台) are recorded in this file. The
 project follows [Semantic Versioning](https://semver.org/) for its release
 versions.
 
+## [0.7.11] — 2026-12-31
+
+StudyDesk v0.7.11 adds the unified persistent batch prepare queue, removes the
+default frame cap in favor of visual deduplication and video-time rate-scaled
+sampling with optional pre-sampling, expands the MCP surface to **56 core tools**
+(58 with local frame feedback), adds Bilibili multi-part N:1 shared finished
+notes, introduces book-grade Markdown/PDF export, upgrades the gallery and
+learning-stage native safe areas, and fixes GitHub Issues
+[#26](https://github.com/TaurusJieShu/StudyDesk/issues/26)–[#35](https://github.com/TaurusJieShu/StudyDesk/issues/35).
+
+### Highlights
+
+- **Batch background prepare queue** — persistent unified queue with global
+  2 / per-platform 1 downloads, 1 pipelined offline ASR worker, 1 muted
+  zero-crosstalk hidden capture worker with foreground same-site yielding, and
+  multi-select batch queueing from the Study Desk homepage and distill pool.
+- **Unlimited default frames, rate-scaled sampling, and pre-sampling** —
+  `max_frames = 0` by default (positive cap enables priority pooling), relying
+  on visual deduplication and PiP/subtitle masking; playback-speed-adjusted
+  video-time intervals with animated-card settle re-checks; `pre_sample: true`
+  samples the first 5% (16–60s) before `continue_capture`.
+- **MCP surface upgrade (56 core / 58 with frame feedback)** — adds
+  `control_study_player` (±0.15s seek and side-effect-free JPEG grabs with
+  optional `append_to_task_id`), guarded `remove_task` with configurable
+  retention hours (default 1h, 0 = unlimited), managed `manage_vault` inside
+  `notes/`, foreground `auto_capture` + `control_video_distill` / `cancel_task`
+  wiring (zero-cookie `yt-dlp`), build fingerprints (`build` / `build_match`)
+  on `get_app_status`, folder projection on `list_notes`, and pagination on
+  `list_scenes`.
+- **Bilibili multi-part N:1 shared notes** — independent per-part preparation
+  merged back into one finished note with index-aligned `distill_task_ids` /
+  `distill_pack_ids` / `distill_source_urls`, real part titles, and cross-part
+  `[P2 04:15]` jumps.
+- **Export Markdown / Export PDF** — Markdown export strips internal machine
+  frontmatter and copies local `.assets/` images; PDF export uses muted native
+  `printToPDF` with book-grade A4 layout, CJK typography, KaTeX, wrapped code,
+  repeating table headers, and page numbers.
+- **Gallery Agent marks & native safe areas** — distinguishes human vs. AI
+  marks with reasons, same-frame jump, and one-click discard hiding; fixes
+  narrow-sidebar Toast, floating bar, ZoomHud, and context-menu clipping over
+  the native `WebContentsView`.
+
+### Bug Fixes (Closes #26–#35)
+
+- **#26** — Shared 284 visual deduplication and 20–60s slide-aligned audio
+  chunking across URL downloads and local video splits.
+- **#27** — Structured `APP_UNREACHABLE` MCP bridge errors on host disconnect
+  or timeout while keeping `tools/list` offline-safe.
+- **#28** — Persisted offline `atempo` 1× normalization in sidecars and exposed
+  `playback_rate`, recorded audio duration, and video span in `get_transcript`
+  and `coverage_note`.
+- **#29** — Attributed `evidence_used` frames to `marked_by = "agent"` so true
+  duplicates can be discarded with `duplicate_of`.
+- **#30** — Generated zero-privacy `dist/build-info.json`, independent macOS
+  `CFBundleVersion` / Windows 4-part versions, and `build` / `build_match` in
+  `get_app_status`.
+- **#31** — Per-hop `response_format` timeouts (15–300s configurable), format
+  caching, per-endpoint serialization, 60s chunk cap, and timeout bisection for
+  OpenAI-compatible ASR.
+- **#32** — Auto-close capture gate on end/autoplay, active pause and
+  idempotent sealing for foreground web distill, `cancel_task` /
+  `control_video_distill` stop controls, and safe `v.douyin.com` expansion.
+- **#33** — Anchored Douyin `/video/<id>` title and `coverage_note` media
+  labels strictly to the active main video container and `videoId`.
+- **#34** — Recursive depth-2 bisection (≥15s halves) and one-way local
+  fallback (`local-whisper` / `macos-speech`) for remote HTTP 5xx/timeout,
+  stable per-`chunkId` failure aggregation, atomic `.wav.meta.json` writes,
+  strict half-open leaf bounds on checkpoint resume, and request-keyed
+  checkpoint envelopes preserving per-leaf `fallbackEngine` and per-segment
+  `source`.
+- **#35** — Optional `allow_partial_asr: true` on `write_note` and
+  `mark_task_distilled` to unblock completion when partial ASR fails while
+  refusing zero-evidence silent tasks.
+
 ## [0.7.10] — 2026-12-31
 
 StudyDesk v0.7.10 completes the single-video automated distillation MCP loop

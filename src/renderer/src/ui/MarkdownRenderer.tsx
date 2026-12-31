@@ -12,6 +12,10 @@ import {
 import { formatAnchor } from '../../../entities/card/time';
 import type { CardDto } from '../../../shared/ipc';
 import {
+  extractHeadingPartNumber,
+  resolveCrossPartAnchor
+} from '../features/studyDesk/distilledNoteMatching';
+import {
   isMarkdownRasterImage,
   parseNoteMarkdown,
   resolveSafeMarkdownImage
@@ -45,6 +49,12 @@ export interface RenderMarkdownOptions {
   cardsById?: Map<string, CardDto>;
   /** Current lesson URL used when a `data:image` anchor falls back to same-course seeking. */
   currentCourseUrl?: string;
+  /** Optional `partNumber -> canonicalUrl` map for shared multi-P notes. */
+  partUrlMap?: ReadonlyMap<number, string>;
+  /** Render time anchors as static badges without interactive jump arrows (PDF booklet export). */
+  staticTimeAnchors?: boolean;
+  /** Booklet PDF print mode: omits interactive placeholders and empty default figure captions. */
+  exportPdfMode?: boolean;
 }
 
 export interface InlineRenderOptions {
@@ -58,6 +68,8 @@ export interface InlineRenderOptions {
   onPreviewImage?: (source: { src: string; alt: string }) => void;
   currentCourseUrl?: string;
   cardsById?: Map<string, CardDto>;
+  partUrlMap?: ReadonlyMap<number, string>;
+  staticTimeAnchors?: boolean;
 }
 
 export interface ParsedMarkdownImage {
@@ -370,75 +382,157 @@ function emitJump(options: {
   options.onJumpSeconds?.(options.target.seconds);
 }
 
-function renderTimeAnchors(text: string, raw: string, options: InlineRenderOptions): ReactNode[] {
+function renderTimeAnchors(
+  text: string,
+  raw: string,
+  options: InlineRenderOptions,
+  sectionPartNumber: number | null = null
+): ReactNode[] {
   const parts: ReactNode[] = [];
+  const hasMultiPartMap = Boolean(options.partUrlMap && options.partUrlMap.size >= 2);
+  const parsePartTokens = hasMultiPartMap || options.staticTimeAnchors === true;
+  const rawPartBracket = parsePartTokens
+    ? [...raw.matchAll(/(\\*)\[\s*[pP]\s*[1-9]\d*\s+(?:t=)?(?:\d+:)?\d+:\d{2}\s*\]/gi)]
+    : [];
+  const rawPartBare = parsePartTokens
+    ? [...raw.matchAll(/(?<!\[)(\\*)\b[pP]\s*[1-9]\d*\s+(?:t=)?(?:\d+:)?\d+:\d{2}\b/gi)]
+    : [];
   const rawAnchors = [...raw.matchAll(/(\\*)\[(?:t=)?(?:\d+:)?\d+:\d{2}\]/gi)];
   const rawTBare = [...raw.matchAll(/(?<!\[)(\\*)t=(\d+):(\d{2})(?::(\d{2}))?\b/gi)];
+  let rawPartBracketIndex = 0;
+  let rawPartBareIndex = 0;
   let rawIndex = 0;
   let rawTIndex = 0;
   let offset = 0;
-  const patterns = [
+  const patterns: Array<{ re: RegExp; kind: 'part_bracket' | 'part_bare' | 'bracket' | 't' }> = [
+    ...(parsePartTokens
+      ? [
+          {
+            re: /\[\s*[pP]\s*[1-9]\d*\s+(?:t=)?(?:\d+:)?\d+:\d{2}\s*\]/gi,
+            kind: 'part_bracket' as const
+          },
+          {
+            re: /(?<!\[)\b[pP]\s*[1-9]\d*\s+(?:t=)?(?:\d+:)?\d+:\d{2}\b/gi,
+            kind: 'part_bare' as const
+          }
+        ]
+      : []),
     { re: /\[(?:t=)?(?:\d+:)?\d+:\d{2}\]/gi, kind: 'bracket' as const },
     { re: /(?<!\[)\bt=(\d+):(\d{2})(?::(\d{2}))?\b/gi, kind: 't' as const }
   ];
   const allMatches: Array<{
     index: number;
     token: string;
-    kind: 'bracket' | 't';
-    groups?: RegExpExecArray;
+    kind: 'part_bracket' | 'part_bare' | 'bracket' | 't';
   }> = [];
   for (const pattern of patterns) {
     for (const match of text.matchAll(pattern.re)) {
       allMatches.push({
         index: match.index ?? 0,
         token: match[0],
-        kind: pattern.kind,
-        groups: pattern.kind === 't' ? (match as RegExpExecArray) : undefined
+        kind: pattern.kind
       });
     }
   }
-  allMatches.sort((left, right) => left.index - right.index);
+  allMatches.sort((left, right) => left.index - right.index || right.token.length - left.token.length);
   for (const match of allMatches) {
     const token = match.token;
-    let seconds: number | null = null;
-    if (match.kind === 'bracket') {
+    let isEscaped = false;
+    let hasSourceMarker = false;
+    if (match.kind === 'part_bracket') {
+      const original = rawPartBracket[rawPartBracketIndex];
+      hasSourceMarker = Boolean(original?.[0].endsWith(token));
+      if (hasSourceMarker) rawPartBracketIndex += 1;
+      isEscaped = (original?.[1]?.length ?? 0) % 2 !== 0;
+    } else if (match.kind === 'part_bare') {
+      const original = rawPartBare[rawPartBareIndex];
+      hasSourceMarker = Boolean(original?.[0].endsWith(token));
+      if (hasSourceMarker) rawPartBareIndex += 1;
+      isEscaped = (original?.[1]?.length ?? 0) % 2 !== 0;
+    } else if (match.kind === 'bracket') {
       const original = rawAnchors[rawIndex];
-      const hasSourceMarker = original?.[0].endsWith(token);
+      hasSourceMarker = Boolean(original?.[0].endsWith(token));
       if (hasSourceMarker) rawIndex += 1;
-      const inner = token.slice(1, -1).replace(/^t=/i, '');
-      seconds =
-        hasSourceMarker && (original?.[1]?.length ?? 0) % 2 === 0
-          ? parseTimestampSeconds(inner)
-          : null;
+      isEscaped = (original?.[1]?.length ?? 0) % 2 !== 0;
     } else {
       const original = rawTBare[rawTIndex];
-      const hasSourceMarker = original?.[0].endsWith(token);
+      hasSourceMarker = Boolean(original?.[0].endsWith(token));
       if (hasSourceMarker) rawTIndex += 1;
-      if (hasSourceMarker && (original?.[1]?.length ?? 0) % 2 === 0) {
-        seconds = parseTimestampSeconds(token.slice(2));
-      }
+      isEscaped = (original?.[1]?.length ?? 0) % 2 !== 0;
     }
-    if (seconds === null) continue;
     const index = match.index;
     if (index < offset) continue;
+    if (!hasSourceMarker || isEscaped) continue;
+    const explicitPart = match.kind === 'part_bracket' || match.kind === 'part_bare';
+    let staticPartNumber: number | null = null;
+    let seconds: number;
+    let targetUrl: string | undefined;
+    if (options.staticTimeAnchors && explicitPart) {
+      const partMatch = /[pP]\s*([1-9]\d*)\s+(?:t=)?((?:\d+:)?\d+:\d{2})/.exec(token);
+      const parsedSec = partMatch?.[2] ? parseTimestampSeconds(partMatch[2]) : null;
+      if (!partMatch?.[1] || parsedSec === null) {
+        parts.push(text.slice(offset, index + token.length));
+        offset = index + token.length;
+        continue;
+      }
+      staticPartNumber = Number(partMatch[1]);
+      seconds = parsedSec;
+    } else {
+      const resolved = resolveCrossPartAnchor({
+        token,
+        currentCourseUrl: options.currentCourseUrl,
+        partUrlMap: options.partUrlMap,
+        sectionPartNumber
+      });
+      if (!resolved) {
+        // Unmapped explicit part tokens (e.g. `P3 t=04:15` on a P1/P2-only note)
+        // must stay verbatim plain text and not let the inner `t=04:15` match.
+        if (explicitPart) {
+          parts.push(text.slice(offset, index + token.length));
+          offset = index + token.length;
+        }
+        continue;
+      }
+      staticPartNumber = resolved.partNumber;
+      seconds = resolved.seconds;
+      targetUrl = resolved.courseUrl;
+    }
     parts.push(text.slice(offset, index));
     offset = index + token.length;
-    const label = formatAnchor(seconds) + ' ↗';
-    const { onJumpCard, onJumpSeconds, currentCourseUrl } = options;
+    const arrowSuffix = options.staticTimeAnchors ? '' : ' ↗';
+    const label =
+      explicitPart && staticPartNumber !== null
+        ? `P${staticPartNumber} ${formatAnchor(seconds)}${arrowSuffix}`
+        : `${formatAnchor(seconds)}${arrowSuffix}`;
+    const titleLabel =
+      staticPartNumber !== null && options.partUrlMap?.has(staticPartNumber)
+        ? `跳回 P${staticPartNumber} ${formatAnchor(seconds)}`
+        : `跳回 ${formatAnchor(seconds)}`;
+    const { onJumpCard, onJumpSeconds } = options;
     parts.push(
-      onJumpCard || onJumpSeconds ? (
+      !options.staticTimeAnchors && (onJumpCard || onJumpSeconds) ? (
         <button
           key={index}
           type="button"
           className="md-time-anchor"
           data-anchor-seconds={seconds}
-          title={'跳回 ' + formatAnchor(seconds)}
+          data-anchor-part={
+            staticPartNumber !== null && options.partUrlMap?.has(staticPartNumber)
+              ? staticPartNumber
+              : undefined
+          }
+          data-anchor-url={
+            staticPartNumber !== null && options.partUrlMap?.has(staticPartNumber)
+              ? targetUrl
+              : undefined
+          }
+          title={titleLabel}
           onClick={(event) => {
             event.stopPropagation();
             emitJump({
               onJumpCard,
               onJumpSeconds,
-              target: { seconds, ...(currentCourseUrl ? { courseUrl: currentCourseUrl } : {}) }
+              target: { seconds, ...(targetUrl ? { courseUrl: targetUrl } : {}) }
             });
           }}
         >
@@ -549,10 +643,17 @@ function renderImageBlock(
         ) : (
           <img src={displaySrc} alt={alt || '附图'} draggable={false} />
         )}
-        <figcaption className="md-inline-figcaption">
-          <span>{alt || '附图'}</span>
-          {seconds !== null ? <span className="mono">{formatAnchor(seconds)} ↗</span> : null}
-        </figcaption>
+        {options.exportPdfMode && !alt && seconds === null ? null : (
+          <figcaption className="md-inline-figcaption">
+            <span>{alt || '附图'}</span>
+            {seconds !== null ? (
+              <span className="mono">
+                {formatAnchor(seconds)}
+                {options.staticTimeAnchors ? '' : ' ↗'}
+              </span>
+            ) : null}
+          </figcaption>
+        )}
       </figure>
     );
   }
@@ -636,13 +737,23 @@ export function createNoteMarkdownRenderer(
       : null);
   const raw = (node: RootContent): string =>
     source.slice(node.position?.start.offset, node.position?.end.offset);
+  const headingPlainText = (node: PhrasingContent | { children?: PhrasingContent[]; value?: string }): string =>
+    'value' in node && typeof node.value === 'string'
+      ? node.value
+      : ('children' in node && Array.isArray(node.children)
+          ? node.children.map((child) => headingPlainText(child as PhrasingContent)).join('')
+          : '');
+  const sectionPartByDepth = new Map<number, number | null>();
+  let currentSectionPart: number | null = null;
 
   function renderText(text: string, rawText: string): ReactNode[] {
     const result: ReactNode[] = [];
     let offset = 0;
     for (const match of text.matchAll(/(!?)\[\[([^\]\n]+)\]\]/g)) {
       const start = match.index;
-      result.push(...renderTimeAnchors(text.slice(offset, start), rawText, jumpOptions));
+      result.push(
+        ...renderTimeAnchors(text.slice(offset, start), rawText, jumpOptions, currentSectionPart)
+      );
       const [target = '', label] = (match[2] ?? '').split('|', 2);
       if (match[1]) {
         const src = resolveSafeMarkdownImage(
@@ -690,7 +801,9 @@ export function createNoteMarkdownRenderer(
       }
       offset = start + match[0].length;
     }
-    result.push(...renderTimeAnchors(text.slice(offset), rawText, jumpOptions));
+    result.push(
+      ...renderTimeAnchors(text.slice(offset), rawText, jumpOptions, currentSectionPart)
+    );
     return result;
   }
 
@@ -898,6 +1011,17 @@ export function createNoteMarkdownRenderer(
       switch (node.type) {
         case 'heading': {
           const Tag = ('h' + node.depth) as 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6';
+          if (jumpOptions.partUrlMap && jumpOptions.partUrlMap.size >= 2) {
+            for (const depth of [...sectionPartByDepth.keys()]) {
+              if (depth >= node.depth) sectionPartByDepth.delete(depth);
+            }
+            sectionPartByDepth.set(node.depth, extractHeadingPartNumber(headingPlainText(node)));
+            currentSectionPart = null;
+            for (const depth of [...sectionPartByDepth.keys()].sort((a, b) => a - b)) {
+              const foundPart = sectionPartByDepth.get(depth);
+              if (foundPart !== null && foundPart !== undefined) currentSectionPart = foundPart;
+            }
+          }
           return [
             <Tag
               key={key}

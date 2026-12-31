@@ -12,7 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-blue?style=flat-square" alt="许可证：GPL-3.0-only" /></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20arm64-black?style=flat-square" alt="macOS 14+ arm64" />
   <img src="https://img.shields.io/badge/Windows-x64-0078D4?style=flat-square" alt="Windows x64" />
-  <img src="https://img.shields.io/badge/MCP-52%20core%20tools-6f42c1?style=flat-square" alt="52 个核心 MCP 工具" />
+  <img src="https://img.shields.io/badge/MCP-56%20core%20tools-6f42c1?style=flat-square" alt="56 个核心 MCP 工具" />
 </p>
 
 <p align="center"><a href="./README.md">English</a> · <strong>简体中文</strong></p>
@@ -25,30 +25,34 @@ StudyDesk（学习台）是一套面向视频课程学习者的桌面学习工�
 数据目录；除非你主动配置远程端点或调用可选外部工具，否则没有任何数据会离开
 本机。
 
-当前版本：**0.7.10**。完整历史见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：**0.7.11**。完整历史见 [CHANGELOG.md](CHANGELOG.md)。
 
-## v0.7.10 核心亮点
+## v0.7.11 核心亮点
 
-- **MCP 单视频全自动蒸馏闭环（关闭 #23）** — 新增 `get_app_status`、
-  `start_video_distill`、`get_task`、`retry_task`、`cancel_task`、`read_note`
-  6 个核心 MCP 工具（合计 **52 核心 / 54 含样本采集**），完整覆盖链接提交、
-  进度查询、断点/失败重试、取消任务与安全读稿。
-- **学习台右侧栏瘦身与「成品」标签页** — 精简为「伴看｜成品｜摘录」，支持
-  边看课边读提前蒸馏好的成品笔记（精确匹配课程与 B 站分 P、点击时间戳直跳
-  视频、附图灯箱与多篇切换）。
-- **伴看笔记截图必插与全焦点快捷键** — 根治截图落卡未插入伴看笔记问题，新
-  增视频页与编辑器双焦点均可触发的 `⌘⇧S`/`Ctrl+Shift+S`（直接插帧入笔记）
-  与 `⌘⌥S`/`Ctrl+Alt+S`（自由框选插帧入笔记，共 36 项快捷键 0 冲突）及伴看
-  子栏定宽直插按钮。
-- **离线 ASR 1× 倍速还原与续蒸稳定性** — 2×/3× 加速录制（含扩展恒速单段）离
-  线转写前经 `ffmpeg` `atempo` 还原 1× 常速，修复退出音频尾段保存、跨断点
-  去重与人工标帧保护。
-- **全模块安全、隐私与体验加固** — 升级/切库 Vault 知识库严格隔离与
-  Embedding 即停即止、URL 查询与 OAuth `#access_token` 片段/日志/标题/
-  Windows 路径脱敏、冷启动防双主窗、Chrome MV3 扩展离线音频事务持久化与重
-  启自动补传归并、PDF/PPT 键盘翻页防丢草稿与缩放锚点修正、错题 V3 黑板版本
-  并发保护/防重按 `P` 抹笔记/离场刷盘/续做恢复题号、闪卡切组隔离与增量同步、
-  笔记编辑器点击列精准映射、蒸馏池末尾 `【系列名】` 分组与缩略图缓存预算清理。
+- **后台批量备料队列** — 统一持久化备料队列（全局 2 路 / 同平台 1 路下载、
+  1 路流水线离线 ASR、1 路隐藏窗口静音零串音逐集采集与前台同站自动让行），案
+  头首页与蒸馏池支持多选批量入队。
+- **取消默认帧上限 + 倍速视频时间采样 + 预采样** — 默认不设硬帧数上限
+  （`max_frames = 0`，仅显式传正数时启用优先池），全靠视觉去重与画中画/字幕
+  屏蔽控量；倍速播放按视频时间换算采样间隔并加入动效字卡落稳二探；支持
+  `pre_sample: true` 前 5%（16–60s）预采样后由 Agent 判型并
+  `continue_capture`。
+- **MCP 能力闭环升级（56 核心 / 58 含样本采集）** — 新增
+  `control_study_player`（±0.15s 精确控播与无副作用真 JPEG 补帧，可选
+  `append_to_task_id`）、受时间窗口护栏限制的 `remove_task`、受管 `notes/`
+  目录整理 `manage_vault`，打通前台 `auto_capture`、`control_video_distill`
+  与 `cancel_task`（`yt-dlp` 始终零 Cookie），`get_app_status` 返回构建指纹
+  （`build` / `build_match`），`list_notes` 支持目录投影、`list_scenes` 支持
+  分页。
+- **B 站多 P N:1 共享笔记与导出 Markdown / PDF** — 分 P 任务独立备料并合并
+  写回同一份成品笔记（支持跨 P `[P2 04:15]` 精确回跳）；导出 Markdown 自动
+  剔除机器 frontmatter 并随同导出 `.assets/`；隐藏静音原生 `printToPDF` 生成
+  书册级 A4 PDF（中文排版、KaTeX、代码折行、跨页重复表头与原生页码）。
+- **素材画廊 Agent 标记、原生安全区与修复 #26–#35** — 区分展示人工/AI 标
+  记与理由、支持一键隐藏废帧；修复窄右栏 `WebContentsView` 安全区裁切；统
+  一 284 视觉去重与 20–60s 音频分块、结构化 `APP_UNREACHABLE` 错误、1×
+  `atempo` sidecar 透出、零隐私 `build-info.json`、每跳独立 ASR 超时与深度
+  2 二分/本机兜底、抖音连播/身份防串录与 `allow_partial_asr: true`。
 
 ## 为什么选择 StudyDesk
 
@@ -60,7 +64,7 @@ StudyDesk（学习台）是一套面向视频课程学习者的桌面学习工�
   可直接在 Obsidian 中打开，数据始终归你所有。
 - **极速错题系统** — 极速选择题、灵活标签、全屏疑问心流，以及按批次并排对照
   共刷的心流黑板。
-- **52 核心工具本地 MCP** — 直连 Claude、Codex 等外部 Agent；打包版无需宿主
+- **56 核心工具本地 MCP** — 直连 Claude、Codex 等外部 Agent；打包版无需宿主
   Node.js，客户端配置中也不会出现配对令牌。
 
 ## 核心能力
@@ -106,21 +110,22 @@ FFmpeg、whisper.cpp、Poppler、LibreOffice 与 yt-dlp 等外部工具从不随
 并排对照共刷的心流黑板。每一次作答都保留回到原始素材的证据链，方便回看、批注
 与订正。
 
-### 52 核心工具本地 MCP 服务端
+### 56 核心工具本地 MCP 服务端
 
-StudyDesk 通过零令牌的本地 stdio 服务端提供 52 个核心工具：
+StudyDesk 通过零令牌的本地 stdio 服务端提供 56 个核心工具：
 
-- 14 个 VPM 兼容素材包工具；
-- 6 个单视频蒸馏与 App 状态工具（启动、单任务轮询、重试、取消、读取成品
-  笔记、能力诊断）；
-- 7 个笔记回写与任务工具；
+- 14 个 VPM 兼容素材包工具（`list_scenes` 支持 `offset` / `limit` 分页）；
+- 10 个单视频蒸馏、控播补帧与管理工具（状态诊断、预采样/本地视频/不限帧启动、
+  预览分页轮询、含 `continue_capture` 的控流、重试、取消、读成品稿、
+  `control_study_player`、受限 `remove_task`、受管 `manage_vault`）；
+- 7 个笔记回写与任务工具（`list_notes` 支持 `include_folders`）；
 - `search_knowledge_base`；
 - 4 个学习工具，覆盖任务覆盖度、闪卡摘要、到期卡片与 Anki 导出；
 - 14 个 `practice_*` 工具，覆盖错题录入、试卷、批改、疑问与心流黑板批次。
 - 6 个本机案头工具，读写学习项目与视频待办。
 
 开启「设置 → 本机有用帧样本库 → 收集有用帧样本」后，会动态增加
-`mark_frame_feedback` 与 `get_frame_feedback` 两个工具，共 54 个；关闭时
+`mark_frame_feedback` 与 `get_frame_feedback` 两个工具，共 58 个；关闭时
 这两个工具不会出现在 `tools/list`。
 
 启动器从本机 `config.json` 读取接收端地址与配对令牌，因此客户端配置片段中不会
@@ -169,7 +174,7 @@ npm run package:win
 ## MCP 快速开始
 
 ```bash
-npm run mcp        # 启动 52 核心工具 MCP stdio 服务端
+npm run mcp        # 启动 56 核心工具 MCP stdio 服务端
 npm run mcp:check  # 在线自检，不打印秘密
 ```
 

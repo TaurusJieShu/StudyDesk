@@ -14,7 +14,7 @@ import { PluginRouteRegistry, type EnumerableRouteRegistry } from '../../src/cor
 import { TaskStore } from '../../src/core/taskStore';
 import { NotesVault } from '../../src/entities/notes/notesVault';
 import { StudyStore } from '../../src/entities/store/studyStore';
-import { packIdFor } from '../../src/entities/vpm/pack';
+import { taskPackIdFor } from '../../src/entities/vpm/pack';
 import {
   generateAiDraftForTask,
   defaultDraftsDir,
@@ -1005,7 +1005,7 @@ describe('v0.7 A02/A03 audio companions never fake visual frames or eat the fram
         const [red, green, blue] = palette[calls % palette.length]!;
         return {
           png: makePng(red, green, blue, 32, 18),
-          anchorSeconds: calls * 5,
+          anchorSeconds: Math.min(5990, calls * 5),
           durationSeconds: 6000,
           title: 'a03',
           url,
@@ -1023,7 +1023,8 @@ describe('v0.7 A02/A03 audio companions never fake visual frames or eat the fram
           title: 'a03',
           course: 'a03 课程',
           detectionMode: 'scene',
-          captureAudio: true
+          captureAudio: true,
+          maxFrames: 300
         },
         captureFrame
       );
@@ -2183,22 +2184,22 @@ describe('v0.7 A14 macOS Speech model preparation is decoupled from the recognit
       dir,
       'speech-helper',
       `echo "[preparing-model] installing locale zh-CN" >&2
-sleep 0.8
+sleep 1.6
 echo "[preparing-model] done" >&2
 sleep 0.03
 printf 'RESULT:{"text":"ok","units":[{"start":0,"end":1,"text":"ok"}]}\\n'`
     );
     const outcome = await runSpeechHelper(helper, [], {
-      recognitionTimeoutMs: 600,
-      prepareTimeoutMs: 4000
+      recognitionTimeoutMs: 1200,
+      prepareTimeoutMs: 8000
     });
     expect(outcome.ok).toBe(true);
     expect(outcome.sawPrepareState).toBe(true);
     expect(outcome.timedOut).toBe(false);
 
     const transcriber = new MacSpeechTranscriber(helper, 'zh-CN', {
-      STUDYDESK_SPEECH_TIMEOUT_MS: '600',
-      STUDYDESK_SPEECH_PREPARE_TIMEOUT_MS: '4000'
+      STUDYDESK_SPEECH_TIMEOUT_MS: '1200',
+      STUDYDESK_SPEECH_PREPARE_TIMEOUT_MS: '8000'
     });
     const result = await transcriber.transcribe(path.join(dir, 'unused.wav'));
     expect(result.ok).toBe(true);
@@ -2714,7 +2715,7 @@ describe('v0.7 E11/M04 promote precision and packId task resolution', () => {
       } as Parameters<VideoDistillServiceImpl['promoteManualSession']>[0]);
       expect(promoted.ok).toBe(true);
       expect(promoted.task?.frameCount).toBe(2);
-      expect(promoted.task?.packId).toBe(packIdFor(DAY, 'E11 会话课程', url));
+      expect(promoted.task?.packId).toBe(taskPackIdFor(webTaskId, DAY, 'E11 会话课程', url));
     } finally {
       await closeFixture(fixture);
     }

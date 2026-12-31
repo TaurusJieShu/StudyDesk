@@ -13,6 +13,10 @@ import type { AppState } from '../../../../shared/ipc';
 import { isModuleVisible, type ModuleId, type OptionalModuleId } from '../../../../shared/modules';
 import type { PluginHealth } from '../../../../shared/plugin';
 import { desktopShortcutLabels, desktopSystemLabels } from '../../../../shared/shortcutLabels';
+import {
+  formatPrepareEnqueueToast,
+  type PrepareQueueBridgeApi
+} from '../../../../shared/types';
 import { analyzeIntakeText, isValidIsoDate, resolveWindowDeskHomeClient } from './client';
 import { getTopModalCount } from '../../ui/topModalStack';
 import { isImeKeyEvent } from '../../ui/TaskMaterialDrawer';
@@ -72,6 +76,12 @@ export interface StudyDeskHomeViewProps {
   onOpenLocal?: () => void;
   /** Injectable client (tests/previews); defaults to `window.studyDesk?.desk`. */
   client?: DeskHomeClient;
+  /** Injectable prepare-queue bridge (tests/previews); defaults to `window.studyDesk?.prepareQueue`. */
+  prepareQueueClient?: PrepareQueueBridgeApi;
+  /** Deterministic initial multi-select state (SSR tests/previews). */
+  initialSelecting?: boolean;
+  /** Deterministic initially selected item ids (SSR tests/previews). */
+  initialSelectedIds?: readonly string[];
   /** Deterministic snapshot for SSR tests and previews. */
   initialSnapshot?: StudyDeskSnapshot;
   initialFilter?: DeskFilter;
@@ -1072,6 +1082,9 @@ export function StudyDeskHomeView({
   onOpenNote,
   onOpenWeb,
   client: clientProp,
+  prepareQueueClient: injectedPrepareQueueClient,
+  initialSelecting = false,
+  initialSelectedIds,
   initialSnapshot,
   initialFilter = 'open',
   initialProjectId = null,
@@ -1131,9 +1144,12 @@ export function StudyDeskHomeView({
   const [groupVisibleLimits, setGroupVisibleLimits] = useState<Record<string, number>>(() => ({
     ...(homeCache?.groupVisibleLimits ?? {})
   }));
-  const [selecting, setSelecting] = useState(false);
-  const [selectedItems, setSelectedItems] = useState<Set<string>>(new Set());
+  const [selecting, setSelecting] = useState(initialSelecting);
+  const [selectedItems, setSelectedItems] = useState<Set<string>>(
+    () => new Set(initialSelectedIds ?? [])
+  );
   const [moveProjectId, setMoveProjectId] = useState('');
+  const [preparingBatch, setPreparingBatch] = useState(false);
   const [itemErrors, setItemErrors] = useState<Record<string, string>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const toggleSelection = (id: string): void =>
@@ -2488,47 +2504,120 @@ export function StudyDeskHomeView({
         {renderProjectFilter()}
       </div>
       {selecting ? (
-        <div className="sdh-selection-bar" role="region" aria-label="批量归组">
-          <span>已选择 {selectedItems.size} 条</span>
-          <select
-            className="sdh-select"
-            aria-label="目标项目"
-            value={moveProjectId}
-            onChange={(event) => setMoveProjectId(event.target.value)}
-          >
-            <option value="">未归类</option>
-            {activeForSelect.map((project) => (
-              <option key={project.id} value={project.id}>
-                {project.name}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            className="sdh-btn sdh-btn--xs sdh-btn--quiet"
-            disabled={!selectedItems.size || !!busyId}
-            onClick={() => {
-              if (!client?.moveItems) {
-                showFlash('error', '批量归组服务尚未就绪');
-                return;
-              }
-              setBusyId('move');
-              void client
-                .moveItems({ itemIds: [...selectedItems], projectId: moveProjectId || null })
-                .then(async (result) => {
-                  if (!result.ok) showFlash('error', result.error);
-                  else {
-                    setSelectedItems(new Set());
-                    setSelecting(false);
-                    await refreshSnapshot();
+        (() => {
+          const allDeskItems = snapshot?.items ?? [];
+          const selectedDeskRows = allDeskItems.filter((item) => selectedItems.has(item.id));
+          const selectedVideoRows = selectedDeskRows.filter((item) => item.kind !== 'todo');
+          const preparableVideoRows = selectedVideoRows.filter(
+            (item) =>
+              item.status !== 'video_distilled' &&
+              item.status !== 'video_distilled_note_missing' &&
+              item.status !== 'video_distilled_conflict'
+          );
+          const preparableCount = preparableVideoRows.length;
+          const handleBatchPrepare = (): void => {
+            if (preparableCount === 0 || preparingBatch || busyId) return;
+            const bridge =
+              injectedPrepareQueueClient ??
+              (typeof window !== 'undefined'
+                ? (window.studyDesk?.prepareQueue ?? window.studydesk?.prepareQueue)
+                : undefined);
+            if (!bridge?.enqueue) {
+              showFlash('error', '后台备料队列尚未就绪');
+              return;
+            }
+            setPreparingBatch(true);
+            setBusyId('prepare');
+            void bridge
+              .enqueue({
+                source: 'desk',
+                itemIds: selectedVideoRows.map((item) => item.id)
+              })
+              .then((result) => {
+                if (!result.ok) {
+                  showFlash('error', result.error);
+                  return;
+                }
+                setSelectedItems(new Set());
+                setSelecting(false);
+                showFlash('info', formatPrepareEnqueueToast(result));
+              })
+              .catch((error: unknown) => {
+                showFlash(
+                  'error',
+                  error instanceof Error ? error.message : '加入后台备料队列失败'
+                );
+              })
+              .finally(() => {
+                setPreparingBatch(false);
+                setBusyId(null);
+              });
+          };
+          return (
+            <div className="sdh-selection-bar" role="region" aria-label="批量操作" data-testid="desk-selection-bar">
+              <span className="sdh-selection-count">已选择 {selectedItems.size} 条</span>
+              <select
+                className="sdh-select"
+                aria-label="目标项目"
+                value={moveProjectId}
+                onChange={(event) => setMoveProjectId(event.target.value)}
+              >
+                <option value="">未归类</option>
+                {activeForSelect.map((project) => (
+                  <option key={project.id} value={project.id}>
+                    {project.name}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="sdh-btn sdh-btn--xs sdh-btn--quiet"
+                disabled={!selectedItems.size || !!busyId}
+                onClick={() => {
+                  if (!client?.moveItems) {
+                    showFlash('error', '批量归组服务尚未就绪');
+                    return;
                   }
-                })
-                .finally(() => setBusyId(null));
-            }}
-          >
-            移入项目
-          </button>
-        </div>
+                  setBusyId('move');
+                  void client
+                    .moveItems({ itemIds: [...selectedItems], projectId: moveProjectId || null })
+                    .then(async (result) => {
+                      if (!result.ok) showFlash('error', result.error);
+                      else {
+                        setSelectedItems(new Set());
+                        setSelecting(false);
+                        await refreshSnapshot();
+                      }
+                    })
+                    .finally(() => setBusyId(null));
+                }}
+              >
+                移入项目
+              </button>
+              <button
+                type="button"
+                className="sdh-btn sdh-btn--xs sdh-btn--primary sdh-bulk-prepare-btn"
+                disabled={preparableCount === 0 || !!busyId || preparingBatch}
+                onClick={handleBatchPrepare}
+                title={
+                  preparableCount === 0
+                    ? '所选条目中没有可备料的视频或链接（已排除待办与已蒸馏项）'
+                    : `将 ${preparableCount} 项加入后台备料队列`
+                }
+                data-testid="desk-bulk-prepare"
+              >
+                <span className="sdh-fixed-label">
+                  <span className={preparingBatch ? 'is-hidden' : undefined}>
+                    后台备料 ({preparableCount})
+                  </span>
+                  <span className={preparingBatch ? undefined : 'is-hidden'} aria-hidden={!preparingBatch}>
+                    入队中…
+                  </span>
+                </span>
+              </button>
+            </div>
+          );
+        })()
       ) : null}
       {filteredItems.length > 0 ? (
         <div className="sdh-groups" data-testid="desk-item-list">

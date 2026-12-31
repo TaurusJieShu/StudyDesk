@@ -252,6 +252,8 @@ export function VaultNotesModule({
   const [contentHits, setContentHits] = useState<VaultSearchNoteHit[]>([]);
   const [contentLoading, setContentLoading] = useState(false);
   const [refreshingTree, setRefreshingTree] = useState(false);
+  const [exportingFormat, setExportingFormat] = useState<'markdown' | 'pdf' | null>(null);
+  const exportingRef = useRef(false);
   const lastOpenNonceRef = useRef<number | null>(null);
   const treeMountedRef = useRef(true);
   const activeTab =
@@ -837,6 +839,56 @@ export function VaultNotesModule({
     [onRevealNote, onToast]
   );
 
+  const handleExportDocument = useCallback(
+    async (tabId: string, format: 'markdown' | 'pdf'): Promise<void> => {
+      if (exportingRef.current) return;
+      const tab = host.state.tabs.find((item) => item.tabId === tabId);
+      if (!tab) return;
+      const api = vaultWorkspaceApi();
+      if (!api?.exportDocument) {
+        onToast?.('error', '当前环境未接入导出接口');
+        return;
+      }
+      exportingRef.current = true;
+      setExportingFormat(format);
+      try {
+        // Always flush/save any dirty edits first so the exported artifact matches the editor.
+        if (tab.dirty) {
+          const saved = await host.saveTab(tabId);
+          if (!saved) {
+            onToast?.('error', '当前草稿尚未保存成功，已取消导出以免写入旧内容');
+            return;
+          }
+        }
+        const latestTab = host.state.tabs.find((item) => item.tabId === tabId) ?? tab;
+        const result = await api.exportDocument({
+          relPath: latestTab.relPath,
+          format,
+          markdown: latestTab.body
+        });
+        if (!result.ok) {
+          onToast?.('error', `导出失败：${result.error}`);
+          return;
+        }
+        if (result.canceled) return;
+        const assetHint =
+          format === 'markdown' && result.assetCount > 0
+            ? `（含 ${result.assetCount} 张附图）`
+            : '';
+        onToast?.('success', `已导出「${result.fileName}」${assetHint}`);
+        if (result.warning) {
+          onToast?.('info', `部分资源提示：${result.warning}`);
+        }
+      } catch (error) {
+        onToast?.('error', `导出失败：${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        exportingRef.current = false;
+        setExportingFormat(null);
+      }
+    },
+    [host, onToast]
+  );
+
   const handleSaveCopy = useCallback(
     async (tabId: string): Promise<void> => {
       const tab = host.state.tabs.find((t) => t.tabId === tabId);
@@ -1128,6 +1180,8 @@ export function VaultNotesModule({
             onDraftChange={(tabId, body) => host.updateDraft(tabId, body)}
             onCompositionChange={(tabId, composing) => host.setComposing(tabId, composing)}
             onReveal={(relPath) => void handleReveal(relPath)}
+            onExportDocument={(tabId, format) => void handleExportDocument(tabId, format)}
+            exportingFormat={exportingFormat}
             onRefresh={() => void refreshTree()}
             refreshing={refreshingTree}
             onTrash={(relPath) => void handleTrash(relPath)}

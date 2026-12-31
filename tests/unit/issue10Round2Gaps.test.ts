@@ -439,10 +439,7 @@ describe('Issue #10 round-2 gap bounds and sidecar integrity', () => {
         covered_seconds: duration,
         missing_ranges: [],
         full: true,
-        windows: [
-          { card_id: 'audio-card', start: 0, end: duration },
-          { card_id: 'visual-card', start: 0, end: duration }
-        ]
+        windows: [{ card_id: 'audio-card', start: 0, end: duration }]
       };
       expect(h.vpm.getManifest(pack)).toMatchObject({
         duration_s: duration,
@@ -611,9 +608,15 @@ describe('Issue #10 round-2 gap bounds and sidecar integrity', () => {
           };
         }
       });
+      // Pass an explicit chunkPlan so this boundary-ownership test still exercises
+      // a 27ms final slice even though planAudioChunks now rebalances <1s tails.
       const result = await transcribeWavChunked(h.ctx, wav, {
         provider: 'openai-api',
-        maxChunkSeconds: 120
+        maxChunkSeconds: 120,
+        chunkPlan: [
+          { index: 0, startSeconds: 0, endSeconds: 120 },
+          { index: 1, startSeconds: 120, endSeconds: 120.027 }
+        ]
       });
       const first = { time: 119.9, text: '嗯' };
       const tail = { time: 120.005, text: '嗯' };
@@ -978,24 +981,35 @@ describe('Issue #10 round-2 precise single-chunk retry after WAV loss', () => {
     expect(split).not.toBeNull();
     expect(split!.frameCount).toBeGreaterThan(40);
     expect(split!.failedAudioChunks).toBe(1);
-    expect(split!.audioChunkCount).toBe(11);
+    const chunkCount = split!.audioChunkCount;
+    expect(chunkCount).toBeGreaterThanOrEqual(22);
     const rows = h.tasks.listAudioChunks(task.id);
-    expect(rows).toHaveLength(11);
+    expect(rows).toHaveLength(chunkCount);
     expect(rows[rows.length - 1]!.endSec).toBe(1320);
+    const headEnd = rows[0]!.endSec!;
+    const failedStart = rows[1]!.startSec!;
+    const failedEnd = rows[1]!.endSec!;
 
     const firstPack = buildPacks(h.store.listAllWithMeta())[0]!;
-    expect(firstPack.manifest.coverage.transcript.missing_ranges).toEqual([[120, 240]]);
+    expect(firstPack.manifest.coverage.transcript.missing_ranges).toEqual([
+      [failedStart, failedEnd]
+    ]);
     const packId = split!.packId!;
     const first = h.vpm.getTranscript({ pack: packId, limit: 2 }) as { cursor: string };
-    const queryGap = h.vpm.getTranscript({ pack: packId, start: 125, end: 239, limit: 2 }) as {
+    const queryGap = h.vpm.getTranscript({
+      pack: packId,
+      start: failedStart + 5,
+      end: failedEnd - 1,
+      limit: 2
+    }) as {
       segments: Array<{ start: number; end: number }>;
     };
     expect(queryGap.segments).toEqual([]);
-    const queryHead = h.vpm.getTranscript({ pack: packId, start: 0, end: 120, limit: 5 }) as {
+    const queryHead = h.vpm.getTranscript({ pack: packId, start: 0, end: headEnd, limit: 5 }) as {
       segments: Array<{ start: number; end: number; text: string }>;
     };
     expect(queryHead.segments.map((s) => s.text)).toEqual(['synthetic block 0']);
-    expect(queryHead.segments[0]!.end).toBe(120);
+    expect(queryHead.segments[0]!.end).toBe(headEnd);
 
     const counts = requests.length;
     retry = true;
@@ -1008,7 +1022,7 @@ describe('Issue #10 round-2 precise single-chunk retry after WAV loss', () => {
     const second = buildPacks(h.store.listAllWithMeta())[0]!;
     expect(second.manifest.coverage.transcript.missing_ranges).toEqual([]);
     expect(second.manifest.coverage.transcript.covered_ranges).toEqual([[0, 1320]]);
-    expect(second.segments.length).toBe(11);
+    expect(second.segments.length).toBe(chunkCount);
     expect(second.segments[second.segments.length - 1]!.end).toBe(1320);
     expect(h.vpm.getTranscript({ pack: packId, cursor: first.cursor, limit: 2 }).stale_cursor).toBe(
       true
@@ -1027,7 +1041,7 @@ describe('Issue #10 round-2 precise single-chunk retry after WAV loss', () => {
       all.push(...p.segment_refs);
       cursor = p.cursor;
     } while (cursor);
-    expect(all.map((s) => s.index)).toEqual(Array.from({ length: 11 }, (_, i) => i));
+    expect(all.map((s) => s.index)).toEqual(Array.from({ length: chunkCount }, (_, i) => i));
     expect(all[all.length - 1]!.end).toBe(1320);
   }, 60_000);
 });

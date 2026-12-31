@@ -287,7 +287,7 @@ beforeEach(async () => {
 
   const deskApi = createVideoMcpDeskAdapter(desk);
   ctx = createVideoMcpContext({
-    appVersion: '0.7.10',
+    appVersion: '0.7.11',
     platform: process.platform,
     resourcesDir: root,
     getKernelHealth: (id) => ({
@@ -372,7 +372,7 @@ afterEach(async () => {
 });
 
 describe('Issue #23 real Receiver + real stdio MCP 6-tool integration', () => {
-  it('get_app_status reports the complete backend contract and tools/list switches 52↔54 live', async () => {
+  it('get_app_status reports the complete backend contract and tools/list switches 53↔55 live', async () => {
     const client = mcp!;
     const init = await client.requestResult<{
       serverInfo: { name: string; version: string };
@@ -382,7 +382,7 @@ describe('Issue #23 real Receiver + real stdio MCP 6-tool integration', () => {
       capabilities: {},
       clientInfo: { name: 'issue23-e2e', version: '1.0.0' }
     });
-    expect(init.serverInfo).toMatchObject({ name: 'studydesk-notes', version: '0.7.10' });
+    expect(init.serverInfo).toMatchObject({ name: 'studydesk-notes', version: '0.7.11' });
     expect(init.capabilities).toHaveProperty('tools');
     expect(init.capabilities).toHaveProperty('resources');
 
@@ -396,7 +396,7 @@ describe('Issue #23 real Receiver + real stdio MCP 6-tool integration', () => {
     });
     expect(status.capabilities).toEqual(expect.arrayContaining([...CAPABILITY_NAMES]));
     expect(status).toMatchObject({
-      mcp_version: '0.7.10',
+      mcp_version: '0.7.11',
       version_match: true
     });
     expect(status.dependencies).toMatchObject({
@@ -415,14 +415,14 @@ describe('Issue #23 real Receiver + real stdio MCP 6-tool integration', () => {
       'tools/list',
       {}
     );
-    expect(initial.tools).toHaveLength(52);
+    expect(initial.tools).toHaveLength(56);
     expect(initial.tools.map((tool) => tool.name)).not.toContain('mark_frame_feedback');
     fs.writeFileSync(path.join(root, 'config.yaml'), 'frameFeedbackEnabled: true\n', 'utf8');
     const enabled = await client.requestResult<{ tools: Array<{ name: string }> }>(
       'tools/list',
       {}
     );
-    expect(enabled.tools).toHaveLength(54);
+    expect(enabled.tools).toHaveLength(58);
     expect(enabled.tools.map((tool) => tool.name)).toEqual(
       expect.arrayContaining(['mark_frame_feedback', 'get_frame_feedback'])
     );
@@ -431,7 +431,7 @@ describe('Issue #23 real Receiver + real stdio MCP 6-tool integration', () => {
       'tools/list',
       {}
     );
-    expect(disabled.tools).toHaveLength(52);
+    expect(disabled.tools).toHaveLength(56);
   });
 
   it('start_video_distill handles URL idempotency, already_distilled, desk items, todo rejection and dependency gaps', async () => {
@@ -568,13 +568,18 @@ describe('Issue #23 real Receiver + real stdio MCP 6-tool integration', () => {
       [
         'asr_mode',
         'asr_provider',
+        'audio_recorded_seconds',
         'can_cancel',
+        'can_remove',
+        'coverage_note',
+        'created_at',
         'duration_seconds',
         'error',
         'failed_audio_chunks',
         'frame_count',
         'frame_limit_reached',
         'kind',
+        'mutable_until',
         'pack_id',
         'pending_audio_chunks',
         'progress',
@@ -745,8 +750,8 @@ describe('Issue #23 real Receiver + real stdio MCP 6-tool integration', () => {
     try {
       const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
       expect(result.status, output.slice(-3000)).toBe(0);
-      expect(output).toContain('MCP 工具：52 个（全部带 annotations）');
-      expect(output).toContain('离线演示模式仅验证工具注册（52 工具），未连接桌面端');
+      expect(output).toContain('MCP 工具：56 个（全部带 annotations）');
+      expect(output).toContain('离线演示模式仅验证工具注册（56 工具），未连接桌面端');
       const workflowLine = output.split('\n').find((line) => line.startsWith('单视频工具：')) ?? '';
       for (const name of [
         'get_app_status',
@@ -754,7 +759,11 @@ describe('Issue #23 real Receiver + real stdio MCP 6-tool integration', () => {
         'get_task',
         'retry_task',
         'cancel_task',
-        'read_note'
+        'read_note',
+        'control_video_distill',
+        'control_study_player',
+        'remove_task',
+        'manage_vault'
       ]) {
         expect(workflowLine).toContain(name);
       }
@@ -785,7 +794,7 @@ describe('Issue #23 real-mode MCP self check', () => {
     expect(output).toContain('单视频后端：compatible=true');
     expect(output).toContain('missing=无');
     expect(output).toContain(
-      '单视频闭环工具：get_app_status, start_video_distill, get_task, retry_task, cancel_task, read_note'
+      '单视频闭环工具：get_app_status, start_video_distill, get_task, retry_task, cancel_task, read_note, control_video_distill'
     );
     expect(startCalls).toBe(0);
     expect(tasks!.listTasks()).toHaveLength(0);

@@ -4156,6 +4156,39 @@ export class StudyDeskHomeService {
         (task?.status === 'distilled' ? task.updatedAt || nowIso : nowIso))
       : null;
 
+    // An unfinished task is not a completion credential. Preserve user rows
+    // (including user-hidden rows), unbind dead task/pack references, and
+    // remove only system-only residual placeholders for this exact task.
+    const hasDistilledLink = Boolean(
+      db
+        .prepare(
+          'SELECT 1 FROM study_desk_items WHERE task_id = ? AND (distilled_at IS NOT NULL OR note_rel_path IS NOT NULL) LIMIT 1'
+        )
+        .get(taskId)
+    );
+    if (!distilled && !hasDistilledLink) {
+      db.prepare(
+        `DELETE FROM study_desk_items
+         WHERE task_id = ? AND hidden = 1 AND claim_id IN ('credential', 'needs_source_link')
+           AND distilled_at IS NULL AND note_rel_path IS NULL`
+      ).run(taskId);
+      db.prepare(
+        `UPDATE study_desk_items
+         SET task_id = NULL, pack_id = NULL, updated_at = ?
+         WHERE task_id = ? AND distilled_at IS NULL AND note_rel_path IS NULL`
+      ).run(nowIso, taskId);
+      return {
+        ok: true,
+        itemId: null,
+        sourceKey: null,
+        created: false,
+        updated: false,
+        needsSourceLink: false,
+        skipped: true,
+        reason: 'no_credential'
+      };
+    }
+
     let sourceKey: string | null = null;
     let sourceUrl: string | null = null;
     let localPath: string | null = null;

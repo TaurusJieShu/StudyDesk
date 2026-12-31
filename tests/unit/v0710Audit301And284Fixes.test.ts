@@ -565,7 +565,7 @@ describe('P0-3 · user-marked frame lock', () => {
       });
       fixture.store.setUserFrameValues([{ cardId: marked.id, value: 'useful' }]);
       const resumed = await fixture.service.startWebDistill(
-        startInput({ resumeTaskId: seeded.task.id, contentProfile: 'short_action' }),
+        startInput({ resumeTaskId: seeded.task.id, contentProfile: 'short_action', maxFrames: 4 }),
         async () => courseFrame(makePng(200, 120, 40), 32)
       );
       expect(resumed.ok, resumed.error).toBe(true);
@@ -1230,7 +1230,8 @@ describe('P1-08 · interval budget/pool and bad PNG', () => {
           contentUseAdvanced: true,
           detectionMode: 'interval',
           intervalSeconds: 3,
-          captureAudio: false
+          captureAudio: false,
+          maxFrames: 24
         }),
         async () => {
           tick += 1;

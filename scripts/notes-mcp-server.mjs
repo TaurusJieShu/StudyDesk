@@ -9,7 +9,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import { pathToFileURL, URLSearchParams } from 'node:url';
+import { fileURLToPath, pathToFileURL, URLSearchParams } from 'node:url';
+import { readBuildInfo } from './build-info.mjs';
 import {
   renderStudyDeskGuideMarkdown,
   STUDYDESK_SERVER_VERSION,
@@ -33,6 +34,7 @@ import {
   VPM_PACK_TOOL_NAMES,
   VPM_UNAVAILABLE_TOOLS
 } from './vpm-pack-tools.mjs';
+import { classifyMcpTransportError, toMcpTransportError } from './mcp-transport-error.mjs';
 import {
   PRACTICE_MCP_GUIDE_SECTION,
   PRACTICE_MCP_TOOLS,
@@ -206,17 +208,17 @@ const videoNotesResources = ['SKILL.md', 'references/tools.md', 'references/note
 
 export const STUDYDESK_MCP_INSTRUCTIONS = `StudyDesk MCP：既是「已捕获素材」的 VPM 契约兼容 pack provider，也是单视频蒸馏任务、成品笔记写回与状态诊断接口。
 
-一、单视频全自动蒸馏（get_app_status, start_video_distill, get_task, retry_task, cancel_task, read_note）
-- 工作流：先 get_app_status 检查版本/能力/依赖；用公开 http/https 单视频链接或案头网页视频 ID 调 start_video_distill；按 outcome 分流，再轮询 get_task；ready 后若有待转写/失败音频段，只调一次 retry_task(mode="asr")；随后核对同一 task/pack 的 manifest、覆盖、全量转录与原图，write_note 写一篇成品，read_note 复核落盘正文，最后 mark_task_distilled。确需停止才 cancel_task，保留已落盘素材。
-- 启动只接受公开单视频或案头可见网页视频，不读 cookie、不自动截图、不建整片队列；明确不提供 prepare_video / prepare_videos / get_job / get_queue / cancel_job / list_jobs / analyze_pages / list_videos。
+一、单视频全自动蒸馏、控播补帧与权限管理（get_app_status, start_video_distill, get_task, retry_task, cancel_task, read_note, control_video_distill, control_study_player, remove_task, manage_vault）
+- 工作流：先 get_app_status（可选 include_player=true）检查版本/构建指纹/能力/依赖；用公开 http/https 单视频链接或案头项 ID 调 start_video_distill（支持 download_url / auto_capture / local_video，其中 local_video 仅接受 desk_item_id 拒绝 url，yt-dlp 永不传 Cookie；默认 max_frames=0 不限帧）；未知内容视频推荐传 pre_sample=true 轻量试采并暂停在 awaiting_strategy，通过 get_task(include_preview=true, offset, limit) 查看原生 JPEG 预览与前段转写，再调 control_video_distill(action="continue_capture", strategy) 从 0 秒正式采完；前台采集支持 update/play/pause/stop/finish_preparation（配置远端 ASR 且有待转写分片时 openWorldHint: true）；ready 后若有待转写/失败音频段，只调一次 retry_task(mode="asr")（支持 local_video 离线 ASR 重试）；随后核对同一 task/pack 的 manifest、覆盖、全量转录与原图（list_scenes 支持 offset/limit 分页），漏帧可用 control_study_player(capture_frame, time_s, append_to_task_id?) 精确补帧（±0.15s，无整页回退）；write_note 写一篇成品，read_note 复核落盘正文，最后 mark_task_distilled。停止采集/下载/离线 ASR 用 cancel_task（保留已落盘素材）；清理未成稿且非运行中任务可用 remove_task（受历史时间窗口护栏管控，默认不删外部原视频）；受管 notes/ 目录整理可用 manage_vault（仅 mkdir/move/rename，不覆盖不删除，受设置开关管控）。
+- 启动只接受公开单视频或案头项（local_video 仅 desk_item_id），不读 cookie、不建整片队列；明确不提供 prepare_video / prepare_videos / get_job / get_queue / cancel_job / list_jobs / analyze_pages / list_videos。
 - read_note 只读 Vault 托管成品 notes/...md，rel_path 取 list_notes.notes[].relPath 或 write_note.path；按 Unicode 码点分页，offset 从 0 开始、limit 1–65536，正文含 frontmatter。旧版 App 无新路由时返回 FEATURE_ROUTE_UNAVAILABLE；401 提示重新配对，拒连 APP_UNREACHABLE，超时 REQUEST_TIMEOUT。
-- get_app_status 在响应中追加 mcp_version、version_match、compatible、missing_capabilities；依赖缺失仍成功返回诊断，can_start=false 只影响新下载，不影响读稿与复用。
+- get_app_status 在响应中追加 mcp_version、mcp_build、version_match、build_match、compatible、missing_capabilities；依赖缺失仍成功返回诊断，can_start=false 只影响新下载，不影响读稿与复用。
 
 二、VPM 兼容 pack 工具（${VPM_PACK_TOOL_NAMES.join(', ')}）
-- pack 是 32 位小写十六进制 ID；list_packs（目录摘要，不返回 foreground_note 正文）→ get_manifest(pack)（该课完整清单 + 该课 foreground_note）→ list_scenes → get_transcript 全量分页（offset=0, limit=200，直到 next_offset=null）→ get_frame_at/get_frames/get_frame_region 真实看图 → record_evidence → report_issue。
+- pack 是 32 位小写十六进制 ID；list_packs（目录摘要，不返回 foreground_note 正文）→ get_manifest(pack)（该课完整清单 + 该课 foreground_note）→ list_scenes（可选 offset/limit 分页保留全局 index）→ get_transcript 全量分页（offset=0, limit=200，直到 next_offset=null）→ get_frame_at/get_frames/get_frame_region 真实看图 → record_evidence → report_issue。
 - get_transcript 的 segment_refs.index 是全局 0 基 index，分页/筛选不重新编号；segment_id 是内容寻址的不可变稳定标识（由卡片/时间/文本哈希生成，前插新句不会漂移），不用作位置序号；返回 transcript_version/cursor，翻页回传 cursor，若中途补录重排会返回 stale_cursor=true，此时请从 offset=0 重读；timing="chunk" 是块级区间，不是逐句精确时刻；time_estimated=true 表示该句时间字段缺失、起始秒为估计；不支持 max_chars。
 - get_frame_at/get_frames/get_frame_region 会返回原生 image/jpeg 或 image/png 内容（不是只有路径）；必须真实查看图片。同一时刻有多张采样帧平局（ties/candidate_card_ids）时，用 card_id 或 scene_index 分别取回。
-- 蒸馏看图时可顺手用 mark_frame_feedback 批量标记冗余帧（unnecessary，如纯人脸/仅滚动字幕/重复帧/糊帧）或有用关键帧（useful），可选白名单 reason 与 duplicate_of；get_frame_feedback(pack) 只读回读 summary/items。两者仅在 frameFeedbackEnabled 开启时出现在 tools/list（默认 52 个核心工具，开启后 54 个）；关闭时直接调用返回 enabled:false + hint 且不碰 feedback.sqlite；仅写入本机样本库、绝不删除原帧、绝不覆盖人类标注，演示模式下不落盘。
+- 蒸馏看图时可顺手用 mark_frame_feedback 批量标记冗余帧（unnecessary，如纯人脸/仅滚动字幕/重复帧/糊帧）或有用关键帧（useful），可选白名单 reason 与 duplicate_of；get_frame_feedback(pack) 只读回读 summary/items。两者仅在 frameFeedbackEnabled 开启时出现在 tools/list（默认 56 个核心工具，开启后 58 个）；关闭时直接调用返回 enabled:false + hint 且不碰 feedback.sqlite；仅写入本机样本库、绝不删除原帧、绝不覆盖人类标注，演示模式下不落盘。
 - 客户端只显示元数据时，可在运行 StudyDesk 的机器上用 node /路径/scripts/mcp.mjs --read-artifact <artifact.id> <artifact.sha256>（无宿主 Node 的打包版用 StudyDesk 可执行文件并设 ELECTRON_RUN_AS_NODE=1）把图片写入临时文件再打开查看。具体步骤见 studydesk://guide。没有实际看图时把画面依据留为待核查。
 - record_evidence 的 assessment=visual_supported 会校验图片真实 sampled_t 落在声明 [start,end] 内（±0.5s），否则拒绝；请降级 unverified / 改范围 / 用 missing_context 报缺口。
 - StudyDesk 只有用户按 S 框选的采样帧与最近音频窗口：manifest 的 coverage 与 limitations 如实说明未采样区间、未捕获音频区间、转录来源与缺口。先读 manifest，再决定哪些能证实、哪些标 [待证] 或 report_issue；不要写假装覆盖完整的笔记。
@@ -225,7 +227,7 @@ export const STUDYDESK_MCP_INSTRUCTIONS = `StudyDesk MCP：既是「已捕获素
 - 单点证据请省略 end（不要传 start=end，会被拒：有 end 时必须 start < end）；缺口类 issue（missing_context）请把 start/end 设为可引用证据所在的区间，并在 details 中写明实际缺失区间。旁白与画面/转录冲突时判 conflict 留 open issue，不越权二选一。
 
 三、明确不提供（VPM 备料平面，勿尝试）
-${VPM_UNAVAILABLE_TOOLS.join(', ')}；也没有 list_videos 工具，也没有 delete_task。StudyDesk 只为用户明确给出的单条公开视频启动受限蒸馏，不提供批量任务、抽屉式全库删除或任意 Vault 文件读写。
+${VPM_UNAVAILABLE_TOOLS.join(', ')}；也没有 list_videos 工具。remove_task 受时间窗口护栏限制（仅未成稿且非运行中任务），manage_vault 仅支持受管 notes/ 内的 mkdir/move/rename（不覆盖、不删除）；StudyDesk 不提供批量任务、全库删除或任意 Vault 文件读写。
 
 四、本地知识库检索（${KB_TOOL_NAMES.join(', ')}）
 - search_knowledge_base 由 SQLite FTS5 + 中文 bigram/trigram 分词驱动（ASCII 按词元，可选向量混合召回，FTS5 不可用时回退关键词扫描）；检索跨课程 Vault 成品笔记、每节课前台 Markdown 笔记、课程转录与 PDF/PPT 摘录。返回 160 字片段与来源路径，PDF/PPT 摘录命中带 docId/page、转写/摘录带 anchorSeconds、matchedTerms 列出实际命中词。它用于回忆/引用，不能替代 pack 内证据核对。
@@ -242,7 +244,7 @@ ${VPM_UNAVAILABLE_TOOLS.join(', ')}；也没有 list_videos 工具，也没有 d
 
 七、StudyDesk 成品笔记写回与任务协作（read_session_material, write_note, write_note_asset, list_notes, export_material_pack, list_distill_tasks, mark_task_distilled）
 - 先通过 resources/read 加载 StudyDesk 随附的 video-notes 技能（${VIDEO_NOTES_URI}SKILL.md）及其 references。每讲写一篇可直接学习的 Markdown，按内容选择结构，证据留后台。影响理解的冲突、缺口与不确定性在相关内容旁如实说明。
-- 已指定任务或 pack 时，用 list_distill_tasks 按 taskId / packId 和 status=ready_for_agent 核对，找不到时请用户确认。只读取该 pack，再用 write_note(taskId, packId, subject, course, lesson, body) 写回一篇。成功后用相同 taskId 和 packId 调用 mark_task_distilled。相同正文重试返回原路径；只传 packId 时优先唯一就绪任务，也可重试唯一已完成任务。
+- 已指定任务或 pack 时，用 list_distill_tasks 按 taskId / packId 和 status=ready_for_agent 核对，找不到时请用户确认。单讲任务只读取该 pack，再用 write_note(taskId, packId, subject, course, lesson, body) 写回一篇；成功后用相同 taskId 和 packId 调用 mark_task_distilled。多 P 共一课需合写 1 份汇总笔记时，分别读完各分 P 的 pack，按 \`## P1 …\` / \`## P2 …\` 分章并保留 \`studydesk-card:\` 与 \`P<N>\` 时间锚，再用 write_note(..., additional_sources: [{ task_id, pack_id }, ...]) 一次写入共享笔记，最后用 mark_task_distilled(..., additional_sources: [...]) 批量结单（也可逐个传 note_path 结单）。相同正文重试返回原路径；只传 packId 时优先唯一就绪任务，也可重试唯一已完成任务。
 - export_material_pack 支持 pack_id / course_url 精准导出单个讲次；同一学习日有多门不同课程且未指明课程范围时会拒绝并返回当日课程列表（含 pack_id），需按返回选择，或显式传 include_all_day=true 才导出整日。默认不写入用户私密随堂笔记 foreground_note（session.json 与 transcript.md 均不含）；仅当用户明确同意时传 include_foreground_note=true。
 - MCP 服务由 scripts/mcp.mjs 启动，自动读取本机 config.json 的 receiverUrl/receiverToken，无需把 token 写进 MCP 配置。
 
@@ -281,16 +283,22 @@ export function createNoteTools({
         '缺少 STUDYDESK_TOKEN：请把 StudyDesk config.json 里的 receiverToken 配到 MCP 服务的 env 中'
       );
     }
-    const response = await fetchImpl(`${baseUrl}${route}`, {
-      method,
-      headers: {
-        ...(body ? { 'content-type': 'application/json' } : {}),
-        'x-studydesk-token': token
-      },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(30_000)
-    });
-    const text = await response.text();
+    let response;
+    let text;
+    try {
+      response = await fetchImpl(`${baseUrl}${route}`, {
+        method,
+        headers: {
+          ...(body ? { 'content-type': 'application/json' } : {}),
+          'x-studydesk-token': token
+        },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(30_000)
+      });
+      text = await response.text();
+    } catch (error) {
+      throw toMcpTransportError(error) ?? error;
+    }
     let data;
     try {
       data = JSON.parse(text);
@@ -351,12 +359,18 @@ export function createNoteTools({
         '缺少 STUDYDESK_TOKEN：请把 StudyDesk config.json 里的 receiverToken 配到 MCP 服务的 env 中'
       );
     }
-    const response = await fetchImpl(`${baseUrl}${route}`, {
-      method,
-      headers: { 'x-studydesk-token': token },
-      signal: AbortSignal.timeout(30_000)
-    });
-    const text = await response.text();
+    let response;
+    let text;
+    try {
+      response = await fetchImpl(`${baseUrl}${route}`, {
+        method,
+        headers: { 'x-studydesk-token': token },
+        signal: AbortSignal.timeout(30_000)
+      });
+      text = await response.text();
+    } catch (error) {
+      throw toMcpTransportError(error) ?? error;
+    }
     const contentType = response.headers?.get?.('content-type') ?? '';
     if (!response.ok) {
       let payload;
@@ -432,6 +446,20 @@ export function createNoteTools({
     return count;
   }
 
+  const additionalSourcesSchema = (description) => ({
+    type: 'array',
+    description,
+    items: {
+      type: 'object',
+      properties: {
+        task_id: { type: 'string', minLength: 1, maxLength: 128 },
+        taskId: { type: 'string', minLength: 1, maxLength: 128 },
+        pack_id: { type: 'string', minLength: 1 },
+        packId: { type: 'string', minLength: 1 }
+      },
+      additionalProperties: false
+    }
+  });
   const tools = [
     {
       name: 'read_session_material',
@@ -451,7 +479,7 @@ export function createNoteTools({
     {
       name: 'write_note',
       description:
-        '每讲写回一篇可直接学习的 Markdown 成品笔记（notes/<学科>/<课程>/<讲次>.md）。蒸馏任务传 taskId 和已知的 packId，写入成功后才标记完成。相同正文重试返回已有笔记；不同正文产生冲突。若目标路径已有 organized_by="ai-draft" 的 AI 预整理草稿，默认返回 409 且明确提示；仅在显式传 supersedeDraft:true（或 overwrite:true）时先归档旧草稿再原子替换，绝不覆盖用户/Agent 手工成品笔记。被拒绝的写入不会创建或轮转 publish-intents。',
+        '每讲写回一篇可直接学习的 Markdown 成品笔记（notes/<学科>/<课程>/<讲次>.md）。蒸馏任务传 taskId 和已知的 packId，写入成功后才标记完成。多 P 共一课时可传 additional_sources（兼容 additionalSources）将多个分 P 任务绑定到同一份共享汇总笔记（frontmatter 自动写入 distill_task_ids / distill_pack_ids / distill_source_urls）。相同正文与相同任务集合重试返回已有笔记；不同正文或已绑定其他笔记产生冲突。若目标路径已有 organized_by="ai-draft" 的 AI 预整理草稿，默认返回 409 且明确提示；仅在显式传 supersedeDraft:true（或 overwrite:true）时先归档旧草稿再原子替换，绝不覆盖用户/Agent 手工成品笔记。被拒绝的写入不会创建或轮转 publish-intents。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -471,6 +499,12 @@ export function createNoteTools({
             description: '待蒸馏任务 ID（1–128 位字母、数字、下划线或短横线）'
           },
           packId: { type: 'string', minLength: 1, description: '与 taskId 一起传入，核对素材归属' },
+          additional_sources: additionalSourcesSchema(
+            '可选（N:1 共享汇总笔记）：附加绑定的其他分 P 蒸馏任务列表，每项为 { task_id/taskId, pack_id?/packId? }；与 additionalSources 互斥'
+          ),
+          additionalSources: additionalSourcesSchema(
+            'additional_sources 的驼峰别名（N:1 共享汇总笔记）；与 additional_sources 互斥，不要同时传入'
+          ),
           body: { type: 'string', minLength: 1, description: '自由形式的 Markdown 正文' },
           strictLint: {
             type: 'boolean',
@@ -493,6 +527,11 @@ export function createNoteTools({
             type: 'boolean',
             description:
               '与 supersedeDraft 等价：仅允许安全替换 AI 预整理草稿，绝不覆盖用户手工成品'
+          },
+          allow_partial_asr: {
+            type: 'boolean',
+            description:
+              '仅当任务处于 failed 且仍有可用画面或部分成功转写（非空素材/非 preparing/非 awaiting_strategy/非 cancelled），确认缺口已在笔记中诚实说明后显式放行绑定写回'
           }
         },
         required: ['subject', 'course', 'lesson', 'body'],
@@ -530,8 +569,18 @@ export function createNoteTools({
     },
     {
       name: 'list_notes',
-      description: '列出 vault 里已有的成品笔记（相对路径、类型、学科、课程、讲次、大小）。',
-      inputSchema: { type: 'object', properties: {}, additionalProperties: false }
+      description:
+        '列出 vault 里已有的成品笔记（相对路径、类型、学科、课程、讲次、大小）。可选 include_folders=true 同时返回受管 notes/ 下的目录列表 folders[]（含空目录）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          include_folders: {
+            type: 'boolean',
+            description: '可选：true 时额外返回受管 notes/ 下的目录路径 folders[]（含空目录）'
+          }
+        },
+        additionalProperties: false
+      }
     },
     {
       name: 'export_material_pack',
@@ -610,7 +659,7 @@ export function createNoteTools({
     {
       name: 'mark_task_distilled',
       description:
-        '校验任务与 pack 及已经写回的成品笔记，再标记 distilled。已知 taskId 和 packId 时一起传入；如成品笔记写在同目录的独立文件名下，可传 note_path 显式指定已核实路径（否则自动核验 taskId/packId 匹配的真实笔记）。发布意图路径/草稿哈希不一致时返回 warnings 而非永久 409。也可用 packId 匹配唯一就绪任务或重试唯一已完成任务。',
+        '校验任务与 pack 及已经写回的成品笔记，再标记 distilled。已知 taskId 和 packId 时一起传入；支持共享 N:1 汇总笔记单次结单，也可传 additional_sources（兼容 additionalSources）一次核验并批量标记主任务与全部附加分 P 任务。如成品笔记写在同目录的独立文件名下，可传 note_path 显式指定已核实路径（否则自动核验 taskIds/packIds 匹配的真实笔记）。发布意图路径/草稿哈希不一致时返回 warnings 而非永久 409。也可用 packId 匹配唯一就绪任务或重试唯一已完成任务。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -622,11 +671,22 @@ export function createNoteTools({
             description: 'list_distill_tasks 返回的任务 id（1–128 位字母、数字、下划线或短横线）'
           },
           packId: { type: 'string', minLength: 1, description: '任务所属 pack ID' },
+          additional_sources: additionalSourcesSchema(
+            '可选（N:1 共享笔记批量结单）：附加分 P 任务列表，每项为 { task_id/taskId, pack_id?/packId? }；与 additionalSources 互斥。全部预核验通过后才批量标记 distilled'
+          ),
+          additionalSources: additionalSourcesSchema(
+            'additional_sources 的驼峰别名（N:1 共享笔记批量结单）；与 additional_sources 互斥，不要同时传入'
+          ),
           note_path: {
             type: 'string',
             description: '可选：已核实成品笔记的 Vault 相对路径（notes/...md）'
           },
-          note: { type: 'string', description: '可选：进度说明（写入 progressLabel）' }
+          note: { type: 'string', description: '可选：进度说明（写入 progressLabel）' },
+          allow_partial_asr: {
+            type: 'boolean',
+            description:
+              '仅当任务处于 failed 且仍有可用画面或部分成功转写并已写回绑定成品笔记时，显式放行结单转为 distilled（保留缺口标注并脱离案头 video_failed）'
+          }
         },
         additionalProperties: false
       }
@@ -717,8 +777,30 @@ export function createNoteTools({
           typeof args.day === 'string' && args.day ? `?day=${encodeURIComponent(args.day)}` : '';
         data = await request('GET', `/api/notes/session${day}`);
       } else if (name === 'list_notes') {
-        data = await request('GET', '/api/notes/list');
+        const params = new URLSearchParams();
+        if (Object.prototype.hasOwnProperty.call(args, 'include_folders')) {
+          if (typeof args.include_folders !== 'boolean') {
+            throw new Error('include_folders 必须是 boolean');
+          }
+          if (args.include_folders) params.set('include_folders', 'true');
+        }
+        const qs = params.toString();
+        data = await request('GET', `/api/notes/list${qs ? `?${qs}` : ''}`);
       } else if (name === 'write_note') {
+        const hasSnakeExtras =
+          Object.prototype.hasOwnProperty.call(args, 'additional_sources') &&
+          args.additional_sources !== undefined;
+        const hasCamelExtras =
+          Object.prototype.hasOwnProperty.call(args, 'additionalSources') &&
+          args.additionalSources !== undefined;
+        if (hasSnakeExtras && hasCamelExtras) {
+          throw new Error('不能同时传入 additional_sources 和 additionalSources');
+        }
+        const additionalSources = hasSnakeExtras
+          ? args.additional_sources
+          : hasCamelExtras
+            ? args.additionalSources
+            : undefined;
         data = await request('POST', '/api/notes/write', {
           subject: args.subject,
           course: args.course,
@@ -726,12 +808,14 @@ export function createNoteTools({
           kind: args.kind,
           taskId: args.taskId,
           packId: args.packId,
+          ...(additionalSources !== undefined ? { additional_sources: additionalSources } : {}),
           strictLint: args.strictLint,
           body: args.body,
           organizedBy: args.organizedBy,
           sourceMaterial: args.sourceMaterial,
           supersedeDraft: args.supersedeDraft === true,
-          overwrite: args.overwrite === true
+          overwrite: args.overwrite === true,
+          ...(args.allow_partial_asr === true ? { allow_partial_asr: true } : {})
         });
       } else if (name === 'write_note_asset') {
         let base64 = typeof args.base64 === 'string' ? args.base64 : '';
@@ -795,16 +879,51 @@ export function createNoteTools({
           )
         };
       } else if (name === 'mark_task_distilled') {
-        let taskId = typeof args.taskId === 'string' ? args.taskId.trim() : '';
-        const wantedPack = typeof args.packId === 'string' ? args.packId.trim() : '';
-        if (Object.hasOwn(args, 'taskId') && !taskId) throw new Error('taskId 不能为空');
-        if (Object.hasOwn(args, 'packId') && !wantedPack) throw new Error('packId 不能为空');
+        const hasCamelTask = Object.hasOwn(args, 'taskId') && args.taskId !== undefined;
+        const hasSnakeTask = Object.hasOwn(args, 'task_id') && args.task_id !== undefined;
+        const hasCamelPack = Object.hasOwn(args, 'packId') && args.packId !== undefined;
+        const hasSnakePack = Object.hasOwn(args, 'pack_id') && args.pack_id !== undefined;
+        const camelTask = typeof args.taskId === 'string' ? args.taskId.trim() : '';
+        const snakeTask = typeof args.task_id === 'string' ? args.task_id.trim() : '';
+        const camelPack = typeof args.packId === 'string' ? args.packId.trim() : '';
+        const snakePack = typeof args.pack_id === 'string' ? args.pack_id.trim() : '';
+        if (hasCamelTask && !camelTask) throw new Error('taskId 不能为空');
+        if (hasSnakeTask && !snakeTask) throw new Error('task_id 不能为空');
+        if (hasCamelTask && hasSnakeTask && camelTask !== snakeTask) {
+          throw new Error('taskId 与 task_id 不一致');
+        }
+        if (hasCamelPack && !camelPack) throw new Error('packId 不能为空');
+        if (hasSnakePack && !snakePack) throw new Error('pack_id 不能为空');
+        if (hasCamelPack && hasSnakePack && camelPack !== snakePack) {
+          throw new Error('packId 与 pack_id 不一致');
+        }
+        let taskId = camelTask || snakeTask;
+        const wantedPack = camelPack || snakePack;
+        const hasSnakeExtras =
+          Object.hasOwn(args, 'additional_sources') && args.additional_sources !== undefined;
+        const hasCamelExtras =
+          Object.hasOwn(args, 'additionalSources') && args.additionalSources !== undefined;
+        if (hasSnakeExtras && hasCamelExtras) {
+          throw new Error('不能同时传入 additional_sources 和 additionalSources');
+        }
+        const additionalSources = hasSnakeExtras
+          ? args.additional_sources
+          : hasCamelExtras
+            ? args.additionalSources
+            : undefined;
+        if (additionalSources !== undefined && !Array.isArray(additionalSources)) {
+          throw new Error('additional_sources 必须是数组');
+        }
         if (taskId) validateTaskId(taskId, 'taskId');
+        const allowPartialAsr = args.allow_partial_asr === true;
         if (!taskId && wantedPack) {
           const listed = await request('GET', '/api/tasks');
           const tasks = Array.isArray(listed.tasks) ? listed.tasks : [];
           const matching = tasks.filter((task) => task && task.packId === wantedPack);
-          const ready = matching.filter((task) => task.status === 'ready_for_agent');
+          const ready = matching.filter(
+            (task) =>
+              task.status === 'ready_for_agent' || (allowPartialAsr && task.status === 'failed')
+          );
           if (matching.length === 0) {
             throw new Error(
               `没有找到 packId=${wantedPack} 对应的待蒸馏任务；请先调用 list_distill_tasks 核对`
@@ -825,7 +944,7 @@ export function createNoteTools({
           if (ready.length > 1) {
             const candidates = ready.map((task) => String(task.id));
             throw new Error(
-              `packId=${wantedPack} 匹配到 ${ready.length} 条 ready_for_agent 任务，请显式传 taskId；候选 ${JSON.stringify(
+              `packId=${wantedPack} 匹配到 ${ready.length} 条可结单任务，请显式传 taskId；候选 ${JSON.stringify(
                 candidates
               )}`
             );
@@ -837,9 +956,11 @@ export function createNoteTools({
           status: 'distilled',
           expectedStatus: 'ready_for_agent',
           ...(wantedPack ? { expectedPackId: wantedPack } : {}),
+          ...(additionalSources !== undefined ? { additional_sources: additionalSources } : {}),
           ...(typeof args.note_path === 'string' && args.note_path.trim()
             ? { notePath: args.note_path.trim() }
             : {}),
+          ...(allowPartialAsr ? { allow_partial_asr: true } : {}),
           progress: 100,
           progressLabel:
             typeof args.note === 'string' && args.note.trim()
@@ -998,6 +1119,14 @@ export function createNoteTools({
         content: [{ type: 'text', text: JSON.stringify(data, null, 2) }]
       };
     } catch (error) {
+      const transport = classifyMcpTransportError(error);
+      if (transport) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: JSON.stringify(transport, null, 2) }],
+          structuredContent: transport
+        };
+      }
       let message = error instanceof Error ? error.message : String(error);
       const payload =
         error && typeof error === 'object' && 'payload' in error ? error.payload : null;
@@ -1035,7 +1164,8 @@ export function createNoteTools({
     apiUrl,
     token,
     fetchImpl,
-    serverVersion: STUDYDESK_SERVER_VERSION
+    serverVersion: STUDYDESK_SERVER_VERSION,
+    serverBuild: readBuildInfo(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'))
   });
   const vpmNames = new Set(vpm.tools.map((tool) => tool.name));
   const noteCallTool = callTool;
@@ -1046,7 +1176,7 @@ export function createNoteTools({
   const allTools = [
     ...tools,
     ...vpm.tools,
-    // Keep the public order stable: the six Issue #23 tools follow the
+    // Keep the public order stable: the seven single-video tools follow the
     // existing VPM surface and precede practice/desk, so the catalog is
     // append-only for established clients.
     ...VIDEO_DISTILL_TOOLS,
@@ -1104,9 +1234,15 @@ export function createNoteTools({
 }
 
 export async function handleRequest(message, tools) {
+  const isNotification =
+    message !== null &&
+    typeof message === 'object' &&
+    !Array.isArray(message) &&
+    (!Object.prototype.hasOwnProperty.call(message, 'id') || message.id === undefined);
   const { id, method, params } = message ?? {};
-  const reply = (result) => ({ jsonrpc: '2.0', id, result });
-  const fail = (code, message) => ({ jsonrpc: '2.0', id: id ?? null, error: { code, message } });
+  const reply = (result) => (isNotification ? null : { jsonrpc: '2.0', id, result });
+  const fail = (code, message) =>
+    isNotification ? null : { jsonrpc: '2.0', id: id ?? null, error: { code, message } };
   if (method === 'initialize') {
     return reply({
       protocolVersion: params?.protocolVersion ?? '2024-11-05',
@@ -1179,12 +1315,19 @@ export async function handleRequest(message, tools) {
   return fail(-32601, `Method not found: ${String(method)}`);
 }
 
-export function startStdioServer() {
-  const tools = createNoteTools({
-    apiUrl: process.env.STUDYDESK_API_URL || DEFAULT_API_URL,
-    token: process.env.STUDYDESK_TOKEN || ''
-  });
-  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+export function startStdioServer({
+  input = process.stdin,
+  output = process.stdout,
+  stderr = process.stderr,
+  tools: injectedTools
+} = {}) {
+  const tools =
+    injectedTools ??
+    createNoteTools({
+      apiUrl: process.env.STUDYDESK_API_URL || DEFAULT_API_URL,
+      token: process.env.STUDYDESK_TOKEN || ''
+    });
+  const rl = readline.createInterface({ input, crlfDelay: Infinity });
   rl.on('line', (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
@@ -1193,7 +1336,7 @@ export function startStdioServer() {
       try {
         message = JSON.parse(trimmed);
       } catch {
-        process.stdout.write(
+        output.write(
           `${JSON.stringify({
             jsonrpc: '2.0',
             id: null,
@@ -1202,10 +1345,29 @@ export function startStdioServer() {
         );
         return;
       }
-      const response = await handleRequest(message, tools);
-      if (response) process.stdout.write(`${JSON.stringify(response)}\n`);
+      try {
+        const response = await handleRequest(message, tools);
+        if (response) output.write(`${JSON.stringify(response)}\n`);
+      } catch (error) {
+        const errMessage = error?.message ?? String(error);
+        stderr.write(`studydesk-notes-mcp error: ${errMessage}\n`);
+        const hasValidId =
+          message &&
+          typeof message === 'object' &&
+          !Array.isArray(message) &&
+          (typeof message.id === 'string' || typeof message.id === 'number');
+        if (hasValidId) {
+          output.write(
+            `${JSON.stringify({
+              jsonrpc: '2.0',
+              id: message.id,
+              error: { code: -32603, message: `Internal error: ${errMessage}` }
+            })}\n`
+          );
+        }
+      }
     })().catch((error) => {
-      process.stderr.write(`studydesk-notes-mcp error: ${error?.message ?? error}\n`);
+      stderr.write(`studydesk-notes-mcp error: ${error?.message ?? error}\n`);
     });
   });
 }

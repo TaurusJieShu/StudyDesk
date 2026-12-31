@@ -18,6 +18,10 @@ export interface TaskFrameThumb {
 
 export interface TaskFramePreview {
   userFrameValue?: 'useful' | 'unnecessary';
+  agentFrameValue?: 'useful' | 'unnecessary';
+  agentReason?: string | null;
+  agentDuplicateOf?: string | null;
+  agentUpdatedAt?: string | null;
   cardId: string;
   anchorSeconds: number | null;
   anchorLabel: string;

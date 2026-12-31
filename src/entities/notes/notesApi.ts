@@ -7,7 +7,12 @@ import { buildSessionMaterial } from '../store/sessionMaterial';
 import type { StudyStore } from '../store/studyStore';
 import type { DistillTask } from '../../shared/tasks';
 import { discoverCourseAssets, resolveCourseDirRel } from './noteAssets';
-import { writeDistillNote } from './distillNote';
+import {
+  parseAdditionalSourcesFromRecord,
+  writeDistillNote,
+  type DistillAdditionalSourceInput,
+  type NormalizedAdditionalSource
+} from './distillNote';
 import { defaultDraftsDir, draftHashForMarkdown } from '../../plugins/video-distill/aiDraft';
 import { getActiveTaskOperation } from '../../plugins/video-distill/taskOperationLease';
 import {
@@ -59,12 +64,18 @@ export interface NoteLintSummary {
 export interface NotesWriteInput extends NoteWriteInput {
   taskId?: string;
   packId?: string;
+  /** Optional extra tasks bound to the same shared finished note (N:1). */
+  additionalSources?: DistillAdditionalSourceInput[];
+  additional_sources?: DistillAdditionalSourceInput[];
   /** Explicit opt-in to replace an AI draft placeholder at the target path. */
   supersedeDraft?: boolean;
   /** Explicit opt-in: refuse the write when noteLint reports any errors. */
   strictLint?: boolean;
   /** Preview only: allow clearly-identified concept diagrams during linting. */
   allowConceptDiagrams?: boolean;
+  /** Explicit opt-in to bind and write back a `failed` task with partial usable material (Issue #35). */
+  allowPartialAsr?: boolean;
+  allow_partial_asr?: boolean;
   /** Open issue ids that a review note must keep mentioning. */
   openIssueIds?: string[];
 }
@@ -72,6 +83,7 @@ export interface NotesWriteInput extends NoteWriteInput {
 /** Shared JSON write shape for the desktop and demo receivers. */
 export function parseNoteWriteRequest(raw: unknown): NotesWriteInput | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
   const {
     subject,
     course,
@@ -85,7 +97,7 @@ export function parseNoteWriteRequest(raw: unknown): NotesWriteInput | null {
     overwrite,
     supersedeDraft,
     strictLint
-  } = raw as Record<string, unknown>;
+  } = record;
   if (
     typeof subject !== 'string' ||
     typeof course !== 'string' ||
@@ -98,19 +110,55 @@ export function parseNoteWriteRequest(raw: unknown): NotesWriteInput | null {
       (typeof taskId !== 'string' || !taskId.trim() || (kind !== undefined && kind !== 'other')))
   )
     return null;
+  const trimmedTaskId = typeof taskId === 'string' ? taskId.trim() : undefined;
+  const trimmedPackId = typeof packId === 'string' ? packId.trim() : undefined;
+  const hasSnakeExtras =
+    Object.prototype.hasOwnProperty.call(record, 'additional_sources') &&
+    record.additional_sources !== undefined;
+  const hasCamelExtras =
+    Object.prototype.hasOwnProperty.call(record, 'additionalSources') &&
+    record.additionalSources !== undefined;
+  if (hasSnakeExtras && hasCamelExtras) return null;
+  const rawExtras = hasSnakeExtras
+    ? record.additional_sources
+    : hasCamelExtras
+      ? record.additionalSources
+      : undefined;
+  // Let empty additional_sources without taskId flow into notesApi.writeNote so
+  // HTTP receivers reject it with 409 rather than bypassing taskless guards.
+  const isTasklessEmptyExtras =
+    !trimmedTaskId && Array.isArray(rawExtras) && rawExtras.length === 0;
+  const parsedAdditional = parseAdditionalSourcesFromRecord(record, trimmedTaskId, trimmedPackId, {
+    requirePrimaryTask: !isTasklessEmptyExtras
+  });
+  if (!parsedAdditional.ok) return null;
+  const hasSnakePartial =
+    Object.prototype.hasOwnProperty.call(record, 'allow_partial_asr') &&
+    record.allow_partial_asr !== undefined;
+  const hasCamelPartial =
+    Object.prototype.hasOwnProperty.call(record, 'allowPartialAsr') &&
+    record.allowPartialAsr !== undefined;
+  if (hasSnakePartial && typeof record.allow_partial_asr !== 'boolean') return null;
+  if (hasCamelPartial && typeof record.allowPartialAsr !== 'boolean') return null;
+  const allowPartialAsr =
+    record.allow_partial_asr === true || record.allowPartialAsr === true;
   return {
     subject,
     course,
     lesson,
     kind,
     body,
-    taskId: typeof taskId === 'string' ? taskId.trim() : undefined,
-    packId: typeof packId === 'string' ? packId.trim() : undefined,
+    taskId: trimmedTaskId,
+    packId: trimmedPackId,
+    ...(parsedAdditional.sources !== undefined
+      ? { additionalSources: parsedAdditional.sources }
+      : {}),
     organizedBy: typeof organizedBy === 'string' ? organizedBy : undefined,
     sourceMaterial: typeof sourceMaterial === 'string' ? sourceMaterial : undefined,
     overwrite: overwrite === true,
     supersedeDraft: supersedeDraft === true,
-    strictLint: strictLint === true
+    strictLint: strictLint === true,
+    ...(allowPartialAsr ? { allowPartialAsr: true } : {})
   };
 }
 
@@ -208,6 +256,10 @@ export interface CreateNotesApiOptions {
   /** Fired after a distilled finished note is published so the desk red line records it. */
   onDistillNotePublished?: (task: DistillTask, relPath: string) => void;
   getTask?: (id: string) => DistillTask | null;
+  /** Optional audio chunk lookup for partial-ASR rescue eligibility (Issue #35). */
+  getTaskAudioChunks?: (
+    taskId: string
+  ) => ReadonlyArray<{ status: string; segments?: ReadonlyArray<unknown> }>;
 }
 
 function readVaultNoteBody(vault: NotesVault, relPath: string): string {
@@ -261,15 +313,28 @@ function writeMcpDistillNote(
   vault: NotesVault,
   draftsDir: string,
   task: DistillTask,
-  input: NoteWriteInput & { packId?: string | null; supersedeDraft?: boolean }
+  input: NoteWriteInput & { packId?: string | null; supersedeDraft?: boolean; allowPartialAsr?: boolean },
+  additionalTasks: DistillTask[] = [],
+  getTaskAudioChunks?: CreateNotesApiOptions['getTaskAudioChunks']
 ): NoteWriteResult {
-  if (getActiveTaskOperation('video-distill-task', task.id)) {
-    return { ok: false, conflict: true, error: '该任务正在运行其他操作，暂不可写入 Vault' };
+  const allTasks = [task, ...additionalTasks];
+  for (const member of allTasks) {
+    if (getActiveTaskOperation('video-distill-task', member.id)) {
+      return { ok: false, conflict: true, error: '该任务正在运行其他操作，暂不可写入 Vault' };
+    }
   }
   const packId = task.packId ?? null;
   if (input.packId !== undefined && input.packId !== packId) {
     return { ok: false, conflict: true, error: `任务 ${task.id} 不属于指定 pack` };
   }
+  const distillWriteOptions =
+    additionalTasks.length > 0 || input.allowPartialAsr === true || getTaskAudioChunks
+      ? {
+          ...(additionalTasks.length > 0 ? { additionalTasks } : {}),
+          ...(input.allowPartialAsr === true ? { allowPartialAsr: true } : {}),
+          ...(getTaskAudioChunks ? { getTaskAudioChunks } : {})
+        }
+      : undefined;
   try {
     const relPath = vault.noteRelPath(input.subject, input.course, input.lesson, 'other');
     const target = vault.inspectNoteTarget(relPath);
@@ -301,6 +366,7 @@ function writeMcpDistillNote(
       }
       let archivedDraftPath: string | undefined;
       const written = writeDistillNote(vault, task, input, packId, undefined, undefined, {
+        ...(distillWriteOptions ?? {}),
         supersedeAiDraft: true,
         onSupersedeAiDraft: (backup) => {
           archivedDraftPath = archiveAiDraftBackup(
@@ -331,6 +397,26 @@ function writeMcpDistillNote(
       livePackId: packId,
       taskStatus: task.status
     });
+    for (const extraTask of additionalTasks) {
+      const extraExisting = inspectVaultPublishRecovery({
+        vault,
+        draftsDir,
+        taskId: extraTask.id,
+        livePackId: extraTask.packId ?? null,
+        taskStatus: extraTask.status
+      });
+      if (
+        extraExisting.state === 'conflict' &&
+        (extraExisting.intent.proof || extraExisting.intent.receipt)
+      ) {
+        return {
+          ok: false,
+          conflict: true,
+          ...(extraExisting.relPath ? { existingRelPath: extraExisting.relPath } : {}),
+          error: extraExisting.reason
+        };
+      }
+    }
 
     if (target.exists) {
       // A real published write whose on-disk file changed (e.g. the user edited
@@ -346,7 +432,15 @@ function writeMcpDistillNote(
       }
       // Existing non-AI note at the target: let writeDistillNote reuse an
       // identical task note or refuse. Never touch publish intents on refusal.
-      const written = writeDistillNote(vault, task, input, packId);
+      const written = writeDistillNote(
+        vault,
+        task,
+        input,
+        packId,
+        undefined,
+        undefined,
+        distillWriteOptions
+      );
       if (!written.ok) return written;
       if (
         written.reused &&
@@ -380,11 +474,12 @@ function writeMcpDistillNote(
       // A stale/corrupt intent left behind by a rejected write (or an AI draft
       // at another path) must not deadlock a fresh real note. Do not rotate the
       // old intent here; mark_task_distilled reports the mismatch as warnings.
-      return writeDistillNote(vault, task, input, packId);
+      return writeDistillNote(vault, task, input, packId, undefined, undefined, distillWriteOptions);
     }
 
     if (existing.state === 'recoverable') {
       if (
+        additionalTasks.length === 0 &&
         existing.intent.source === 'mcp' &&
         existing.intent.relPath === relPath &&
         existing.draftHash === draftHash
@@ -397,11 +492,11 @@ function writeMcpDistillNote(
       }
       // A recoverable intent for another path/body belongs to an AI draft or
       // earlier attempt; write the independent note without rotating it.
-      return writeDistillNote(vault, task, input, packId);
+      return writeDistillNote(vault, task, input, packId, undefined, undefined, distillWriteOptions);
     }
 
-    if (hasNonDraftNote) {
-      return writeDistillNote(vault, task, input, packId);
+    if (hasNonDraftNote || additionalTasks.some((m) => vault.findDistillNotes(m.id).some((e) => !e.isAiDraft))) {
+      return writeDistillNote(vault, task, input, packId, undefined, undefined, distillWriteOptions);
     }
 
     // Fresh write: create the publish intent only inside the atomic write's
@@ -428,7 +523,8 @@ function writeMcpDistillNote(
       },
       (proof) => {
         if (attemptIntent) recordExclusiveNoteLinked(draftsDir, attemptIntent, proof);
-      }
+      },
+      distillWriteOptions
     );
     if (!written.ok) {
       if (attemptIntent) {
@@ -538,15 +634,82 @@ export function createNotesApi(options: CreateNotesApiOptions): NotesApi {
           lint: lintSummary
         };
       }
+      const hasAdditionalInput =
+        input.additionalSources !== undefined || input.additional_sources !== undefined;
+      if (!input.taskId && hasAdditionalInput) {
+        return {
+          ok: false,
+          conflict: true,
+          error: '传入 additional_sources 时必须同时提供主任务 taskId',
+          lint: lintSummary
+        };
+      }
       const task = input.taskId ? options.getTask?.(input.taskId) : undefined;
+      let additionalTasks: DistillTask[] = [];
+      let parsedAdditional: ReturnType<typeof parseAdditionalSourcesFromRecord> = {
+        ok: true,
+        sources: undefined
+      };
+      if (hasAdditionalInput) {
+        parsedAdditional = parseAdditionalSourcesFromRecord(
+          input as unknown as Record<string, unknown>,
+          input.taskId,
+          input.packId
+        );
+        if (!parsedAdditional.ok) {
+          return { ok: false, conflict: false, error: parsedAdditional.error, lint: lintSummary };
+        }
+        const normalizedExtras: NormalizedAdditionalSource[] = parsedAdditional.sources ?? [];
+        if (input.taskId && task) {
+          const seenExtraIds = new Set<string>([task.id]);
+          for (const extra of normalizedExtras) {
+            const extraTask = options.getTask?.(extra.taskId);
+            if (!extraTask) {
+              return {
+                ok: false,
+                error: `附加蒸馏任务不存在：${extra.taskId}`,
+                lint: lintSummary
+              };
+            }
+            if (extra.packId !== undefined && (extraTask.packId ?? null) !== extra.packId) {
+              return {
+                ok: false,
+                conflict: true,
+                error: `任务 ${extraTask.id} 不属于指定 pack`,
+                lint: lintSummary
+              };
+            }
+            if (!seenExtraIds.has(extraTask.id)) {
+              seenExtraIds.add(extraTask.id);
+              additionalTasks.push(extraTask);
+            }
+          }
+        }
+      }
+      const allowPartialAsr = input.allowPartialAsr === true || input.allow_partial_asr === true;
       const result = input.taskId
         ? task
-          ? writeMcpDistillNote(vault, defaultDraftsDir(options.store.root), task, input)
+          ? writeMcpDistillNote(
+              vault,
+              defaultDraftsDir(options.store.root),
+              task,
+              { ...input, allowPartialAsr },
+              additionalTasks,
+              options.getTaskAudioChunks
+            )
           : { ok: false, error: '蒸馏任务不存在' }
-        : vault.writeNote({ ...input, preserveDistillBinding: true });
+        : vault.writeNote({
+            ...input,
+            overwrite: false,
+            mode: 'create',
+            expectedHash: undefined,
+            preserveDistillBinding: true
+          });
       if (result.ok && !result.reused) options.onNoteWritten?.();
       if (result.ok && task && typeof result.path === 'string' && result.path) {
-        options.onDistillNotePublished?.(task, result.path);
+        for (const member of [task, ...additionalTasks]) {
+          options.onDistillNotePublished?.(member, result.path);
+        }
       }
       return { ...result, lint: lintSummary };
     },

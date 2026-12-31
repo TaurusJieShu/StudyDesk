@@ -26,7 +26,8 @@ export default defineConfig({
       },
       input: {
         index: path.resolve(root, 'src/renderer/index.html'),
-        selector: path.resolve(root, 'src/renderer/selector.html')
+        selector: path.resolve(root, 'src/renderer/selector.html'),
+        notePrint: path.resolve(root, 'src/renderer/note-print.html')
       }
     }
   }

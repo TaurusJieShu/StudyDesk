@@ -187,7 +187,18 @@ describe('vault flashcard path migration', () => {
       db.exec(
         "CREATE TABLE lesson_notes (lesson_key TEXT PRIMARY KEY, vault_rel_path TEXT); INSERT INTO lesson_notes VALUES ('a','notes/a/b/x%_.md'), ('b','notes/a/b2/x.md')"
       );
+      db.exec(`CREATE TABLE study_desk_items (id TEXT PRIMARY KEY, note_rel_path TEXT, task_id TEXT, pack_id TEXT, distilled_at TEXT, source_key TEXT, hidden INTEGER);
+        INSERT INTO study_desk_items VALUES
+          ('visible', 'notes/a/b/x%_.md', 't1', 'p1', 'done', 's1', 0),
+          ('hidden', 'notes/a/b/sub/_.md', 't2', 'p2', 'done', 's2', 1),
+          ('other', 'notes/a/b2/x.md', 't3', 'p3', 'done', 's3', 0)`);
       expect(f.move('notes/a/b', 'notes/z/new', 'dir', true)).toEqual({ ok: true });
+      expect(db.prepare('SELECT note_rel_path, task_id, pack_id, distilled_at, source_key FROM study_desk_items ORDER BY id').all()).toEqual([
+        { note_rel_path: 'notes/z/new/sub/_.md', task_id: 't2', pack_id: 'p2', distilled_at: 'done', source_key: 's2' },
+        { note_rel_path: 'notes/a/b2/x.md', task_id: 't3', pack_id: 'p3', distilled_at: 'done', source_key: 's3' },
+        { note_rel_path: 'notes/z/new/x%_.md', task_id: 't1', pack_id: 'p1', distilled_at: 'done', source_key: 's1' }
+      ]);
+
       expect(
         f.migration.migrateRelPath({
           oldRelPath: 'notes/a/b',

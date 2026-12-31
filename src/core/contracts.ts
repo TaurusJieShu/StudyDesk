@@ -133,6 +133,29 @@ export interface TaskStoreLike {
     noteRelPath: string;
     packId?: string | null;
   }): boolean;
+  /** Atomically complete multiple distill tasks and record their desk credentials in one transaction. */
+  completeDistillTasksBatch?(input: {
+    items: Array<{
+      taskId: string;
+      expectedPackId?: string | null;
+      noteRelPath: string;
+      partialAsrRescued?: boolean;
+      coverageNote?: string;
+    }>;
+    progressLabel?: string;
+  }):
+    | {
+        ok: true;
+        tasks: DistillTask[];
+        results: Array<{
+          taskId: string;
+          packId: string | null;
+          status: DistillTask['status'];
+          alreadyDistilled: boolean;
+          notePath: string;
+        }>;
+      }
+    | { ok: false; error: string };
 }
 
 export interface AnnotationStoreLike {
@@ -237,6 +260,7 @@ export interface CapturedCourseFrame {
   singleVideoUrl?: string | null;
   visibleFraction?: number;
   pageUrl?: string;
+  identityConflict?: boolean;
 }
 
 export interface VideoDistillServiceApi {
@@ -250,11 +274,19 @@ export interface VideoDistillServiceApi {
     input: StartWebDistillInput,
     captureFrame?: () => Promise<CapturedCourseFrame | null>
   ): Promise<DistillTaskActionResult>;
-  stopWebDistill(): Promise<{ ok: boolean; stoppedTaskId: string | null }>;
+  stopWebDistill(options?: {
+    expectedTaskId?: string;
+    expectedCaptureSessionId?: string;
+    tailUnconfirmedWarning?: string;
+  }): Promise<{ ok: boolean; stoppedTaskId: string | null }>;
   ingestAudioChunk?(payload: DistillAudioChunkPayload): Promise<DistillAudioChunkResult>;
   runOfflineAsr?(
     taskId: string,
-    options?: { overrideProvider?: AsrProvider; allowRemoteOverride?: boolean }
+    options?: {
+      overrideProvider?: AsrProvider;
+      allowRemoteOverride?: boolean;
+      signal?: AbortSignal;
+    }
   ): Promise<DistillTaskActionResult>;
   generateAiDraft?(
     taskId: string,
@@ -276,6 +308,9 @@ export interface VideoDistillServiceApi {
     singleVideoUrl?: string | null;
     durationSeconds?: number | null;
     pageUrl?: string | null;
+    titleVerified?: boolean;
+    titleOwnerId?: string | null;
+    identityConflict?: boolean;
   }): boolean;
   resumeSessionForLessonSwitch?(taskId: string, mediaKey?: string | null): boolean;
   promoteManualSession(input: PromoteManualSessionInput): DistillTaskActionResult;
@@ -296,7 +331,10 @@ export interface VideoDistillServiceApi {
     failedOffline: number;
   };
   /** Item 301: seal an interrupted preparation without more recording. */
-  finishInterruptedPreparation?(taskId: string): Promise<DistillTaskActionResult>;
+  finishInterruptedPreparation?(
+    taskId: string,
+    options?: { asyncOfflineAsr?: boolean }
+  ): Promise<DistillTaskActionResult & { offlineAsrTriggered?: boolean }>;
   /** Item 301: persist live counters before a window close / quit. */
   pauseActiveSessionForWindowClose?(): void;
 }

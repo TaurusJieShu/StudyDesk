@@ -1,7 +1,7 @@
 {
   "name": "studydesk",
   "productName": "StudyDesk",
-  "version": "0.7.10",
+  "version": "0.7.11",
   "private": false,
   "license": "GPL-3.0-only",
   "description": "StudyDesk — Local-first study workbench for video courses, Markdown notes, single-video distillation, PDF/PPT excerpts, fast mistake practice, and a 52-tool local MCP server",
@@ -9,7 +9,8 @@
   "scripts": {
     "build:helper": "node scripts/build-speech-helper.mjs",
     "build:ocr-helper": "node scripts/build-ocr-helper.mjs",
-    "build:main": "npm run build:ocr-helper && tsc -p tsconfig.main.json",
+    "build:info": "node scripts/build-info.mjs",
+    "build:main": "npm run build:ocr-helper && tsc -p tsconfig.main.json && npm run build:info",
     "build:renderer": "vite build",
     "build": "npm run build:helper && npm run build:main && npm run build:renderer",
     "start": "npm run build && electron .",

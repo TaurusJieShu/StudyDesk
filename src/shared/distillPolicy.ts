@@ -1,4 +1,10 @@
-import type { SceneSensitivity, StartWebDistillInput, WebDistillDetectionMode } from './tasks';
+import type {
+  LocalVideoHostingMode,
+  SceneSensitivity,
+  StartWebDistillInput,
+  SubmitLocalVideoInput,
+  WebDistillDetectionMode
+} from './tasks';
 
 export type DistillContentPresetId =
   'slides' | 'talking_head' | 'short_action' | 'code_demo' | 'long_lecture' | 'audio_only';
@@ -178,6 +184,39 @@ export function isDistillContentPresetId(value: unknown): value is DistillConten
 }
 
 export const MAX_WEB_FRAMES = 300;
+
+export type FramePolicy =
+  | { kind: 'none' }
+  | { kind: 'unlimited' }
+  | { kind: 'bounded'; limit: number };
+
+/**
+ * Resolves the effective frame capture policy for a task/session:
+ * - `audio_only` → `{ kind: 'none' }` (rejects positive `maxFrames`)
+ * - explicit `maxFrames > 0` → `{ kind: 'bounded', limit: maxFrames }`
+ * - omitted or `maxFrames === 0` → `{ kind: 'unlimited' }` (new default)
+ */
+export function resolveFramePolicy(input: {
+  contentProfile?: DistillContentPresetId;
+  maxFrames?: number | null;
+}): FramePolicy {
+  const rawMax = input.maxFrames;
+  if (rawMax !== undefined && rawMax !== null) {
+    if (typeof rawMax !== 'number' || !Number.isSafeInteger(rawMax) || rawMax < 0) {
+      throw new Error('maxFrames 必须是非负安全整数（0 表示不限帧数）');
+    }
+  }
+  if (input.contentProfile === 'audio_only') {
+    if (typeof rawMax === 'number' && rawMax > 0) {
+      throw new Error('audio_only 纯音频模式不支持正数 maxFrames');
+    }
+    return { kind: 'none' };
+  }
+  if (typeof rawMax === 'number' && rawMax > 0) {
+    return { kind: 'bounded', limit: rawMax };
+  }
+  return { kind: 'unlimited' };
+}
 
 function clampNumber(min: number, value: number, max: number): number {
   return Math.max(min, Math.min(max, value));
@@ -485,12 +524,16 @@ export function effectiveDistillDetectionMode(
   return explicit ?? 'scene';
 }
 
-/** `captureAudio` defaults to the given audio-only/talking-head presets. */
+/**
+ * `captureAudio` respects explicit `false` for visual presets including
+ * `talking_head`; only `audio_only` requires audio (conflicts should be
+ * rejected at API entry points).
+ */
 export function effectiveCaptureAudio(
   profile: DistillContentPresetId | undefined,
   explicit: boolean | undefined
 ): boolean {
-  if (profile === 'audio_only' || profile === 'talking_head') return true;
+  if (profile === 'audio_only') return true;
   return explicit !== false;
 }
 export interface DistillStartDefaults {
@@ -500,6 +543,7 @@ export interface DistillStartDefaults {
     defaultDetectionMode: WebDistillDetectionMode;
     defaultSensitivity: SceneSensitivity;
     defaultIntervalSeconds: number;
+    defaultMaxFrames?: number;
     captureAudio: boolean;
   };
   asr: {
@@ -510,13 +554,16 @@ export interface DistillStartDefaults {
 /**
  * Merges caller input with settings defaults without letting a bare
  * `intervalSeconds` override cancel scene/hybrid detection. Explicit
- * `detectionMode` always wins; otherwise defaultDetectionMode applies.
+ * `detectionMode` and `maxFrames` (including `0`) always win.
  */
 export function mergeAutoCaptureStartInput(
   input: StartWebDistillInput,
   defaults: DistillStartDefaults
 ): StartWebDistillInput {
   if (input.mode !== 'auto_capture') return { ...input };
+  const effectiveProfile = input.contentProfile ?? defaults.distill.contentProfile;
+  const defaultMaxFrames =
+    effectiveProfile === 'audio_only' ? 0 : (defaults.distill.defaultMaxFrames ?? 0);
   return {
     ...input,
     contentProfile: input.contentProfile ?? defaults.distill.contentProfile,
@@ -524,8 +571,46 @@ export function mergeAutoCaptureStartInput(
     detectionMode: input.detectionMode ?? defaults.distill.defaultDetectionMode,
     sensitivity: input.sensitivity ?? defaults.distill.defaultSensitivity,
     intervalSeconds: input.intervalSeconds ?? defaults.distill.defaultIntervalSeconds,
+    maxFrames: input.maxFrames ?? defaultMaxFrames,
     captureAudio: input.captureAudio ?? defaults.distill.captureAudio,
     asrMode: input.asrMode ?? defaults.asr.mode
+  };
+}
+
+/**
+ * Builds local-video submit params from current settings so desk and queue
+ * entry points forward the exact same advanced strategy fields as URL jobs.
+ */
+export function buildLocalVideoSubmitInput(input: {
+  filePath: string;
+  title?: string;
+  hostingMode?: LocalVideoHostingMode;
+  asrMode: 'realtime' | 'offline';
+  asrProvider?: 'local-whisper' | 'macos-speech' | 'openai-api';
+  maxFrames?: number;
+  distill: DistillStartDefaults['distill'];
+}): SubmitLocalVideoInput {
+  const resolvedMaxFrames =
+    input.maxFrames !== undefined
+      ? input.maxFrames
+      : input.distill.defaultMaxFrames !== undefined
+        ? input.distill.contentProfile === 'audio_only'
+          ? 0
+          : input.distill.defaultMaxFrames
+        : undefined;
+  return {
+    filePath: input.filePath,
+    ...(input.title !== undefined ? { title: input.title } : {}),
+    contentProfile: input.distill.contentProfile,
+    contentUseAdvanced: input.distill.contentUseAdvanced,
+    frameMode: input.distill.defaultDetectionMode,
+    detectionMode: input.distill.defaultDetectionMode,
+    sensitivity: input.distill.defaultSensitivity,
+    intervalSeconds: input.distill.defaultIntervalSeconds,
+    ...(resolvedMaxFrames !== undefined ? { maxFrames: resolvedMaxFrames } : {}),
+    ...(input.hostingMode !== undefined ? { hostingMode: input.hostingMode } : {}),
+    asrMode: input.asrMode,
+    ...(input.asrProvider !== undefined ? { asrProvider: input.asrProvider } : {})
   };
 }
 

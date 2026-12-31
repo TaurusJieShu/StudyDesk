@@ -62,6 +62,8 @@ export type VaultEditorPaneProps = {
   outline: boolean;
   onToggleOutline: () => void;
   onReveal: (path: string) => void;
+  onExportDocument?: (tabId: string, format: 'markdown' | 'pdf') => void;
+  exportingFormat?: 'markdown' | 'pdf' | null;
   onRefresh?: () => void;
   refreshing?: boolean;
   onTrash: (path: string) => void;
@@ -619,12 +621,23 @@ export function VaultEditorPane(p: VaultEditorPaneProps) {
                   viewMode={active.viewMode}
                   outline={outline}
                   refreshing={p.refreshing}
+                  exporting={p.exportingFormat ?? null}
                   onClose={() => setMoreOpen(false)}
                   onToggleOutline={p.onToggleOutline}
                   onSetViewMode={(viewMode) =>
                     p.dispatch({ type: 'setTabViewMode', tabId: active.tabId, viewMode })
                   }
                   onReveal={() => p.onReveal(active.relPath)}
+                  onExportMarkdown={
+                    p.onExportDocument
+                      ? () => p.onExportDocument!(active.tabId, 'markdown')
+                      : undefined
+                  }
+                  onExportPdf={
+                    p.onExportDocument
+                      ? () => p.onExportDocument!(active.tabId, 'pdf')
+                      : undefined
+                  }
                   onRefresh={() => p.onRefresh?.()}
                   onTrash={() => p.onTrash(active.relPath)}
                 />

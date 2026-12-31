@@ -3,7 +3,9 @@ import type {
   MessageBoxOptions,
   MessageBoxReturnValue,
   OpenDialogOptions,
-  OpenDialogReturnValue
+  OpenDialogReturnValue,
+  SaveDialogOptions,
+  SaveDialogReturnValue
 } from 'electron';
 
 interface DesktopOperations {
@@ -13,6 +15,7 @@ interface DesktopOperations {
   openExternal(url: string): Promise<void>;
   trashItem(target: string): Promise<void>;
   showOpenDialog(options: OpenDialogOptions): Promise<OpenDialogReturnValue>;
+  showSaveDialog?(options: SaveDialogOptions): Promise<SaveDialogReturnValue>;
   showMessageBox(options: MessageBoxOptions): Promise<MessageBoxReturnValue>;
 }
 
@@ -25,7 +28,7 @@ type DesktopIntent = Readonly<
   | { operation: 'showItemInFolder' | 'open -R' | 'openPath'; target: string }
   | { operation: 'openExternal' }
   | { operation: 'trashItem' }
-  | { operation: 'showOpenDialog' | 'showMessageBox'; title?: string }
+  | { operation: 'showOpenDialog' | 'showSaveDialog' | 'showMessageBox'; title?: string }
 >;
 
 export function isSilentTestMode(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -125,6 +128,22 @@ export function createSilentTestGuard(
         { operation: 'showOpenDialog', title: options.title },
         () => desktop.showOpenDialog(options),
         () => Promise.resolve({ canceled: true, filePaths: [] })
+      );
+    },
+    showSaveDialog(options) {
+      const configuredPath = env.STUDYDESK_E2E_SAVE_PATH?.trim();
+      return perform<Promise<SaveDialogReturnValue>>(
+        { operation: 'showSaveDialog', title: options.title },
+        () =>
+          desktop.showSaveDialog
+            ? desktop.showSaveDialog(options)
+            : Promise.resolve({ canceled: true, filePath: '' }),
+        () =>
+          Promise.resolve(
+            configuredPath
+              ? { canceled: false, filePath: configuredPath }
+              : { canceled: true, filePath: '' }
+          )
       );
     },
     showMessageBox(options) {

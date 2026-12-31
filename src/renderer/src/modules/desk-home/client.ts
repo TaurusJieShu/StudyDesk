@@ -177,6 +177,34 @@ function isShortLinkHost(host: string): boolean {
   return false;
 }
 
+const DOUYIN_SHORT_CODE_PATH_RE = /^\/[A-Za-z0-9_-]{1,64}\/?$/;
+
+/**
+ * Pure check for `https://v.douyin.com/<shortCode>` links eligible for
+ * main-process whitelist expansion upon submission (zero network in renderer).
+ */
+export function isResolvableDouyinShortUrl(raw: unknown): boolean {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048 || hasControlCharacters(trimmed)) return false;
+  if (/\s/.test(trimmed) || trimmed.includes('\\')) return false;
+  if (!/^https:\/\//i.test(trimmed)) return false;
+  const authority = rawAuthorityOf(trimmed) ?? '';
+  if (!authority || authority.includes('@')) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+  if (parsed.port !== '' && parsed.port !== '443') return false;
+  if (parsed.hostname.toLowerCase() !== 'v.douyin.com') return false;
+  if (/%(?:2f|5c|00)/i.test(parsed.pathname)) return false;
+  return DOUYIN_SHORT_CODE_PATH_RE.test(parsed.pathname);
+}
+
 function isDouyinHost(host: string): boolean {
   const normalized = host.toLowerCase().replace(/\.+$/, '');
   return normalized === 'douyin.com' || normalized.endsWith('.douyin.com');
@@ -299,6 +327,19 @@ export function parseWebVideoSource(raw: unknown): ParsedWebVideoSourceResult {
     return invalidWeb('pseudo_url', '链接缺少有效域名，请粘贴完整的视频链接');
   }
   if (isShortLinkHost(host)) {
+    if (isResolvableDouyinShortUrl(trimmed)) {
+      return {
+        ok: true,
+        sourceKey: `web:url:${normalized}`,
+        sourceUrl: normalized,
+        canonicalUrl: normalized,
+        label: '抖音分享短链（提交时自动展开）',
+        title: '抖音分享短链（提交时自动展开）',
+        platform: 'generic',
+        bvid: null,
+        page: null
+      };
+    }
     return invalidWeb('short_link', '检测到短链接，无法在本地确认完整视频地址；请粘贴完整视频链接');
   }
   if (isDouyinHost(host) && !douyinSingleVideoIdentity(url)) {

@@ -2,6 +2,7 @@ import '../styles/workbench-polish.css';
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -86,6 +87,8 @@ import {
   resolveNotesDotVisible,
   useDistilledNoteMatch
 } from './DistilledNoteReaderPane';
+import { clampMenuToSafeRect, toSafeAreaRect } from '../features/studyDesk/nativeViewSafeArea';
+import { ExportMarkdownIcon, ExportPdfIcon } from '../modules/vault/VaultIcons';
 import {
   DRAFT_RECOVERY_PREFIX,
   allocateClientSaveSeq,
@@ -242,6 +245,7 @@ interface NotesPanelProps {
   onOpenCourse?: (url: string) => Promise<boolean>;
   onNavigateTasks?: () => void;
   onRetryCardTranscribe?: (cardId: string) => Promise<void>;
+  onFlushVault?: () => Promise<boolean>;
 }
 
 export function extractActiveCardRefs(
@@ -570,8 +574,10 @@ export function NotesPanel({
   onOpenVaultNote,
   onOpenCourse,
   onNavigateTasks,
-  onRetryCardTranscribe
+  onRetryCardTranscribe,
+  onFlushVault
 }: NotesPanelProps): ReactElement {
+  const panelRef = useRef<HTMLElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<LiveMarkdownEditorHandle>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
@@ -602,7 +608,14 @@ export function NotesPanel({
   const manualTabByLessonRef = useRef<Map<string, NotesPaneTab>>(new Map());
   const autoDefaultLessonRef = useRef<string | null>(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
-  const [moreMenuPos, setMoreMenuPos] = useState<{ top: number; left: number } | null>(null);
+  const [moreMenuPos, setMoreMenuPos] = useState<{
+    top: number;
+    left: number;
+    maxWidth?: number;
+    maxHeight?: number;
+  } | null>(null);
+  const [distilledExporting, setDistilledExporting] = useState<'markdown' | 'pdf' | null>(null);
+  const distilledExportingRef = useRef(false);
   const moreTriggerRef = useRef<HTMLButtonElement>(null);
   const moreMenuRef = useRef<HTMLDivElement>(null);
   const recentLoadedRef = useRef(false);
@@ -2518,15 +2531,101 @@ export function NotesPanel({
       });
   };
 
+  const exportDistilledNote = async (
+    relPath: string,
+    format: 'markdown' | 'pdf'
+  ): Promise<void> => {
+    if (!relPath || distilledExportingRef.current) return;
+    setMoreMenuOpen(false);
+    const bridge = typeof window !== 'undefined' ? window.studydesk?.vaultWorkspace : undefined;
+    if (!bridge?.exportDocument) {
+      onToast('error', '当前环境未接入导出接口');
+      return;
+    }
+    distilledExportingRef.current = true;
+    setDistilledExporting(format);
+    try {
+      if (onFlushVault) {
+        const flushed = await onFlushVault();
+        if (!flushed) {
+          onToast('error', '笔记库存在未保存更改，已取消导出以免写入旧内容');
+          return;
+        }
+      }
+      const result = await bridge.exportDocument({ relPath, format });
+      if (!result.ok) {
+        onToast('error', `导出失败：${result.error}`);
+        return;
+      }
+      if (result.canceled) return;
+      const assetHint =
+        format === 'markdown' && result.assetCount > 0
+          ? `（含 ${result.assetCount} 张附图）`
+          : '';
+      onToast('success', `已导出「${result.fileName}」${assetHint}`);
+      if (result.warning) {
+        onToast('info', `部分资源提示：${result.warning}`);
+      }
+    } catch (error) {
+      onToast('error', `导出失败：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      distilledExportingRef.current = false;
+      setDistilledExporting(null);
+    }
+  };
+
+  const computeSafeMoreMenuPos = useCallback(
+    (menuWidth: number, menuHeight: number) => {
+      const triggerRect = moreTriggerRef.current?.getBoundingClientRect();
+      if (!triggerRect) return null;
+      const panelRect = panelRef.current
+        ? toSafeAreaRect(panelRef.current.getBoundingClientRect())
+        : null;
+      if (panelRect) {
+        return clampMenuToSafeRect({
+          anchorX: triggerRect.right - menuWidth,
+          anchorY: triggerRect.bottom + 5,
+          menuWidth,
+          menuHeight,
+          safeRect: panelRect,
+          padding: 6
+        });
+      }
+      return {
+        top: triggerRect.bottom + 5,
+        left: Math.max(8, Math.min(triggerRect.right - menuWidth, window.innerWidth - menuWidth - 8)),
+        maxWidth: Math.max(120, window.innerWidth - 16),
+        maxHeight: Math.max(120, window.innerHeight - 16)
+      };
+    },
+    []
+  );
+
   const toggleMoreMenu = (): void => {
     if (moreMenuOpen) {
       setMoreMenuOpen(false);
       return;
     }
-    const rect = moreTriggerRef.current?.getBoundingClientRect();
-    if (rect) setMoreMenuPos({ top: rect.bottom + 5, left: Math.max(8, rect.right - 188) });
+    const nextPos = computeSafeMoreMenuPos(188, 220);
+    if (nextPos) setMoreMenuPos(nextPos);
     setMoreMenuOpen(true);
   };
+
+  useLayoutEffect(() => {
+    if (!moreMenuOpen || !moreMenuRef.current) return;
+    const rect = moreMenuRef.current.getBoundingClientRect();
+    const clamped = computeSafeMoreMenuPos(rect.width || 188, rect.height || 180);
+    if (!clamped) return;
+    setMoreMenuPos((prev) =>
+      prev &&
+      prev.left === clamped.left &&
+      prev.top === clamped.top &&
+      prev.maxWidth === clamped.maxWidth &&
+      prev.maxHeight === clamped.maxHeight
+        ? prev
+        : clamped
+    );
+  }, [computeSafeMoreMenuPos, moreMenuOpen, viewMode]);
   useEffect(() => {
     if (!moreMenuOpen || typeof window === 'undefined') return;
     const onPointerDown = (event: PointerEvent): void => {
@@ -2585,6 +2684,7 @@ export function NotesPanel({
 
   return (
     <aside
+      ref={panelRef}
       className={`notes-panel is-${surfaceMode}${isBottomDock ? ' is-bottom-dock' : ''}`}
       aria-label="前台笔记与手动摘录"
       data-testid="notes-module"
@@ -2704,7 +2804,18 @@ export function NotesPanel({
                 aria-label="更多操作"
                 style={
                   moreMenuPos
-                    ? ({ position: 'fixed', top: moreMenuPos.top, left: moreMenuPos.left } as const)
+                    ? ({
+                        position: 'fixed',
+                        top: moreMenuPos.top,
+                        left: moreMenuPos.left,
+                        right: 'auto',
+                        ...(moreMenuPos.maxWidth !== undefined
+                          ? { maxWidth: `${moreMenuPos.maxWidth}px` }
+                          : {}),
+                        ...(moreMenuPos.maxHeight !== undefined
+                          ? { maxHeight: `${moreMenuPos.maxHeight}px`, overflowY: 'auto' }
+                          : {})
+                      } as const)
                     : undefined
                 }
                 data-testid="notes-more-menu"
@@ -2735,6 +2846,27 @@ export function NotesPanel({
                       onClick={() => openObsidianNote(activeDistilledMenuRelPath)}
                     >
                       在 Obsidian 打开
+                    </button>
+                    <div className="notes-more-sep" role="separator" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={Boolean(distilledExporting)}
+                      onClick={() => void exportDistilledNote(activeDistilledMenuRelPath, 'markdown')}
+                      data-testid="distilled-export-markdown"
+                    >
+                      <ExportMarkdownIcon size={12} />
+                      {distilledExporting === 'markdown' ? '导出中…' : '导出 Markdown…'}
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={Boolean(distilledExporting)}
+                      onClick={() => void exportDistilledNote(activeDistilledMenuRelPath, 'pdf')}
+                      data-testid="distilled-export-pdf"
+                    >
+                      <ExportPdfIcon size={12} />
+                      {distilledExporting === 'pdf' ? '导出中…' : '导出 PDF…'}
                     </button>
                   </>
                 ) : null}

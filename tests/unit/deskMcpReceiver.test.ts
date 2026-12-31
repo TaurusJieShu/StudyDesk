@@ -42,7 +42,7 @@ describe('desk MCP and authenticated receiver', () => {
         return new Response(JSON.stringify({ ok: true }), { status: 200 });
       }
     });
-    expect(tools.tools).toHaveLength(52);
+    expect(tools.tools).toHaveLength(56);
     for (const [name, route, args] of cases) {
       const tool = DESK_MCP_TOOLS.find((entry: { name: string }) => entry.name === name);
       expect(tool.inputSchema).toMatchObject({ type: 'object', additionalProperties: false });

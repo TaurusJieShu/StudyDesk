@@ -54,6 +54,7 @@ const ALLOWED_DIR_PREFIXES = ['.github/', 'extension/', 'resources/', 'scripts/'
 
 const EXCLUDED_EXACT = new Set([
   'report.md',
+  'asr-format-cache.json',
   'electron-builder.win.json',
   'resources/ocr-macos',
   'resources/transcribe-macos'

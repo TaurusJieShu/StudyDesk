@@ -86,10 +86,8 @@ export function taskPackIdFor(
 }
 
 /**
- * Allocates a pack ID for a newly created task. The first task for a legacy
- * (day, course, URL) key keeps the historical deterministic pack ID so old
- * data/tests stay readable; every additional task gets an isolated task-level
- * pack ID instead of sharing the mutable material pool.
+ * Allocates an isolated task-level pack ID, including for the first task,
+ * so a later capture never inherits the deleted task's material pool.
  */
 export function allocateTaskPackId(input: {
   taskId: string;
@@ -99,12 +97,11 @@ export function allocateTaskPackId(input: {
   mediaKey?: string | null;
   existingPackIds?: Iterable<string>;
 }): string {
-  const base = packIdFor(input.day, input.course, input.courseUrl, input.mediaKey);
   const used = new Set<string>();
   for (const value of input.existingPackIds ?? []) {
     if (isPackId(value)) used.add(value);
   }
-  if (!used.has(base)) return base;
+  // Task-scoped IDs prevent a newly captured task from inheriting orphaned evidence.
   const scoped = taskPackIdFor(
     input.taskId,
     input.day,
@@ -425,6 +422,7 @@ interface CardTranscriptBuild {
   timebase: string;
   timebaseEstimated: boolean;
   coverageRanges?: Array<[number, number]>;
+  coverageChunkPlaybackRates?: Array<number | undefined>;
   coverageFromFallback?: boolean;
   segments: Array<{
     start: number;
@@ -445,6 +443,27 @@ export interface TaskAudioChunkSpan {
   status: string;
   source: string;
   segments?: ReadonlyArray<TranscriptSegment>;
+  playbackRate?: number | null;
+}
+
+function validPlaybackRate(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? round3(value)
+    : undefined;
+}
+
+function resolveAsrNormalizedTo1x(card: CardWithMeta): boolean | undefined {
+  if (card.audioNormalized === true || card.audioAsrNormalizedTo1x === true) return true;
+  if (card.audioAsrNormalizedTo1x === false) return false;
+  return undefined;
+}
+
+function validRawDurationSeconds(card: CardWithMeta): number | undefined {
+  return typeof card.audioRawDurationSeconds === 'number' &&
+    Number.isFinite(card.audioRawDurationSeconds) &&
+    card.audioRawDurationSeconds >= 0
+    ? round3(card.audioRawDurationSeconds)
+    : undefined;
 }
 
 export interface BuildPacksOptions {
@@ -529,26 +548,52 @@ export function mapCardTranscriptTimes(card: CardWithMeta): MappedCardTranscript
 function buildCardTranscript(
   card: CardWithMeta,
   duration: number | null,
-  taskChunks: ReadonlyArray<TaskAudioChunkSpan> = []
+  taskChunks: ReadonlyArray<TaskAudioChunkSpan> = [],
+  allowLegacyUnassignedChunks = false
 ): CardTranscriptBuild | null {
   const frame = resolveTranscriptTimeFrame(card);
   const caption = frame.caption;
-  const knownWindowStart = frame.audioWindowStart;
-  const knownAudioDuration = frame.audioDurationSeconds;
+  // Issue #28 (P1-2): extension-audio stores wall-clock duration on
+  // card.audioDurationSeconds; when the sidecar provides valid video-timeline
+  // boundaries (end > start), prefer those boundaries for segment clamping,
+  // window coverage, and video_span_s while keeping audio_duration_s wall-clock.
+  const hasSidecarVideoBounds =
+    !caption &&
+    typeof card.audioVideoStartSeconds === 'number' &&
+    Number.isFinite(card.audioVideoStartSeconds) &&
+    card.audioVideoStartSeconds >= 0 &&
+    typeof card.audioVideoEndSeconds === 'number' &&
+    Number.isFinite(card.audioVideoEndSeconds) &&
+    card.audioVideoEndSeconds > card.audioVideoStartSeconds;
+  const sidecarVideoStart = hasSidecarVideoBounds ? round3(card.audioVideoStartSeconds!) : null;
+  const sidecarVideoEnd = hasSidecarVideoBounds ? round3(card.audioVideoEndSeconds!) : null;
+  const knownWindowStart = hasSidecarVideoBounds ? sidecarVideoStart! : frame.audioWindowStart;
+  const knownAudioDuration = hasSidecarVideoBounds
+    ? round3(sidecarVideoEnd! - sidecarVideoStart!)
+    : frame.audioDurationSeconds;
   const base = caption ? 0 : (knownWindowStart ?? 0);
   const timebase = frame.timebase;
   const timebaseEstimated = frame.timebaseEstimated;
   const windowEnd =
-    !caption && knownWindowStart !== null && knownAudioDuration !== null
-      ? knownWindowStart + knownAudioDuration
-      : null;
+    !caption && sidecarVideoEnd !== null
+      ? sidecarVideoEnd
+      : !caption && knownWindowStart !== null && knownAudioDuration !== null
+        ? knownWindowStart + knownAudioDuration
+        : null;
   // Local chunks describe the decoded WAV, which may include AAC padding
-  // beyond the video. Bound them even on visual cards that have no audio window.
+  // beyond the video. Match only chunks owned by this card (or legacy rows
+  // with an empty cardId on the task's unique audio card / first card) so
+  // task-level spans are never cloned onto unrelated frame cards (#26).
   const localVideoChunks = caption
     ? []
-    : taskChunks.filter((chunk) => chunk.source === 'local-video-split');
+    : taskChunks.filter(
+        (chunk) =>
+          chunk.source === 'local-video-split' &&
+          (chunk.cardId === card.id ||
+            (!chunk.cardId.trim() && allowLegacyUnassignedChunks))
+      );
   const localVideoChunkSpans = localVideoChunks
-    .flatMap(({ startSec, endSec, status, cardId, segments }) => {
+    .flatMap(({ startSec, endSec, status, cardId, segments, playbackRate }) => {
       if (
         startSec === null ||
         !Number.isFinite(startSec) ||
@@ -558,14 +603,24 @@ function buildCardTranscript(
         return [];
       const start = round3(Math.max(0, startSec));
       const end = round3(Math.min(endSec, windowEnd ?? Infinity, duration ?? Infinity));
-      return end > start ? [{ start, end, status, cardId, segments }] : [];
+      return end > start ? [{ start, end, status, cardId, segments, playbackRate }] : [];
     })
     .sort((a, b) => a.start - b.start || a.end - b.end);
 
   let coverageRanges: Array<[number, number]> | undefined;
+  let coverageChunkPlaybackRates: Array<number | undefined> | undefined;
   let coverageFromFallback = false;
-  if (Array.isArray(card.transcriptCoverageRanges)) {
+  const okLocalVideoSpans = localVideoChunkSpans.filter((span) => span.status === 'ok');
+  // Issue #26 (P2-2): a stale empty sidecar (transcriptCoverageRanges: []) left
+  // behind after resume/cancel must not shadow committed `ok` chunks in the
+  // ledger; fall back to the card's `ok` spans while preserving real gaps.
+  const staleEmptySidecar =
+    Array.isArray(card.transcriptCoverageRanges) &&
+    card.transcriptCoverageRanges.length === 0 &&
+    okLocalVideoSpans.length > 0;
+  if (Array.isArray(card.transcriptCoverageRanges) && !staleEmptySidecar) {
     coverageRanges = [];
+    coverageChunkPlaybackRates = [];
     for (const range of card.transcriptCoverageRanges) {
       if (!Array.isArray(range) || range.length < 2) continue;
       const rawStart = Number(range[0]);
@@ -574,12 +629,21 @@ function buildCardTranscript(
       const start = round3(Math.max(0, rawStart));
       const end =
         duration !== null ? round3(Math.min(duration, rawEnd)) : round3(Math.max(0, rawEnd));
-      if (end > start) coverageRanges.push([start, end]);
+      if (end > start) {
+        coverageRanges.push([start, end]);
+        const matched = localVideoChunkSpans.find(
+          (span) => span.status === 'ok' && span.start < end && span.end > start
+        );
+        coverageChunkPlaybackRates.push(
+          validPlaybackRate(matched?.playbackRate) ?? validPlaybackRate(card.audioPlaybackRate)
+        );
+      }
     }
   } else if (localVideoChunks.length > 0) {
-    coverageRanges = localVideoChunkSpans
-      .filter((span) => span.status === 'ok')
-      .map((span): [number, number] => [span.start, span.end]);
+    coverageRanges = okLocalVideoSpans.map((span): [number, number] => [span.start, span.end]);
+    coverageChunkPlaybackRates = okLocalVideoSpans.map(
+      (span) => validPlaybackRate(span.playbackRate) ?? validPlaybackRate(card.audioPlaybackRate)
+    );
     coverageFromFallback = true;
   } else if (
     !caption &&
@@ -588,6 +652,7 @@ function buildCardTranscript(
       card.transcriptCoverageCorrupt === true)
   ) {
     coverageRanges = [];
+    coverageChunkPlaybackRates = [];
     coverageFromFallback = true;
   }
   // The ledger still knows which window generated an offset on older imports.
@@ -744,22 +809,45 @@ function buildCardTranscript(
     windowStart = 0;
     windowStop = round3(duration ?? last?.end ?? 0);
   }
+  const windowDurationS =
+    windowStart !== null && windowStop !== null ? round3(windowStop - windowStart) : null;
+  const sidecarVideoSpanS =
+    typeof card.audioVideoStartSeconds === 'number' &&
+    Number.isFinite(card.audioVideoStartSeconds) &&
+    typeof card.audioVideoEndSeconds === 'number' &&
+    Number.isFinite(card.audioVideoEndSeconds) &&
+    card.audioVideoEndSeconds >= card.audioVideoStartSeconds
+      ? round3(card.audioVideoEndSeconds - card.audioVideoStartSeconds)
+      : undefined;
+  const videoSpanS =
+    windowDurationS !== null && windowDurationS >= 0 ? windowDurationS : sidecarVideoSpanS;
+  const windowPlaybackRate =
+    validPlaybackRate(card.audioPlaybackRate) ??
+    (localVideoChunkSpans.length === 1
+      ? validPlaybackRate(localVideoChunkSpans[0]!.playbackRate)
+      : undefined);
+  const windowAsrNormalized = resolveAsrNormalizedTo1x(card);
+  const windowRawDurationS = validRawDurationSeconds(card);
   return {
     card,
     caption,
     timebase,
     timebaseEstimated,
-    ...(coverageRanges !== undefined ? { coverageRanges } : {}),
+    ...(coverageRanges !== undefined ? { coverageRanges, coverageChunkPlaybackRates } : {}),
     ...(coverageFromFallback ? { coverageFromFallback: true } : {}),
     segments,
     window: {
       card_id: card.id,
       start: windowStart,
       end: windowStop,
-      duration_s:
-        windowStart !== null && windowStop !== null ? round3(windowStop - windowStart) : null,
+      duration_s: windowDurationS,
       start_estimated: card.transcriptTimeBase === 'course_absolute' ? false : !caption,
-      source: card.transcriptSource
+      source: card.transcriptSource,
+      ...(windowPlaybackRate !== undefined ? { playback_rate: windowPlaybackRate } : {}),
+      ...(typeof card.audioNormalized === 'boolean' ? { normalized: card.audioNormalized } : {}),
+      ...(windowAsrNormalized !== undefined ? { asr_normalized_to_1x: windowAsrNormalized } : {}),
+      ...(windowRawDurationS !== undefined ? { audio_duration_s: windowRawDurationS } : {}),
+      ...(videoSpanS !== undefined ? { video_span_s: videoSpanS } : {})
     }
   };
 }
@@ -770,25 +858,71 @@ function buildTranscriptCoverage(
 ): VpmTranscriptCoverage {
   const ranges: Array<[number, number]> = [];
   const windows: VpmTranscriptWindow[] = [];
+  const seenWindowKeys = new Set<string>();
+  const pushWindow = (win: VpmTranscriptWindow): void => {
+    const key = `${win.card_id}|${win.start}|${win.end}|${win.source ?? ''}`;
+    if (seenWindowKeys.has(key)) return;
+    seenWindowKeys.add(key);
+    windows.push(win);
+  };
   for (const build of builds) {
     if (build.coverageRanges !== undefined) {
-      for (const [start, end] of build.coverageRanges) {
+      const singleRange = build.coverageRanges.length === 1;
+      const asrNormalized = resolveAsrNormalizedTo1x(build.card);
+      const rawDurationS = validRawDurationSeconds(build.card);
+      build.coverageRanges.forEach(([start, end], index) => {
+        const rStart = round3(start);
+        const rEnd = round3(end);
+        const rSpan = round3(rEnd - rStart);
+        const rate =
+          build.coverageChunkPlaybackRates?.[index] ?? validPlaybackRate(build.card.audioPlaybackRate);
         ranges.push([start, end]);
-        windows.push({
+        pushWindow({
           card_id: build.card.id,
-          start: round3(start),
-          end: round3(end),
-          duration_s: round3(end - start),
+          start: rStart,
+          end: rEnd,
+          duration_s: rSpan,
           start_estimated: build.window.start_estimated,
-          source: build.card.transcriptSource
+          source: build.card.transcriptSource,
+          ...(rate !== undefined ? { playback_rate: rate } : {}),
+          ...(singleRange && typeof build.card.audioNormalized === 'boolean'
+            ? { normalized: build.card.audioNormalized }
+            : {}),
+          ...(singleRange && asrNormalized !== undefined
+            ? { asr_normalized_to_1x: asrNormalized }
+            : {}),
+          ...(singleRange && rawDurationS !== undefined ? { audio_duration_s: rawDurationS } : {}),
+          video_span_s: rSpan
         });
-      }
+      });
       continue;
     }
     if (build.window.start !== null && build.window.end !== null) {
       ranges.push([build.window.start, build.window.end]);
     }
-    windows.push(build.window);
+    pushWindow(build.window);
+  }
+  const playbackRates: Record<string, number> = {};
+  let hasAnyPlaybackRate = false;
+  let hasSpeedupChunks = false;
+  for (const win of windows) {
+    if (win.playback_rate === undefined) continue;
+    hasAnyPlaybackRate = true;
+    const key = String(win.playback_rate);
+    playbackRates[key] = (playbackRates[key] ?? 0) + 1;
+    if (Math.abs(win.playback_rate - 1) > 0.05) hasSpeedupChunks = true;
+  }
+  const seenAudioKeys = new Set<string>();
+  let hasRecordedAudio = false;
+  let recordedAudioSum = 0;
+  for (const build of builds) {
+    const rawDurationS = validRawDurationSeconds(build.card);
+    if (rawDurationS === undefined) continue;
+    const audioKey = build.card.audio?.trim() || build.card.id;
+    if (seenAudioKeys.has(audioKey)) continue;
+    seenAudioKeys.add(audioKey);
+    hasRecordedAudio = true;
+    recordedAudioSum += rawDurationS;
   }
   // Local sidecars and chunk records give millisecond bounds, including gaps.
   const explicitCoverage = builds.some((build) => build.coverageRanges !== undefined);
@@ -846,6 +980,10 @@ function buildTranscriptCoverage(
     timebase:
       'video_seconds；本地视频分块转写使用真实源音频块起点（块内句级偏移未知时标 time_estimated=true）；扩展音频窗口通过 audio_window_start 映射（起点由按下 A 时的播放时间估算，±0.5s）；字幕片段本身是视频绝对时间',
     windows,
+    ...(hasAnyPlaybackRate
+      ? { playback_rates: playbackRates, has_speedup_chunks: hasSpeedupChunks }
+      : {}),
+    ...(hasRecordedAudio ? { recorded_audio_s: round3(recordedAudioSum) } : {}),
     note
   };
 }
@@ -1038,9 +1176,32 @@ export function buildPack(cardsInput: CardWithMeta[], options: BuildPacksOptions
     chunkCache.set(taskId, rows);
     return rows;
   };
+  const legacyChunkOwnerByTask = new Map<string, string>();
+  const cardsByTask = new Map<string, CardWithMeta[]>();
+  for (const card of cards) {
+    if (!card.taskId) continue;
+    const list = cardsByTask.get(card.taskId);
+    if (list) list.push(card);
+    else cardsByTask.set(card.taskId, [card]);
+  }
+  for (const [taskId, taskCards] of cardsByTask.entries()) {
+    const audioCards = taskCards.filter((candidate) => Boolean(candidate.audio?.trim()));
+    const owner =
+      audioCards.length === 1
+        ? audioCards[0]!
+        : audioCards.length === 0
+          ? taskCards[0]!
+          : null;
+    if (owner) legacyChunkOwnerByTask.set(taskId, owner.id);
+  }
   const transcriptBuilds = cards
     .map((card) =>
-      buildCardTranscript(card, duration, card.taskId ? chunksForTask(card.taskId) : [])
+      buildCardTranscript(
+        card,
+        duration,
+        card.taskId ? chunksForTask(card.taskId) : [],
+        Boolean(card.taskId && legacyChunkOwnerByTask.get(card.taskId) === card.id)
+      )
     )
     .filter((build): build is CardTranscriptBuild => build !== null);
 
@@ -1188,13 +1349,28 @@ export function buildPack(cardsInput: CardWithMeta[], options: BuildPacksOptions
         )
       : 0;
   const transcriptMissingRanges = coverage.transcript.missing_ranges;
+  const mergedAudioSpans =
+    duration !== null
+      ? mergeRanges(
+          transcriptBuilds.flatMap((build): Array<[number, number]> => {
+            const start = build.window.start;
+            const end = build.window.end;
+            return start !== null &&
+              end !== null &&
+              Number.isFinite(start) &&
+              Number.isFinite(end) &&
+              end > start
+              ? [[start, end]]
+              : [];
+          }),
+          0.05
+        )
+      : [];
   const transcriptFullSpanAudio =
     duration !== null &&
-    transcriptBuilds.some((build) => {
-      const start = build.window.start;
-      const end = build.window.end;
-      return start !== null && end !== null && start <= 0.05 && end >= duration - 0.05;
-    });
+    mergedAudioSpans.length === 1 &&
+    mergedAudioSpans[0]![0] <= 0.05 &&
+    mergedAudioSpans[0]![1] >= duration - 0.05;
   const transcriptLimitation =
     coverage.transcript.duration_s !== null && transcriptMissingRanges.length > 0
       ? transcriptFullSpanAudio

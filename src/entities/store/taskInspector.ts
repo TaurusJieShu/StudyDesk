@@ -1043,6 +1043,40 @@ export function inspectTaskMaterials(
     if (value) frame.userFrameValue = value;
   }
 
+  if (deps.frameFeedback?.enabled === true && allFrames.length > 0) {
+    try {
+      const feedback = deps.frameFeedback.getPackFeedback(allFrames.map((frame) => frame.cardId));
+      const agentByCardId = new Map<
+        string,
+        {
+          frame_value: 'useful' | 'unnecessary';
+          reason: string | null;
+          duplicate_of: string | null;
+          updated_at: string;
+        }
+      >();
+      for (const item of feedback.items) {
+        if (item.label_kind !== 'agent_useful' && item.label_kind !== 'agent_unnecessary') continue;
+        agentByCardId.set(item.card_id, {
+          frame_value: item.frame_value,
+          reason: item.reason ?? null,
+          duplicate_of: item.duplicate_of ?? null,
+          updated_at: item.updated_at
+        });
+      }
+      for (const frame of allFrames) {
+        const mark = agentByCardId.get(frame.cardId);
+        if (!mark) continue;
+        frame.agentFrameValue = mark.frame_value;
+        frame.agentReason = mark.reason;
+        frame.agentDuplicateOf = mark.duplicate_of;
+        frame.agentUpdatedAt = mark.updated_at;
+      }
+    } catch {
+      // Read-only feedback lookup must never fail task material inspection.
+    }
+  }
+
   const allTranscripts = buildTranscriptLines(taskCards);
 
   const maxFrames =

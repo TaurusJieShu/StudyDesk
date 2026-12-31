@@ -10,6 +10,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import * as PE from 'pe-library';
 import * as ResEdit from 'resedit';
+import { readBuildInfo } from './build-info.mjs';
 import { readPngDimensions, validateWindowsIco } from './build-win-icon.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -23,12 +24,14 @@ export const PAYLOAD_ENTRIES = [
   'extension',
   'scripts/mcp.mjs',
   'scripts/mcp-guide.mjs',
+  'scripts/mcp-transport-error.mjs',
   'scripts/notes-mcp-server.mjs',
   'scripts/video-mcp-tools.mjs',
   'scripts/practice-mcp-tools.mjs',
   'scripts/desk-mcp-tools.mjs',
   'scripts/vpm-pack-tools.mjs',
   'scripts/demo-pack.mjs',
+  'scripts/build-info.mjs',
   'docs/连接Agent.md',
   'docs/笔记写回约定.md',
   'docs/Chrome扩展使用指南.md'
@@ -41,9 +44,14 @@ const required = [
   'LICENSE',
   'THIRD_PARTY_NOTICES.md',
   'dist/main/main.js',
+  'dist/build-info.json',
   'dist/renderer/index.html',
   'dist/preload/app.js',
+  'dist/preload/bgRecorder.js',
+  'dist/main/bgRecorder/host.js',
+  'dist/main/bgRecorder/electronAdapter.js',
   'resources/start.html',
+  'resources/bg-recorder/recorder.html',
   'package.json'
 ];
 const licenses = [
@@ -82,6 +90,32 @@ export function readProductVersion(packageRoot = root) {
     throw new Error(`Invalid package.json version: ${JSON.stringify(version)}`);
   }
   return version;
+}
+
+export function windowsFourPartVersion(version, localNumber = 0) {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?$/.exec(String(version ?? '').trim());
+  if (!match) {
+    throw new Error(`Invalid product version for Windows quad version: ${JSON.stringify(version)}`);
+  }
+  const major = Number.parseInt(match[1], 10);
+  const minor = Number.parseInt(match[2], 10);
+  const patch = Number.parseInt(match[3], 10);
+  if (
+    typeof localNumber !== 'number' ||
+    !Number.isInteger(localNumber) ||
+    localNumber < 0 ||
+    localNumber > 65535
+  ) {
+    throw new Error(
+      `Invalid Windows localNumber (expected integer 0–65535): ${JSON.stringify(localNumber)}`
+    );
+  }
+  for (const part of [major, minor, patch]) {
+    if (!Number.isInteger(part) || part < 0 || part > 65535) {
+      throw new Error(`Invalid Windows version segment (${part}): ${JSON.stringify(version)}`);
+    }
+  }
+  return `${major}.${minor}.${patch}.${localNumber}`;
 }
 
 export function windowsArtifactNames(version) {
@@ -268,7 +302,8 @@ export function readPortableArchiveFile(archivePath, target) {
 }
 
 /** Embed the branded icon and version metadata in the renamed Electron executable. */
-export function embedWindowsExecutableResources(exePath, iconPath, version) {
+export function embedWindowsExecutableResources(exePath, iconPath, version, options = {}) {
+  const quadVersion = windowsFourPartVersion(version, options.localNumber ?? 0);
   const icon = fs.readFileSync(iconPath);
   validateWindowsIco(icon);
   const exe = PE.NtExecutable.from(fs.readFileSync(exePath), { ignoreCert: true });
@@ -285,8 +320,8 @@ export function embedWindowsExecutableResources(exePath, iconPath, version) {
   }
   const versions = ResEdit.Resource.VersionInfo.fromEntries(resources.entries);
   for (const info of versions.length ? versions : [ResEdit.Resource.VersionInfo.createEmpty()]) {
-    info.setFileVersion(version, 1033);
-    info.setProductVersion(version, 1033);
+    info.setFileVersion(quadVersion, 1033);
+    info.setProductVersion(quadVersion, 1033);
     const translations = info.getAllLanguagesForStringValues();
     if (!translations.length) translations.push({ lang: 1033, codepage: 1200 });
     for (const translation of translations)
@@ -924,8 +959,14 @@ export function verifyPortableReleaseArtifacts(releaseDir = output) {
     'resources/app/package.json',
     'resources/app/resources/icons/StudyDesk.ico',
     'resources/app/dist/main/main.js',
+    'resources/app/dist/build-info.json',
     'resources/app/dist/preload/app.js',
+    'resources/app/dist/preload/bgRecorder.js',
+    'resources/app/dist/main/bgRecorder/host.js',
+    'resources/app/dist/main/bgRecorder/electronAdapter.js',
     'resources/app/dist/renderer/index.html',
+    'resources/app/resources/bg-recorder/recorder.html',
+    'resources/app/scripts/mcp-transport-error.mjs',
     'resources/app/scripts/video-mcp-tools.mjs',
     'resources/app/scripts/practice-mcp-tools.mjs',
     'resources/app/scripts/desk-mcp-tools.mjs',
@@ -987,13 +1028,19 @@ export function validatePortableStaging(stagingDir, options = {}) {
     'THIRD_PARTY_NOTICES.md',
     'resources/app/package.json',
     'resources/app/dist/main/main.js',
+    'resources/app/dist/build-info.json',
     'resources/app/dist/preload/app.js',
+    'resources/app/dist/preload/bgRecorder.js',
+    'resources/app/dist/main/bgRecorder/host.js',
+    'resources/app/dist/main/bgRecorder/electronAdapter.js',
     'resources/app/dist/renderer/index.html',
+    'resources/app/resources/bg-recorder/recorder.html',
     'resources/app/node_modules/pngjs/package.json',
     'resources/app/node_modules/jpeg-js/package.json',
     'resources/app/node_modules/ws/package.json',
     'resources/app/scripts/mcp.mjs',
     'resources/app/scripts/mcp-guide.mjs',
+    'resources/app/scripts/mcp-transport-error.mjs',
     'resources/app/scripts/notes-mcp-server.mjs',
     'resources/app/scripts/video-mcp-tools.mjs',
     'resources/app/scripts/practice-mcp-tools.mjs',
@@ -1118,6 +1165,15 @@ export function run() {
   if (process.platform !== 'win32' || process.arch !== 'x64')
     throw new Error('Requires Windows x64 and a matching Electron distribution');
   const version = readProductVersion(root);
+  const buildInfo = readBuildInfo(root);
+  if (!buildInfo) {
+    throw new Error('缺少或损坏 dist/build-info.json（请先运行 npm run build）');
+  }
+  if (process.env.STUDYDESK_BUILD_CHANNEL === 'public' && buildInfo.channel !== 'public') {
+    throw new Error(
+      `Windows 公开打包通道不匹配：期望 public，实际 ${buildInfo.channel}（${buildInfo.buildId}）`
+    );
+  }
   const names = windowsArtifactNames(version);
   fs.mkdirSync(output, { recursive: true });
   const staging = path.join(output, names.portableDirName);
@@ -1130,7 +1186,8 @@ export function run() {
   embedWindowsExecutableResources(
     path.join(staging, 'StudyDesk.exe'),
     path.join(root, 'resources', 'icons', 'StudyDesk.ico'),
-    version
+    version,
+    { localNumber: buildInfo.localNumber }
   );
   copyPayloadInto(staging);
   writeLicenses(staging);
@@ -1176,8 +1233,8 @@ function buildInstaller({ staging, names, sums }) {
     throw new Error('Uninstall section lost its install-marker boundary check');
   }
   const version = readProductVersion(root);
-  const versionParts = version.split('.').map((part) => Number.parseInt(part, 10) || 0);
-  const versionQuad = [...versionParts, 0, 0, 0, 0].slice(0, 4).join('.');
+  const buildInfo = readBuildInfo(root);
+  const versionQuad = windowsFourPartVersion(version, buildInfo?.localNumber ?? 0);
   fs.writeFileSync(
     nsis,
     `\ufeffUnicode true

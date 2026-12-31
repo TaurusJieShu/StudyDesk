@@ -887,6 +887,52 @@ describe('W9 media identity, dedupe and title extraction', () => {
     expect(bare?.author).toBeNull();
   });
 
+  it('excludes recommendation cards on Douyin /video/<id> detail pages', () => {
+    const detailUrl = 'https://www.douyin.com/video/7723875293237204451';
+    const doc = new FakeDocument('抖音精选电脑版 - 抖音旗下优质视频平台');
+    const recAside = doc.body.append(new FakeElement('ASIDE', { className: 'recommend-list' }));
+    const recCard = recAside.append(
+      new FakeElement('DIV', {
+        className: 'rec-item',
+        attrs: { 'data-e2e-vid': '8888888888888888888' }
+      })
+    );
+    recCard.append(
+      new FakeElement('DIV', {
+        attrs: { 'data-e2e': 'video-desc' },
+        textContent: '推荐栏错误标题不应污染主视频'
+      })
+    );
+    const mainCard = doc.body.append(
+      new FakeElement('DIV', {
+        className: 'main-player',
+        attrs: { 'data-e2e-vid': '7723875293237204451' }
+      })
+    );
+    const mainVideo = mainCard.append(
+      makeVideo({ paused: false, duration: 240, rect: { left: 40, top: 80, width: 840, height: 480 } })
+    );
+    mainCard.append(
+      new FakeElement('DIV', {
+        attrs: { 'data-e2e': 'video-desc' },
+        textContent: '如何管理项目记忆：真实主标题',
+        rect: { left: 40, top: 580, width: 700, height: 40 }
+      })
+    );
+    const identity = normalizeMediaIdentity(
+      compileProbes(doc, makeWindow(detailUrl)).identity(mainVideo)
+    );
+    expect(identity).toMatchObject({
+      platform: 'douyin',
+      videoId: '7723875293237204451',
+      title: '如何管理项目记忆：真实主标题',
+      titleVerified: true,
+      titleOwnerId: '7723875293237204451',
+      titleSource: 'main_card',
+      identityConflict: false
+    });
+  });
+
   it('detects 140→354 duration switches, live growth, ended restarts and same-video loops', () => {
     expect(detectDurationJump(140, 354, 141, 0)).toBe('switch');
     expect(detectDurationJump(354, 140, 10, 0)).toBe('switch');
@@ -1566,6 +1612,7 @@ describe('W9 adaptive frame budget and scene masks', () => {
     try {
       const url = 'https://course.example.test/long-lecture';
       let tick = 0;
+      let stateBeforeEof: ReturnType<typeof fixture.service.getAutoCaptureState> | null = null;
       const images = [makePng(20, 30, 40), makePng(220, 180, 60)];
       const started = await fixture.service.startWebDistill(
         {
@@ -1579,10 +1626,14 @@ describe('W9 adaptive frame budget and scene masks', () => {
           sensitivity: 'high',
           captureAudio: false,
           mediaKey: 'generic:long-lecture',
-          durationSeconds: 1073
+          durationSeconds: 1073,
+          maxFrames: 91
         },
         async () => {
           const anchor = tick;
+          if (anchor === 1072) {
+            stateBeforeEof = fixture.service.getAutoCaptureState();
+          }
           tick += 1;
           return {
             png: images[tick % 2]!,
@@ -1601,7 +1652,7 @@ describe('W9 adaptive frame budget and scene masks', () => {
       );
       const taskId = started.task!.id;
       await waitFor(() => tick >= 1074, 20_000, '1074 capture ticks');
-      const state = fixture.service.getAutoCaptureState();
+      const state = stateBeforeEof ?? fixture.service.getAutoCaptureState();
       expect(state.effectiveMaxFrames).toBe(91);
       expect(state.capturedFrames).toBeGreaterThan(0);
       expect(state.capturedFrames).toBeLessThanOrEqual(91);
@@ -1637,10 +1688,11 @@ describe('W9 adaptive frame budget and scene masks', () => {
           detectionMode: 'scene',
           sensitivity: 'high',
           captureAudio: false,
-          durationSeconds: 60
+          durationSeconds: 60,
+          maxFrames: 15
         },
         async () => {
-          const anchor = Math.min(60, tick);
+          const anchor = Math.min(58, tick);
           tick += 1;
           return {
             png: images[tick % 2]!,

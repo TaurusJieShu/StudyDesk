@@ -1,3 +1,5 @@
+import { classifyMcpTransportError } from './mcp-transport-error.mjs';
+
 const string = { type: 'string', minLength: 1 };
 const nullableString = { anyOf: [string, { type: 'null' }] };
 const order = { type: 'integer', minimum: 0 };
@@ -135,6 +137,14 @@ export async function handleDeskMcpTool(name, args, { requestJson }) {
       structuredContent: data
     };
   } catch (error) {
+    const transport = classifyMcpTransportError(error);
+    if (transport) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify(transport, null, 2) }],
+        structuredContent: transport
+      };
+    }
     const data = {
       ok: false,
       error: error?.message || '案头请求失败',

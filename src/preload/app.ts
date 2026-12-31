@@ -5,6 +5,7 @@ import type {
   VaultChangedEvent,
   VaultCreateFolderRequest,
   VaultCreateNoteRequest,
+  VaultExportDocumentRequest,
   VaultMovePreflightRequest,
   VaultMoveRequest,
   VaultRevealRequest,
@@ -69,6 +70,12 @@ import type {
   PipelineValidateInput,
   PipelineValidationResult,
   PluginHealth,
+  PrepareBatchView,
+  PrepareQueueActionResult,
+  PrepareQueueBridgeApi,
+  PrepareQueueChangedEvent,
+  PrepareQueueEnqueueInput,
+  PrepareQueueEnqueueResult,
   PromoteManualSessionInput,
   PublishAiDraftInput,
   PublicStudyDeskSettings,
@@ -181,6 +188,8 @@ const vaultWorkspace: VaultWorkspaceApi = {
   patchProperties: (request) => ipcRenderer.invoke(VAULT_CHANNELS.PatchProperties, request),
   savePastedImage: (request) => ipcRenderer.invoke(VAULT_CHANNELS.SavePastedImage, request),
   openInObsidian: (request) => ipcRenderer.invoke(VAULT_CHANNELS.OpenInObsidian, request),
+  exportDocument: (request: VaultExportDocumentRequest) =>
+    ipcRenderer.invoke(VAULT_CHANNELS.ExportDocument, request),
   tree: () => ipcRenderer.invoke(VAULT_CHANNELS.Tree),
   readDocument: (relPath: string) => ipcRenderer.invoke(VAULT_CHANNELS.ReadDocument, relPath),
   saveDocument: (request: VaultSaveDocumentRequest) =>
@@ -305,10 +314,29 @@ const practiceV3: PracticeV3Bridge = {
   savePreferences: (input) => ipcRenderer.invoke(PRACTICE_V3_IPC.savePreferences, input)
 };
 
+const prepareQueue: PrepareQueueBridgeApi = {
+  list: () => ipcRenderer.invoke(IPC.PrepareQueueList) as Promise<PrepareBatchView[]>,
+  enqueue: (input: PrepareQueueEnqueueInput) =>
+    ipcRenderer.invoke(IPC.PrepareQueueEnqueue, input) as Promise<PrepareQueueEnqueueResult>,
+  pause: (batchId: string) =>
+    ipcRenderer.invoke(IPC.PrepareQueuePause, batchId) as Promise<PrepareQueueActionResult>,
+  resume: (batchId: string) =>
+    ipcRenderer.invoke(IPC.PrepareQueueResume, batchId) as Promise<PrepareQueueActionResult>,
+  cancel: (batchId: string) =>
+    ipcRenderer.invoke(IPC.PrepareQueueCancel, batchId) as Promise<PrepareQueueActionResult>,
+  retryItem: (itemId: string) =>
+    ipcRenderer.invoke(IPC.PrepareQueueRetryItem, itemId) as Promise<PrepareQueueActionResult>,
+  dismissBatch: (batchId: string) =>
+    ipcRenderer.invoke(IPC.PrepareQueueDismissBatch, batchId) as Promise<PrepareQueueActionResult>,
+  onChanged: (listener: (event: PrepareQueueChangedEvent) => void) =>
+    subscribe<PrepareQueueChangedEvent>(IPC.PrepareQueueChanged, listener)
+};
+
 const api: StudyDeskApi = {
   getPathForFile: (file) => webUtils?.getPathForFile?.(file) || null,
   vaultWorkspace,
   desk,
+  prepareQueue,
   getSnapshot: () => ipcRenderer.invoke(IPC.Snapshot) as Promise<SnapshotPayload>,
   onState: (listener) => subscribe(IPC.State, listener),
   onPlaybackTick: (listener) => subscribe(IPC.PlaybackTick, listener),
@@ -377,6 +405,13 @@ const api: StudyDeskApi = {
     ipcRenderer.invoke(IPC.DistillAudioChunk, payload) as Promise<DistillAudioChunkResult>,
   onDistillAudioFlush: (listener) =>
     subscribe<{ taskId: string; reason?: string }>(IPC.DistillAudioFlush, listener),
+  onDistillManualStop: (listener) =>
+    subscribe<{
+      url: string;
+      mediaKey?: string | null;
+      videoId?: string | null;
+      stopped: boolean;
+    }>(IPC.DistillManualStop, listener),
   promoteManualSession: (input: PromoteManualSessionInput) =>
     ipcRenderer.invoke(IPC.TasksPromoteManual, input) as Promise<DistillTaskActionResult>,
   updateTask: (input: UpdateDistillTaskInput) =>

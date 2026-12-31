@@ -1,0 +1,461 @@
+/* ==========================================================================
+   StudyDesk Booklet PDF Stylesheet (A4, pure white paper, deep pine accents)
+   ========================================================================== */
+
+:root {
+  --book-paper: #ffffff;
+  --book-pine: #174c40;
+  --book-pine-soft: #f2f7f5;
+  --book-pine-tint: #eaf2ee;
+  --book-pine-border: #cddcd6;
+  --book-ink: #202d29;
+  --book-ink-secondary: #3f4f4a;
+  --book-muted: #61706b;
+  --book-rule: #dce5e1;
+  --book-code-bg: #f4f7f5;
+  --book-code-border: #dbe4e0;
+  --book-font-sans: 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC',
+    'Source Han Sans SC', -apple-system, BlinkMacSystemFont, sans-serif;
+  --book-font-mono: 'SF Mono', 'JetBrains Mono', 'Menlo', 'Monaco', 'Consolas',
+    'Liberation Mono', monospace;
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--book-paper);
+  color: var(--book-ink);
+  font-family: var(--book-font-sans);
+  font-size: 10.5pt;
+  line-height: 1.75;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
+.booklet-page {
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background: var(--book-paper);
+}
+
+.booklet-loading,
+.booklet-error {
+  padding: 24pt;
+  font-size: 10pt;
+  color: var(--book-muted);
+}
+
+/* ---------- Masthead ---------- */
+
+.booklet-masthead {
+  margin: 0 0 18pt 0;
+  padding: 0;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.booklet-eyebrow {
+  margin: 0 0 6pt 0;
+  color: var(--book-pine);
+  font-size: 8.5pt;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  line-height: 1.4;
+}
+
+.booklet-title {
+  margin: 0;
+  color: var(--book-pine);
+  font-size: 21.5pt;
+  font-weight: 650;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  overflow-wrap: break-word;
+}
+
+.booklet-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8pt;
+  margin-top: 9pt;
+  font-size: 8.5pt;
+  color: var(--book-muted);
+}
+
+.booklet-date {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.booklet-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4.5pt;
+}
+
+.booklet-tag {
+  display: inline-block;
+  padding: 1pt 6pt;
+  border-radius: 999px;
+  border: 0.5pt solid var(--book-pine-border);
+  background: var(--book-pine-soft);
+  color: var(--book-pine);
+  font-size: 7.75pt;
+  line-height: 1.45;
+}
+
+.booklet-rule {
+  display: flex;
+  align-items: center;
+  gap: 0;
+  margin-top: 13pt;
+}
+
+.booklet-rule-accent {
+  display: block;
+  width: 34pt;
+  height: 2pt;
+  border-radius: 2pt;
+  background: var(--book-pine);
+  flex: none;
+}
+
+.booklet-rule-line {
+  display: block;
+  flex: 1;
+  height: 0.6pt;
+  background: var(--book-pine-border);
+}
+
+/* ---------- Prose & Typography ---------- */
+
+.booklet-body {
+  color: var(--book-ink);
+  font-size: 10.5pt;
+  line-height: 1.75;
+  overflow-wrap: break-word;
+}
+
+.booklet-body > :first-child {
+  margin-top: 0;
+}
+
+.booklet-body p {
+  margin: 0 0 9pt 0;
+  widows: 3;
+  orphans: 3;
+  text-align: left;
+  line-height: 1.75;
+}
+
+.booklet-body h1,
+.booklet-body h2,
+.booklet-body h3,
+.booklet-body h4,
+.booklet-body h5,
+.booklet-body h6 {
+  color: var(--book-pine);
+  font-weight: 650;
+  line-height: 1.38;
+  break-after: avoid;
+  page-break-after: avoid;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.booklet-body h1 {
+  margin: 20pt 0 9pt 0;
+  padding-bottom: 4pt;
+  font-size: 15.5pt;
+  border-bottom: 0.75pt solid var(--book-rule);
+}
+
+.booklet-body h2 {
+  margin: 18pt 0 8pt 0;
+  padding-left: 7pt;
+  font-size: 13pt;
+  border-left: 2.5pt solid var(--book-pine);
+}
+
+.booklet-body h3 {
+  margin: 14pt 0 6pt 0;
+  font-size: 11.2pt;
+  color: #1b3d35;
+}
+
+.booklet-body h4,
+.booklet-body h5,
+.booklet-body h6 {
+  margin: 11pt 0 5pt 0;
+  font-size: 10.2pt;
+  color: var(--book-ink);
+}
+
+.booklet-body ul,
+.booklet-body ol {
+  margin: 0 0 9pt 0;
+  padding-left: 18pt;
+}
+
+.booklet-body li {
+  margin: 0 0 3.5pt 0;
+  line-height: 1.72;
+  widows: 2;
+  orphans: 2;
+}
+
+.booklet-body li > ul,
+.booklet-body li > ol {
+  margin: 3.5pt 0 3pt 0;
+}
+
+.booklet-body hr {
+  border: 0;
+  height: 0.6pt;
+  background: var(--book-rule);
+  margin: 16pt 0;
+}
+
+.booklet-body a {
+  color: var(--book-pine);
+  text-decoration: underline;
+  text-decoration-color: rgba(23, 76, 64, 0.35);
+  text-underline-offset: 2pt;
+  word-break: break-all;
+}
+
+.booklet-body strong {
+  font-weight: 650;
+  color: #162420;
+}
+
+/* ---------- Blockquotes ---------- */
+
+.booklet-body blockquote {
+  margin: 11pt 0;
+  padding: 8pt 12pt;
+  border-left: 2.5pt solid var(--book-pine);
+  border-radius: 0 4pt 4pt 0;
+  background: var(--book-pine-soft);
+  color: var(--book-ink-secondary);
+  font-size: 10pt;
+  line-height: 1.7;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.booklet-body blockquote > :last-child {
+  margin-bottom: 0;
+}
+
+/* ---------- Code Blocks & Inline Code ---------- */
+
+.booklet-body .md-inline-code,
+.booklet-body :not(pre) > code {
+  padding: 1pt 3.5pt;
+  border-radius: 3pt;
+  background: var(--book-pine-tint);
+  color: var(--book-pine);
+  border: 0.4pt solid rgba(23, 76, 64, 0.14);
+  font-family: var(--book-font-mono);
+  font-size: 0.87em;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.booklet-body pre,
+.booklet-body .md-code-block {
+  margin: 11pt 0;
+  padding: 9pt 11pt;
+  border: 0.7pt solid var(--book-code-border);
+  border-radius: 5pt;
+  background: var(--book-code-bg);
+  color: #1d2c27;
+  font-family: var(--book-font-mono);
+  font-size: 8.6pt;
+  line-height: 1.58;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  overflow: visible;
+  orphans: 3;
+  widows: 3;
+}
+
+.booklet-body pre code {
+  display: block;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* ---------- Time Anchor Badges ---------- */
+
+.booklet-body .md-time-anchor,
+.booklet-body .md-time-anchor.is-static {
+  display: inline-block;
+  margin: 0 1.5pt;
+  padding: 0.5pt 4pt;
+  border: 0.5pt solid var(--book-pine-border);
+  border-radius: 3pt;
+  background: var(--book-pine-tint);
+  color: var(--book-pine);
+  font-family: var(--book-font-mono);
+  font-size: 7.8pt;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.38;
+  vertical-align: baseline;
+  white-space: nowrap;
+}
+
+/* ---------- KaTeX Math ---------- */
+
+.booklet-body .md-math-block {
+  margin: 11pt 0;
+  padding: 7pt 10pt;
+  border-radius: 4pt;
+  background: #fafcfb;
+  border: 0.4pt solid #e5ece9;
+  text-align: center;
+  max-width: 100%;
+  overflow: visible;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.booklet-body .md-math-block .katex-display {
+  margin: 0;
+  max-width: 100%;
+  overflow: visible;
+}
+
+.booklet-body .katex {
+  font-size: 1.02em;
+  color: #162823;
+}
+
+.booklet-body .md-math-inline {
+  padding: 0 1pt;
+}
+
+/* ---------- Tables ---------- */
+
+.booklet-body .md-table-scroll,
+.booklet-body .md-table-wrap {
+  margin: 11pt 0;
+  max-width: 100%;
+  overflow: visible;
+}
+
+.booklet-body table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: auto;
+  font-size: 9pt;
+  line-height: 1.52;
+  margin: 11pt 0;
+}
+
+.booklet-body .md-table-scroll table,
+.booklet-body .md-table-wrap table {
+  margin: 0;
+}
+
+.booklet-body thead {
+  display: table-header-group;
+}
+
+.booklet-body tr {
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.booklet-body th {
+  padding: 6pt 7.5pt;
+  background: var(--book-pine-tint);
+  color: var(--book-pine);
+  font-weight: 650;
+  text-align: left;
+  border-top: 0.8pt solid var(--book-pine-border);
+  border-bottom: 1.1pt solid var(--book-pine-border);
+  border-left: 0.5pt solid var(--book-rule);
+  border-right: 0.5pt solid var(--book-rule);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.booklet-body td {
+  padding: 5.5pt 7.5pt;
+  border: 0.5pt solid var(--book-rule);
+  color: var(--book-ink);
+  vertical-align: top;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.booklet-body tbody tr:nth-child(even) td {
+  background: #fafcfb;
+}
+
+/* ---------- Images & Figures ---------- */
+
+.booklet-body .md-inline-figure {
+  margin: 13pt auto;
+  padding: 0;
+  text-align: center;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.booklet-body .md-inline-figure img,
+.booklet-body .md-inline-image {
+  display: block;
+  max-width: 100%;
+  max-height: 205mm;
+  width: auto;
+  height: auto;
+  margin: 0 auto;
+  border: 0.6pt solid var(--book-rule);
+  border-radius: 4.5pt;
+  object-fit: contain;
+  background: #fafcfb;
+}
+
+.booklet-body .md-inline-figcaption {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8pt;
+  margin-top: 5pt;
+  font-size: 8.2pt;
+  color: var(--book-muted);
+  line-height: 1.4;
+}
+
+.booklet-body .md-inline-figure-missing {
+  margin: 9pt 0;
+  padding: 6pt 9pt;
+  border: 0.6pt dashed var(--book-pine-border);
+  border-radius: 4pt;
+  background: #fafcfb;
+  color: var(--book-muted);
+  font-size: 8.4pt;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}

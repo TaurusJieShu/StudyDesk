@@ -50,7 +50,7 @@ body:
     attributes:
       label: StudyDesk version
       description: Shown in package.json, the installer filename, or About.
-      placeholder: '0.7.10'
+      placeholder: '0.7.11'
     validations:
       required: true
 

@@ -20,6 +20,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import {
+  computeBuildInfo,
+  computeSourceTreeDigest,
+  normalizeGitCommit,
+  readBuildInfo
+} from './build-info.mjs';
+import {
   buildRedlineRules,
   exportPublicSource,
   isWhitelistedPublicPath,
@@ -143,6 +149,45 @@ export function isValidLocalTag(raw) {
 export function localVersionLabel(pkgVersion, localTag) {
   if (localTag) return localTag;
   return `v${pkgVersion}+local`;
+}
+
+export function resolveLocalBuildMeta({
+  pkgVersion,
+  localTag = '',
+  commit = '',
+  gitCommitCount = 1,
+  installedBuildInfo = null
+}) {
+  const safeCount =
+    Number.isInteger(gitCommitCount) && gitCommitCount >= 1 ? gitCommitCount : 1;
+  const installedSameVersion =
+    installedBuildInfo && installedBuildInfo.version === pkgVersion ? installedBuildInfo : null;
+  let localNumber = 1;
+  if (localTag && isValidLocalTag(localTag)) {
+    const fourth = Number.parseInt(localTag.split('.')[3] ?? '0', 10);
+    if (Number.isInteger(fourth) && fourth >= 0 && fourth <= 65535) {
+      localNumber = fourth;
+    }
+  } else if (installedSameVersion && installedSameVersion.localNumber >= 0) {
+    localNumber = Math.min(65535, installedSameVersion.localNumber + 1);
+  }
+  const buildNumber = Math.max(safeCount, (installedBuildInfo?.buildNumber ?? 0) + 1);
+  const info = computeBuildInfo({
+    version: pkgVersion,
+    channel: 'local',
+    localNumber,
+    buildNumber,
+    gitCommit: commit
+  });
+  return {
+    ...info,
+    env: {
+      STUDYDESK_BUILD_CHANNEL: info.channel,
+      STUDYDESK_BUILD_LOCAL_NUMBER: String(info.localNumber),
+      STUDYDESK_BUILD_NUMBER: String(info.buildNumber),
+      STUDYDESK_BUILD_COMMIT: info.gitCommit
+    }
+  };
 }
 
 /**
@@ -377,7 +422,7 @@ export function localUsage() {
   --dry-run         完整演练但跳过写入 /Applications/StudyDesk.app
   --skip-tests      跳过 npm test（默认不跳过）
   --allow-dirty     允许脏工作树（默认要求干净）
-  --local-tag      本地展示标签（v0.x.x.x，可选；不改变包内版本号）
+  --local-tag      本地版本标签（v0.x.x.x，可选；写入 dist/build-info.json 末位并保持 package.json 3 段版本）
 `;
 }
 
@@ -2682,7 +2727,7 @@ export function requireSmokeBudget(remainingMs, label) {
 
 /**
  * Shared evaluation of the three MCP probes. The expected catalog is derived
- * from the packaged mcp-guide.mjs, so #23's 52/54 merge passes automatically.
+ * from the packaged mcp-guide.mjs, so the 56/58 surface passes automatically.
  */
 export function verifyMcpSmokeOutputs({ defaultOutput, demoOutput, feedbackOutput, catalog }) {
   const expectedCore = catalog.core;
@@ -3365,8 +3410,25 @@ export async function runReleaseLocal(options = {}) {
     }
     if (dirty.length > 0) ctx.warn(`工作树不干净（${dirty.length} 项），已按 --allow-dirty 继续`);
     const commit = gitHead(exec, ctx.repoRoot);
+    const revCountResult = exec('git', ['rev-list', '--count', 'HEAD'], {
+      cwd: ctx.repoRoot,
+      timeoutMs: 10_000
+    });
+    const parsedRevCount =
+      revCountResult.status === 0 && /^\d+$/.test(String(revCountResult.stdout ?? '').trim())
+        ? Number.parseInt(String(revCountResult.stdout).trim(), 10)
+        : 1;
+    const installedBuildInfo = readBuildInfo(path.join(targetApp, 'Contents', 'Resources', 'app'));
+    const buildMeta = resolveLocalBuildMeta({
+      pkgVersion,
+      localTag: opts.localTag,
+      commit,
+      gitCommitCount: parsedRevCount,
+      installedBuildInfo
+    });
+    const localBuildEnv = { ...ctx.env, ...buildMeta.env };
     copyRepo();
-    const localLabel = localVersionLabel(pkgVersion, opts.localTag);
+    const localLabel = opts.localTag ? localVersionLabel(pkgVersion, opts.localTag) : `v${buildMeta.displayVersion}`;
     printPlan(
       ctx,
       buildLocalReleasePlan({
@@ -3383,7 +3445,8 @@ export async function runReleaseLocal(options = {}) {
       timeoutMs: 300_000
     });
     await runChecked(ctx, exec, 'npm run build', NPM_COMMAND, ['run', 'build'], {
-      timeoutMs: 600_000
+      timeoutMs: 600_000,
+      env: localBuildEnv
     });
     if (!opts.skipTests) {
       await runChecked(
@@ -3408,7 +3471,7 @@ export async function runReleaseLocal(options = {}) {
       ['run', 'package:mac'],
       {
         timeoutMs: 900_000,
-        env: adhocPackageEnv({ ...ctx.env, STUDYDESK_BUILD_ROOT: buildRoot }),
+        env: adhocPackageEnv({ ...localBuildEnv, STUDYDESK_BUILD_ROOT: buildRoot }),
         cwd: buildRoot
       }
     );
@@ -4116,8 +4179,30 @@ export async function runReleasePublic(options = {}) {
       timeoutMs: 300_000,
       cwd: buildRoot
     });
+    const publicBuildCommit = (() => {
+      const fromFrozen = normalizeGitCommit(frozenTree.treeSha);
+      if (fromFrozen !== 'unknown') return fromFrozen;
+      return computeSourceTreeDigest(buildRoot);
+    })();
+    const publicBuildNumber = (() => {
+      const raw = String(ctx.env.STUDYDESK_BUILD_NUMBER ?? '').trim();
+      if (/^\d+$/.test(raw)) {
+        const parsed = Number.parseInt(raw, 10);
+        if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 2_147_483_647) {
+          return String(parsed);
+        }
+      }
+      return '1';
+    })();
+    const publicBuildEnv = {
+      ...ctx.env,
+      STUDYDESK_BUILD_CHANNEL: 'public',
+      STUDYDESK_BUILD_NUMBER: publicBuildNumber,
+      ...(publicBuildCommit !== 'unknown' ? { STUDYDESK_BUILD_COMMIT: publicBuildCommit } : {})
+    };
     await runChecked(ctx, exec, 'npm run build', NPM_COMMAND, ['run', 'build'], {
       timeoutMs: 600_000,
+      env: publicBuildEnv,
       cwd: buildRoot
     });
     await runChecked(
@@ -4150,7 +4235,7 @@ export async function runReleasePublic(options = {}) {
       ['run', 'package:mac:dmg'],
       {
         timeoutMs: 900_000,
-        env: adhocPackageEnv(ctx.env),
+        env: adhocPackageEnv(publicBuildEnv),
         cwd: buildRoot
       }
     );
@@ -4213,6 +4298,7 @@ export async function runReleasePublic(options = {}) {
     } else if (opts.winMode === 'local') {
       await runChecked(ctx, exec, 'npm run package:win', NPM_COMMAND, ['run', 'package:win'], {
         timeoutMs: 900_000,
+        env: publicBuildEnv,
         cwd: buildRoot
       });
       await runChecked(
@@ -4221,7 +4307,7 @@ export async function runReleasePublic(options = {}) {
         'node scripts/package-win.mjs --verify-release-artifacts',
         process.execPath,
         [path.join(buildRoot, 'scripts', 'package-win.mjs'), '--verify-release-artifacts'],
-        { timeoutMs: 120_000, cwd: buildRoot }
+        { timeoutMs: 120_000, env: publicBuildEnv, cwd: buildRoot }
       );
       const winDir = path.join(buildDistAppDir, 'win-x64');
       const portableZip = path.join(winDir, `StudyDesk-${buildVersion}-win-x64-portable.zip`);

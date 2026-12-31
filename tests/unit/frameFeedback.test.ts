@@ -418,7 +418,7 @@ it('upgrades real visual evidence and explicit note IDs through MCP while keepin
     onCapture: () => ({ cardId: 'unused', anchor: '0:00' })
   });
   const mcp = createNoteTools({ apiUrl: receiver.url, token });
-  expect(mcp.tools).toHaveLength(52);
+  expect(mcp.tools).toHaveLength(56);
   const write = (assetPath: string, ids = {}) =>
     mcp.callTool('write_note_asset', {
       subject: 'Synthetic',

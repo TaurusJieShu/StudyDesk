@@ -9,7 +9,14 @@ export interface DocumentParts extends FrontmatterSplitResult {
   readOnly: boolean;
   readOnlyReason?: string;
 }
-const system = new Set(['studydesk', 'distill_task_id', 'distill_pack_id']);
+const system = new Set([
+  'studydesk',
+  'distill_task_id',
+  'distill_pack_id',
+  'distill_task_ids',
+  'distill_pack_ids',
+  'distill_source_urls'
+]);
 const COURSE_MOC = 'course_moc';
 
 function decodePropertyKey(key: string): string {
@@ -97,6 +104,26 @@ function scalar(raw: string): { type: VaultPropertyEntry['valueType']; value: st
   if (/^[{[&*!]|(?:^|\s)[#]|:\s/.test(s)) return { type: 'opaque', value: s };
   return { type: 'string', value: s };
 }
+function stripBlockListItemComment(raw: string): string {
+  let quote = '';
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (quote) {
+      if (quote === '"' && ch === '\\') i++;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '#' && (i === 0 || /\s/.test(raw[i - 1]!))) {
+      return raw.slice(0, i).trim();
+    }
+  }
+  return raw.trim();
+}
+
 export function parseFrontmatterProperties(raw: string | null): VaultPropertyEntry[] {
   if (raw === null) return [];
   const lines = raw.replace(/\r\n/g, '\n').split('\n');
@@ -107,9 +134,14 @@ export function parseFrontmatterProperties(raw: string | null): VaultPropertyEnt
     const key = match[1]!.trim(),
       value = match[2] ?? '';
     const continuation: string[] = [];
-    while (i + 1 < lines.length && (/^\s+/.test(lines[i + 1]!) || /^\s*$/.test(lines[i + 1]!)))
+    while (
+      i + 1 < lines.length &&
+      (/^\s+/.test(lines[i + 1]!) ||
+        /^\s*$/.test(lines[i + 1]!) ||
+        (!value && /^[ \t]*#/.test(lines[i + 1]!)))
+    )
       continuation.push(lines[++i]!);
-    const meaningful = continuation.filter((x) => x.trim());
+    const meaningful = continuation.filter((x) => x.trim() && !/^[ \t]*#/.test(x));
     let type: VaultPropertyEntry['valueType'];
     let displayValue = value;
     let items: string[] | undefined;
@@ -119,14 +151,11 @@ export function parseFrontmatterProperties(raw: string | null): VaultPropertyEnt
     } else if (
       !value &&
       meaningful.length &&
-      continuation
-        .slice(0, continuation.lastIndexOf(meaningful[meaningful.length - 1]!) + 1)
-        .every((x) => x.trim()) &&
       meaningful.every((x) => {
         const match = /^( +)-[ \t]+(.+)$/.exec(x);
         const first = /^( +)-[ \t]+(.+)$/.exec(meaningful[0]!);
         if (!match || !first || match[1] !== first[1]) return false;
-        const item = match[2]!.trim();
+        const item = stripBlockListItemComment(match[2]!);
         return (
           item.length > 0 &&
           !item.includes('[') &&
@@ -140,7 +169,7 @@ export function parseFrontmatterProperties(raw: string | null): VaultPropertyEnt
       })
     ) {
       type = 'list';
-      items = meaningful.map((x) => scalar(x.replace(/^\s+-\s+/, '')).value);
+      items = meaningful.map((x) => scalar(stripBlockListItemComment(x.replace(/^\s+-\s+/, ''))).value);
       displayValue = items.join(', ');
     } else if (/^\[.*\]$/.test(value) && !meaningful.length) {
       const parts = value.slice(1, -1).match(/(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^,])+/g) ?? [];

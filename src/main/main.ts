@@ -21,6 +21,7 @@ import type { FrameFeedbackExportResult } from '../shared/frameFeedback';
 import {
   buildPollStructuralSnapshot,
   decidePollBroadcast,
+  isPlaybackProbeFresh,
   type PollStructuralSnapshot
 } from './pollStateGuard';
 import { getVaultBoundTaskId as readVaultBoundTaskId } from '../entities/notes/vaultBoundTask';
@@ -47,6 +48,7 @@ import crypto from 'node:crypto';
 import { execFile, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isImageFile } from '../entities/notes/vaultAssetMigrator';
 import { PNG } from 'pngjs';
@@ -103,16 +105,34 @@ import {
   createVideoMcpDeskAdapter,
   getPluginHealth
 } from './videoMcpContext';
+import {
+  classifyBoundary,
+  createSharedUserSeekTracker,
+  detectRectCaptureMediaDrift
+} from '../shared/captureBoundary';
+import { readAppBuildInfo, type AppBuildInfo } from './buildInfo';
+import { isDouyinShortUrl, resolveDouyinShortUrl } from './resolveDouyinShortUrl';
+import {
+  ForegroundDistillController,
+  ForegroundDistillError
+} from './foregroundDistillController';
+import { createStudyPlayerController } from './studyPlayerController';
+import { cleanupPreviewArtifacts, readPreviewPage } from './previewStore';
+import { removeVideoTask } from './taskRemoval';
 import type { VideoMcpContext } from './videoMcpRoutes';
 import { probeMediaBinary } from '../plugins/video-distill/commands';
-import { resolveAsrEffectiveDiagnostic } from './transcriber';
+import {
+  resolveAsrEffectiveDiagnostic,
+  resolveEffectiveWhisperModelPath
+} from './transcriber';
 import { resolveDispatchAsrProvider } from '../shared/asrProvider';
-import type {
-  DeskActionEvent,
-  DeskChangedEvent,
-  DeskOpenNoteTarget,
-  DeskOpenSourceTarget,
-  DeskStartDistillTarget
+import {
+  DESK_IPC_CHANNELS,
+  type DeskActionEvent,
+  type DeskChangedEvent,
+  type DeskOpenNoteTarget,
+  type DeskOpenSourceTarget,
+  type DeskStartDistillTarget
 } from '../shared/studyDeskHomeContract';
 import { VaultWorkspace } from '../entities/notes/vaultWorkspace';
 import { VaultPublishLock } from '../entities/notes/vaultPublishLock';
@@ -120,12 +140,18 @@ import { isVaultWritePhaseRun, mergeVaultPublishRunSources } from './vaultPublis
 import {
   DISPLAY_MEDIA_INTENT_MAX_AGE_MS,
   evaluateCourseNavigation,
-  evaluateDisplayMediaRequest,
   evaluateLocalShellNavigation,
   evaluatePermissionRequest,
+  routeDisplayMediaRequest,
   type AutoCaptureSessionState,
+  type BackgroundCaptureIntent,
   type DisplayMediaIntent
 } from './shellSecurityPolicy';
+import {
+  BackgroundWebPrepareHost,
+  type BgCaptureIntentRegistry
+} from './bgRecorder/host';
+import { createElectronBgRecorderAdapter } from './bgRecorder/electronAdapter';
 import { VaultRelPathMigration } from '../entities/notes/vaultRelPathMigration';
 import { frontmatterCodec } from '../entities/notes/frontmatterCodec';
 import {
@@ -181,7 +207,12 @@ import {
 } from '../plugins/web-capture';
 import { createTranscriberPlugin, type TranscriberPlugin } from '../plugins/transcriber';
 import type { TranscriberPluginService } from '../plugins/transcriber';
-import { createVideoDistillPlugin } from '../plugins/video-distill';
+import {
+  PrepareQueueScheduler,
+  VideoDistillServiceImpl,
+  createVideoDistillPlugin,
+  platformKeyForSource
+} from '../plugins/video-distill';
 import { draftHashForMarkdown, generateAiDraftForTask } from '../plugins/video-distill/aiDraft';
 import {
   computeAudioFileVersion,
@@ -322,6 +353,8 @@ import {
   type StudyDeskSettings
 } from '../shared/settings';
 import {
+  buildLocalVideoSubmitInput,
+  effectiveCaptureAudio,
   mergeAutoCaptureStartInput,
   resolveLessonSwitchAutoFinalize
 } from '../shared/distillPolicy';
@@ -332,7 +365,12 @@ import {
   EMPTY_CHROME_BRIDGE,
   type WebAutoCaptureState
 } from '../shared/webOps';
-import { canonicalizeLessonUrl, isSameLessonUrl, normalizeCourseUrl } from '../shared/url';
+import {
+  canonicalizeLessonUrl,
+  isSameLessonUrl,
+  normalizeCourseUrl,
+  sanitizeOutwardUrl
+} from '../shared/url';
 import {
   detectMediaSwitch,
   isGenericPlatformTitle,
@@ -399,7 +437,7 @@ import { saveLessonNoteToVault } from './lessonNoteVault';
 import { inlineVaultRelativeImages } from './notesAssetReader';
 import { createSilentTestGuard } from './silentTestGuard';
 import { resolveVaultAssetProtocolRequest } from './vaultAssetProtocol';
-import { registerVaultWorkspaceIpc } from './vaultWorkspaceIpc';
+import { executeManageVault, registerVaultWorkspaceIpc } from './vaultWorkspaceIpc';
 import { VAULT_WORKSPACE_IPC, type VaultChangedEvent } from '../shared/vaultWorkspace';
 import type {
   VaultSystemActionsPort,
@@ -437,6 +475,7 @@ desktop.suppressActivation(app);
 const ASSET_ROOTS = resolvePackagedAssetRoot(app.getAppPath(), process.resourcesPath);
 const APP_ROOT = ASSET_ROOTS.appDir;
 const EXTRA_ROOT = ASSET_ROOTS.extraDir;
+let appBuildInfo: AppBuildInfo | null = null;
 
 function resolveBundledPath(...segments: string[]): string {
   const primary = path.join(APP_ROOT, ...segments);
@@ -462,6 +501,8 @@ function resolveWindowIcon(): string | undefined {
 const WINDOW_ICON = resolveWindowIcon();
 
 const START_PAGE = path.join(RESOURCES_DIR, 'start.html');
+const BG_RECORDER_HTML = path.join(RESOURCES_DIR, 'bg-recorder', 'recorder.html');
+const BG_RECORDER_PRELOAD = path.join(__dirname, '..', 'preload', 'bgRecorder.js');
 const HELPER_PATH = path.join(RESOURCES_DIR, 'transcribe-macos');
 const EXTENSION_DIR = resolveBundledPath('extension');
 const MCP_SCRIPT = resolveBundledPath('scripts', 'mcp.mjs');
@@ -655,6 +696,7 @@ export const PLAYBACK_PROBE = `(() => {
     playbackRate: Number(v.playbackRate) || 1,
     seeking: !!v.seeking,
     readyState: Number(v.readyState) || 0,
+    elementMuted: !!v.muted,
     media,
     visibleFraction: Number(v.__studydeskVisibleFraction) || 0
   };
@@ -674,6 +716,7 @@ interface ProbeResult {
   playbackRate?: number;
   seeking?: boolean;
   readyState?: number;
+  elementMuted?: boolean;
   media?: unknown;
   visibleFraction?: number;
 }
@@ -916,6 +959,45 @@ let routeRegistry: PluginRouteRegistry;
 let taskStore: TaskStore;
 let frameFeedback: FrameFeedbackStore;
 let studyDeskHomeService: StudyDeskHomeService | null = null;
+let prepareQueueScheduler: PrepareQueueScheduler | null = null;
+let bgWebPrepareHost: BackgroundWebPrepareHost | null = null;
+let bgRecorderAdapter: ReturnType<typeof createElectronBgRecorderAdapter> | null = null;
+let bgCaptureIntent: BackgroundCaptureIntent | null = null;
+let bgActiveTargetWebContents: WebContents | null = null;
+const bgCaptureIntentRegistry: BgCaptureIntentRegistry = {
+  setIntent(intent) {
+    bgCaptureIntent = intent;
+  },
+  getIntent() {
+    return bgCaptureIntent;
+  },
+  getActiveTargetWebContents() {
+    return bgActiveTargetWebContents;
+  },
+  setActiveTargetWebContents(wc) {
+    bgActiveTargetWebContents = wc;
+  }
+};
+
+function maybeDestroyBgRecorderIfNoVisibleWindows(): void {
+  const hasVisibleWindow =
+    Boolean(runtime && !runtime.win.isDestroyed()) ||
+    Array.from(moduleWindows).some((win) => !win.isDestroyed());
+  if (hasVisibleWindow) return;
+  if (bgWebPrepareHost?.getActivePlatformKey()) return;
+  bgRecorderAdapter?.destroyRecorderWindowIfIdle();
+}
+
+function currentForegroundWebPlatformKey(): string | null {
+  const url = (courseState.url ?? '').trim();
+  if (!/^https?:\/\//i.test(url)) return null;
+  const key = platformKeyForSource(url, 'web_video');
+  return key && key !== 'local' ? key : null;
+}
+
+function syncForegroundPlatformToPrepareQueue(): void {
+  prepareQueueScheduler?.notifyForegroundPlatform(currentForegroundWebPlatformKey());
+}
 let annotationStore: AnnotationStore;
 let kbStore: KbStore | null = null;
 let windowManager: WindowManager | null = null;
@@ -965,6 +1047,8 @@ let outputMuted =
   process.env.STUDYDESK_E2E_SILENT === '1' && process.env.STUDYDESK_E2E_ALLOW_AUDIO !== '1';
 let lastCanonicalCourseUrl = '';
 let activeMediaState: MediaIdentity | null = null;
+let lastBroadcastQuarantined = false;
+const sharedUserSeekTracker = createSharedUserSeekTracker();
 let pendingMediaSwitchObservation: {
   media: MediaIdentity;
   firstSeenAt: number;
@@ -989,6 +1073,7 @@ let distillAudioPausedTaskId: string | null = null;
 let distillAudioDrainTaskId: string | null = null;
 let isQuitting = false;
 let pollTimer: NodeJS.Timeout | null = null;
+let foregroundDistillController: ForegroundDistillController | null = null;
 
 const selection: {
   active: boolean;
@@ -1120,6 +1205,8 @@ export const WINDOW_CLOSE_TAIL_FLUSH_TIMEOUT_MS = 4500;
 /** P1-02: a newer start request invalidates every older open→probe→start chain. */
 let startWebDistillRequestSeq = 0;
 let activeStartRequest: { seq: number; resumeTaskId: string | null } | null = null;
+/** Tracks the canonical URL of an intentional MCP foreground navigation so its own lesson-change event does not self-invalidate the launch sequence. */
+let foregroundExpectedNavCanonical: string | null = null;
 /** P0-1: true while the close/quit tail flush or shutdown owns the session. */
 let distillTailFlushInProgress = false;
 
@@ -4407,6 +4494,11 @@ async function probePlaybackNow(timeoutMs = 1200): Promise<PlaybackState | null>
   if (wc.isDestroyed()) return null;
   const url = wc.getURL();
   if (!url || url.startsWith('file:')) return null;
+  const probeBefore = {
+    wc,
+    url,
+    navigationGeneration: courseViewGeneration
+  };
   try {
     const probe = (await withTimeout(
       wc.executeJavaScript(PLAYBACK_PROBE, false),
@@ -4414,6 +4506,26 @@ async function probePlaybackNow(timeoutMs = 1200): Promise<PlaybackState | null>
       '播放状态'
     )) as ProbeResult | null;
     if (!probe || typeof probe !== 'object') return null;
+    // Astra Final P2-2: discard probe results if WebContents, URL, or navigation
+    // generation changed while executeJavaScript was in flight.
+    const wcAfter = runtime && !runtime.courseView.webContents.isDestroyed()
+      ? runtime.courseView.webContents
+      : null;
+    let urlAfter: string | null = null;
+    try {
+      urlAfter = wcAfter?.getURL() || null;
+    } catch {
+      urlAfter = null;
+    }
+    if (
+      !isPlaybackProbeFresh(probeBefore, {
+        wc: wcAfter,
+        url: urlAfter,
+        navigationGeneration: courseViewGeneration
+      })
+    ) {
+      return null;
+    }
     if (probe.inputStateKnown === true) {
       courseInputState = {
         editable: probe.editable === true,
@@ -4449,11 +4561,12 @@ async function probePlaybackNow(timeoutMs = 1200): Promise<PlaybackState | null>
       playbackRate: Number(probe.playbackRate) || 1,
       seeking: Boolean(probe.seeking),
       readyState: Number(probe.readyState) || 0,
+      elementMuted: probe.elementMuted === true,
       media,
       ...(media
         ? {
             mediaKey: media.mediaKey,
-            mediaTitle: media.title,
+            mediaTitle: verifiedMediaTitleOf(media),
             mediaAuthor: media.author,
             singleVideoUrl: media.singleVideoUrl,
             videoId: media.videoId,
@@ -4475,8 +4588,13 @@ async function readPlaybackNow(timeoutMs = 1200): Promise<PlaybackState> {
   return (await probePlaybackNow(timeoutMs)) ?? playbackState;
 }
 
+function verifiedMediaTitleOf(media: MediaIdentity | null | undefined): string | null {
+  if (!media || media.titleVerified === false || media.identityConflict === true) return null;
+  return normalizeMediaTitle(media.title);
+}
+
 function updateCourseTitleFromMedia(media: MediaIdentity | null | undefined): void {
-  const title = normalizeMediaTitle(media?.title);
+  const title = verifiedMediaTitleOf(media);
   if (!title || !courseState.url) return;
   if (courseState.title === title) return;
   courseState = { ...courseState, title };
@@ -4490,11 +4608,14 @@ function bindActiveSessionMedia(media: MediaIdentity): void {
       mediaKey: media.mediaKey,
       videoId: media.videoId,
       src: media.src,
-      title: media.title,
+      title: verifiedMediaTitleOf(media),
       author: media.author,
       singleVideoUrl: media.singleVideoUrl,
       durationSeconds: media.durationSeconds,
-      pageUrl: media.pageUrl
+      pageUrl: media.pageUrl,
+      ...(media.titleVerified !== undefined ? { titleVerified: media.titleVerified } : {}),
+      ...(media.titleOwnerId ? { titleOwnerId: media.titleOwnerId } : {}),
+      ...(media.identityConflict !== undefined ? { identityConflict: media.identityConflict } : {})
     });
   } catch (error) {
     appendLog('video-distill-bind-media-error', {
@@ -4560,6 +4681,99 @@ async function observeMediaProbe(
     return;
   }
 
+  const isSeekingNow = playback.found && playback.seeking === true;
+  if (isSeekingNow) {
+    sharedUserSeekTracker.markSeeking(
+      Number.isFinite(playback.currentTime) ? playback.currentTime : null
+    );
+  }
+  const sharedSeekIntent =
+    playback.found && !isSeekingNow
+      ? sharedUserSeekTracker.intentFor('poll')
+      : { kind: 'none' as const };
+  const isUserSeekSettle = playback.found && !isSeekingNow && sharedSeekIntent.kind === 'user_seek';
+  // Shared boundary rule: classify the OLD session boundary BEFORE updating
+  // course titles or binding the new media identity.
+  const boundary = classifyBoundary(
+    {
+      mediaKey: previous.mediaKey,
+      videoId: previous.videoId,
+      canonicalUrl: previous.pageUrl || pageUrl,
+      mediaSrc: previous.src,
+      durationSeconds: previous.durationSeconds,
+      lastAnchorSeconds: previous.anchorSeconds,
+      maxObservedAnchor: previous.anchorSeconds,
+      sawPlayingOrProgress: previous.paused !== true || (previous.anchorSeconds ?? 0) > 0
+    },
+    {
+      found: true,
+      currentTime: Number.isFinite(playback.currentTime) ? playback.currentTime : 0,
+      durationSeconds: playback.duration,
+      paused: playback.paused === true,
+      ended: playback.ended === true,
+      seeking: isSeekingNow,
+      playbackRate: playback.playbackRate,
+      mediaKey: media.mediaKey,
+      videoId: media.videoId,
+      canonicalUrl: media.pageUrl || pageUrl,
+      mediaSrc: media.src,
+      identityConflict: media.identityConflict === true
+    },
+    isUserSeekSettle
+      ? {
+          kind: 'user_seek',
+          seq: sharedSeekIntent.seq,
+          targetSeconds: Number.isFinite(playback.currentTime) ? playback.currentTime : 0
+        }
+      : { kind: 'none' }
+  );
+  if (isUserSeekSettle) {
+    sharedUserSeekTracker.consume('poll', sharedSeekIntent.seq);
+  }
+  if (boundary.boundary && (boundary.kind === 'pending' || media.identityConflict === true)) {
+    // P1-02: quarantine identity-conflicting or ambiguous src/duration-jump probes BEFORE
+    // touching titles, activeMediaState, or forwarding audio/frame writes, and broadcast
+    // immediately so the renderer cuts its audio buffer right away.
+    bindActiveSessionMedia({
+      ...previous,
+      title: null,
+      identityConflict: true,
+      titleVerified: false
+    });
+    if (!lastBroadcastQuarantined) {
+      lastBroadcastQuarantined = true;
+      broadcastState();
+    }
+    return;
+  }
+  if (lastBroadcastQuarantined && media.identityConflict !== true) {
+    lastBroadcastQuarantined = false;
+    broadcastState();
+  }
+  if (boundary.boundary && boundary.kind === 'confirmed' && (boundary.reason === 'ended' || boundary.reason === 'near_eof' || boundary.reason === 'tail_rewind')) {
+    foregroundDistillController?.observePlayback(playback);
+    if (boundary.reason === 'tail_rewind') {
+      // Do not inherit the old video's title or bind the rewound playback as a metadata update.
+      if (!mediaSwitchInFlight) {
+        mediaSwitchInFlight = true;
+        try {
+          await handleCanonicalLessonChange(media.pageUrl || pageUrl, {
+            forceMediaSwitch: true,
+            mediaKey: media.mediaKey,
+            mediaTitle: verifiedMediaTitleOf(media),
+            mediaAuthor: media.author,
+            singleVideoUrl: media.singleVideoUrl,
+            previousMediaKey: previous.mediaKey,
+            previousMedia: previous
+          });
+        } finally {
+          mediaSwitchInFlight = false;
+        }
+      }
+    }
+    return;
+  }
+
   const decision = detectMediaSwitch(previous, media);
   if (!decision.switch) {
     const keepPreviousKey =
@@ -4578,18 +4792,21 @@ async function observeMediaProbe(
         playback.media.stable = previous.stable;
       }
     }
+    const nextVerifiedTitle = verifiedMediaTitleOf(media);
+    const prevVerifiedTitle = verifiedMediaTitleOf(previous);
     activeMediaState = {
       ...previous,
       ...media,
       mediaKey: logicalMediaKey,
       stable: keepPreviousKey ? previous.stable : media.stable,
-      title: media.title ?? previous.title,
+      title: nextVerifiedTitle ?? (media.identityConflict === true ? null : prevVerifiedTitle),
+      titleOwnerId: media.titleOwnerId,
       author: media.author ?? previous.author,
       singleVideoUrl: media.singleVideoUrl ?? previous.singleVideoUrl,
       videoId: media.videoId ?? previous.videoId
     };
     pendingMediaSwitchObservation = null;
-    if (media.title && media.title !== previous.title) {
+    if (nextVerifiedTitle && nextVerifiedTitle !== prevVerifiedTitle) {
       updateCourseTitleFromMedia(media);
       broadcastState();
     }
@@ -4629,7 +4846,7 @@ async function observeMediaProbe(
     await handleCanonicalLessonChange(media.pageUrl || pageUrl, {
       forceMediaSwitch: true,
       mediaKey: media.mediaKey,
-      mediaTitle: media.title,
+      mediaTitle: verifiedMediaTitleOf(media),
       mediaAuthor: media.author,
       singleVideoUrl: media.singleVideoUrl,
       previousMediaKey: previous.mediaKey,
@@ -4653,6 +4870,19 @@ async function pollOnce(): Promise<void> {
   try {
     nextPlayback = await readPlaybackNow(900);
     playbackState = nextPlayback;
+    // Advance navigation generation BEFORE the controller observes a page/lesson
+    // URL change so stale auto-finalizers never treat manual navigation as auto-next.
+    const nextObservedUrl = (nextPlayback.media?.pageUrl ?? '').trim();
+    if (
+      lastCanonicalCourseUrl &&
+      nextObservedUrl &&
+      !isSameLessonUrl(nextObservedUrl, lastCanonicalCourseUrl)
+    ) {
+      startWebDistillRequestSeq += 1;
+    }
+    // Boundary rule: let the foreground controller evaluate end/auto-next for
+    // the OLD session FIRST before observeMediaProbe can mutate title/media state.
+    foregroundDistillController?.observePlayback(nextPlayback);
     await observeMediaProbe(playbackState.media, playbackState, 'poll');
   } finally {
     pollInFlight = false;
@@ -4702,6 +4932,7 @@ async function seekTo(seconds: number): Promise<boolean> {
     try { v.currentTime = ${safe}; return true; } catch (err) { return false; }
   })()`;
   try {
+    sharedUserSeekTracker.markSeeking(safe);
     const ok = await withTimeout(wc.executeJavaScript(script, true), 1500, '跳转锚点');
     void pollOnce();
     return ok === true;
@@ -5266,10 +5497,10 @@ function syncCourseMeta(overrides: Partial<CourseState> = {}): void {
   const url = wc.getURL();
   const isStartPage = url.startsWith('file:');
   const mediaTitle =
-    activeMediaState?.title &&
+    activeMediaState &&
     activeMediaState.pageUrl &&
     isSameLessonUrl(activeMediaState.pageUrl, url)
-      ? normalizeMediaTitle(activeMediaState.title)
+      ? verifiedMediaTitleOf(activeMediaState)
       : null;
   courseState = {
     ...courseState,
@@ -5277,17 +5508,23 @@ function syncCourseMeta(overrides: Partial<CourseState> = {}): void {
     title: isStartPage ? '' : mediaTitle || cleanTitle(wc.getTitle()),
     ...overrides
   };
+  syncForegroundPlatformToPrepareQueue();
   broadcastState();
 }
 
-async function navigateCourse(rawUrl: string): Promise<{ ok: boolean; error?: string }> {
+async function navigateCourse(
+  rawUrl: string,
+  options: { timeoutMs?: number } = {}
+): Promise<{ ok: boolean; error?: string }> {
   if (!runtime) return { ok: false, error: '窗口尚未就绪' };
   const normalized = normalizeCourseUrl(rawUrl);
   if (!normalized) return { ok: false, error: '请输入有效的 http(s) 媒体页地址' };
+  const timeoutMs = Math.max(1, Math.min(45_000, Math.trunc(options.timeoutMs ?? 45_000)));
   courseState = { ...courseState, loading: true, failed: null, url: normalized };
+  syncForegroundPlatformToPrepareQueue();
   broadcastState();
   try {
-    await withTimeout(runtime.courseView.webContents.loadURL(normalized), 45_000, '打开媒体页');
+    await withTimeout(runtime.courseView.webContents.loadURL(normalized), timeoutMs, '打开媒体页');
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     courseState = { ...courseState, loading: false };
@@ -5317,9 +5554,19 @@ async function handleCanonicalLessonChange(
   if (!canonical) return;
   const sameUrl = canonical === lastCanonicalCourseUrl;
   if (sameUrl && options.forceMediaSwitch !== true) return;
-  // P1-02: navigating to another lesson invalidates any in-flight start chain
-  // that was prepared against the previous page.
-  if (!sameUrl) startWebDistillRequestSeq += 1;
+  // P1-02: navigating to another lesson OR switching media on the same URL
+  // invalidates any in-flight start chain prepared against the previous page/media
+  // (except the intentional target navigation driven by the foreground MCP controller).
+  if (!sameUrl || options.forceMediaSwitch === true) {
+    const isExpectedStartNav =
+      !sameUrl &&
+      options.forceMediaSwitch !== true &&
+      Boolean(foregroundExpectedNavCanonical) &&
+      canonical === foregroundExpectedNavCanonical;
+    if (!isExpectedStartNav) {
+      startWebDistillRequestSeq += 1;
+    }
+  }
   const previous = lastCanonicalCourseUrl;
   lastCanonicalCourseUrl = canonical;
   const realMediaTitle = normalizeMediaTitle(options.mediaTitle);
@@ -5350,27 +5597,38 @@ async function handleCanonicalLessonChange(
       currentCardId = null;
     }
   }
-  if (realMediaTitle) {
-    courseState = { ...courseState, title: realMediaTitle };
-  } else if (options.forceMediaSwitch === true) {
-    let fallbackTitle = '';
-    try {
-      fallbackTitle = cleanTitle(runtime?.courseView.webContents.getTitle() ?? '');
-    } catch {
-      fallbackTitle = '';
+  const applyLessonTitleUpdate = (): void => {
+    if (realMediaTitle) {
+      courseState = { ...courseState, title: realMediaTitle };
+    } else if (options.forceMediaSwitch === true) {
+      let fallbackTitle = '';
+      try {
+        fallbackTitle = cleanTitle(runtime?.courseView.webContents.getTitle() ?? '');
+      } catch {
+        fallbackTitle = '';
+      }
+      courseState = { ...courseState, title: fallbackTitle };
     }
-    courseState = { ...courseState, title: fallbackTitle };
-  }
-  broadcastCards();
-  broadcastState();
+  };
   const service = videoDistill?.service;
+  let preloadedAutoState: ReturnType<VideoDistillServiceApi['getAutoCaptureState']> | null = null;
   if (previous && service) {
-    let state: ReturnType<VideoDistillServiceApi['getAutoCaptureState']> | null = null;
     try {
-      state = service.getAutoCaptureState();
+      preloadedAutoState = service.getAutoCaptureState();
     } catch {
-      state = null;
+      preloadedAutoState = null;
     }
+  }
+  const shouldSealOrSuspendBeforeTitleUpdate = Boolean(
+    previous && service && preloadedAutoState?.active && preloadedAutoState.taskId
+  );
+  if (!shouldSealOrSuspendBeforeTitleUpdate) {
+    applyLessonTitleUpdate();
+    broadcastCards();
+    broadcastState();
+  }
+  if (previous && service) {
+    const state = preloadedAutoState;
     if (state?.active && state.taskId) {
       const newMediaKey = options.mediaKey?.trim() || null;
       const task = taskStore?.getTask(state.taskId) ?? null;
@@ -5395,6 +5653,9 @@ async function handleCanonicalLessonChange(
         }
       }
       const isReturnToBoundMedia = options.forceMediaSwitch === true && !mediaMismatch;
+      if (isReturnToBoundMedia) {
+        applyLessonTitleUpdate();
+      }
       if (
         !isReturnToBoundMedia &&
         resolveLessonSwitchAutoFinalize(
@@ -5403,31 +5664,44 @@ async function handleCanonicalLessonChange(
         ) &&
         typeof service.finalizeIfLessonSwitched === 'function'
       ) {
+        // Snapshot the departing session's identity and nav generation BEFORE any await
+        // so a delayed callback can never seal a later session C.
+        const expectedTaskId = state.taskId;
+        const expectedCaptureSessionId = autoCaptureSessionIdOf(state);
+        const expectedNavSeq = startWebDistillRequestSeq;
+        if (
+          foregroundDistillController?.isFinalizingSession?.(
+            expectedTaskId,
+            expectedCaptureSessionId
+          )
+        ) {
+          return;
+        }
         // Round 1 P0-2: flush the renderer ring buffer and wait for the tail
         // chunk to persist before sealing the previous lesson.
-        distillAudioDrainTaskId = state.taskId;
+        distillAudioDrainTaskId = expectedTaskId;
         try {
           // R2: only a confirmed renderer ACK counts as flushed; a 600ms
           // timeout is logged explicitly and never reported as success.
           const flushOutcome = isMediaSwitch
-            ? await requestRendererAudioFlush(state.taskId, 'media_switch', {
-                captureSessionId: autoCaptureSessionIdOf(state),
+            ? await requestRendererAudioFlush(expectedTaskId, 'media_switch', {
+                captureSessionId: expectedCaptureSessionId,
                 mediaKey: priorMediaKey ?? undefined,
                 trimTailMs: 750
               })
-            : await requestRendererAudioFlush(state.taskId, 'lesson_switch', {
-                captureSessionId: autoCaptureSessionIdOf(state),
+            : await requestRendererAudioFlush(expectedTaskId, 'lesson_switch', {
+                captureSessionId: expectedCaptureSessionId,
                 mediaKey: priorMediaKey ?? undefined
               });
           const drain = await waitForDistillSessionDrain(
             service,
-            state.taskId,
+            expectedTaskId,
             LESSON_DRAIN_TIMEOUT_MS
           );
           if (!flushOutcome.ok || !drain.drained) {
             // P1-2: an incomplete tail must be surfaced, never silently treated as complete.
             appendLog('distill-lesson-switch-tail-incomplete', {
-              taskId: state.taskId,
+              taskId: expectedTaskId,
               flushTimedOut: !flushOutcome.ok,
               drained: drain.drained,
               timedOut: drain.timedOut,
@@ -5435,8 +5709,29 @@ async function handleCanonicalLessonChange(
             });
             toast('info', DISTILL_TAIL_CONFIRM_TIMEOUT_TEXT);
           }
+          if (startWebDistillRequestSeq !== expectedNavSeq) {
+            appendLog('distill-lesson-switch-finalize-stale-nav', {
+              expectedTaskId,
+              expectedCaptureSessionId,
+              expectedNavSeq,
+              currentNavSeq: startWebDistillRequestSeq
+            });
+            return;
+          }
           try {
-            const result = await service.finalizeIfLessonSwitched(rawUrl, newMediaKey);
+            const result = await (
+              service.finalizeIfLessonSwitched as (
+                newUrl: string,
+                newMediaKey?: string | null,
+                expected?: {
+                  expectedTaskId?: string | null;
+                  expectedCaptureSessionId?: string | null;
+                }
+              ) => Promise<{ stopped: boolean; taskId: string | null; title: string | null }>
+            )(rawUrl, newMediaKey, {
+              expectedTaskId,
+              expectedCaptureSessionId
+            });
             if (result.stopped) {
               distillFramesPausedForLesson = false;
               distillAudioPausedTaskId = null;
@@ -5455,6 +5750,7 @@ async function handleCanonicalLessonChange(
         } finally {
           if (distillAudioDrainTaskId === state.taskId) distillAudioDrainTaskId = null;
         }
+        applyLessonTitleUpdate();
       } else if (
         !resolveLessonSwitchAutoFinalize(
           state.autoFinalizeOnLessonSwitch,
@@ -5526,6 +5822,9 @@ async function handleCanonicalLessonChange(
             }
           }
         }
+        applyLessonTitleUpdate();
+      } else if (!isReturnToBoundMedia) {
+        applyLessonTitleUpdate();
       }
     } else {
       distillFramesPausedForLesson = false;
@@ -5537,7 +5836,8 @@ async function handleCanonicalLessonChange(
 }
 
 function installPermissionHandlers(ses: Session, label: string): void {
-  const sessionKind: 'course' | 'default' = label === 'course' ? 'course' : 'default';
+  const sessionKind: 'course' | 'default' | 'bg-recorder' =
+    label === 'course' ? 'course' : label === 'bg-recorder' ? 'bg-recorder' : 'default';
   const workbenchEntryFile = path.join(RENDERER_DIR, 'index.html');
   const selectorEntryFile = path.join(RENDERER_DIR, 'selector.html');
   ses.setPermissionRequestHandler((wc, permission, callback, details) => {
@@ -5558,6 +5858,7 @@ function installPermissionHandlers(ses: Session, label: string): void {
       isMainFrame: details?.isMainFrame !== false,
       workbenchEntryFile,
       selectorEntryFile,
+      bgRecorderEntryFile: BG_RECORDER_HTML,
       allowedModules: DETACHABLE_MODULE_IDS
     });
     appendLog('permission-request', {
@@ -5586,6 +5887,7 @@ function installPermissionHandlers(ses: Session, label: string): void {
       isMainFrame: details?.isMainFrame !== false,
       workbenchEntryFile,
       selectorEntryFile,
+      bgRecorderEntryFile: BG_RECORDER_HTML,
       allowedModules: DETACHABLE_MODULE_IDS
     });
   });
@@ -5610,6 +5912,15 @@ function installDisplayMediaHandler(ses: Session, label: string): void {
         requester &&
         !requesterDestroyed &&
         requester === runtime.win.webContents &&
+        requesterIsMainFrame
+      );
+      const recorderWc = bgRecorderAdapter?.getRecorderWebContents() ?? null;
+      const trustedBgRecorder = Boolean(
+        recorderWc &&
+        !recorderWc.isDestroyed() &&
+        requester &&
+        !requesterDestroyed &&
+        requester === recorderWc &&
         requesterIsMainFrame
       );
       let intent: DisplayMediaIntent = {
@@ -5665,8 +5976,25 @@ function installDisplayMediaHandler(ses: Session, label: string): void {
         captureSessionId: intent.captureSessionId ?? null,
         captureAudio: intent.captureAudio
       };
-      const decision = evaluateDisplayMediaRequest(
-        {
+      const bgTarget = bgActiveTargetWebContents;
+      let bgTargetFrame: Electron.WebFrameMain | null = null;
+      let bgTargetDestroyed = true;
+      let bgTargetFrameDestroyed = true;
+      let bgTargetId: number | null = null;
+      try {
+        if (bgTarget && !bgTarget.isDestroyed()) {
+          bgTargetDestroyed = false;
+          bgTargetId = bgTarget.id;
+          bgTargetFrame = bgTarget.mainFrame ?? null;
+          bgTargetFrameDestroyed = !bgTargetFrame || bgTargetFrame.isDestroyed();
+        }
+      } catch {
+        bgTargetDestroyed = true;
+        bgTargetFrameDestroyed = true;
+        bgTargetId = null;
+      }
+      const routed = routeDisplayMediaRequest({
+        foregroundRequest: {
           audioRequested: request.audioRequested === true,
           videoRequested: request.videoRequested === true,
           requestingWebContentsDestroyed: requesterDestroyed,
@@ -5674,39 +6002,78 @@ function installDisplayMediaHandler(ses: Session, label: string): void {
           isTrustedWorkbenchMainFrame: trustedWorkbench,
           documentGeneration: workspaceDocumentGeneration
         },
-        reported,
-        autoSession,
-        {
+        foregroundIntent: reported,
+        foregroundAutoSession: autoSession,
+        foregroundSource: {
           courseWebContentsMatches: Boolean(
             courseView && runtime && courseView.webContents === runtime.courseView.webContents
           ),
           courseViewDestroyed: !courseAlive,
           mainFrameDestroyed: frameDestroyed,
           courseMediaAlive: courseAlive
-        }
-      );
-      if (!decision.allow || !mainFrame) {
+        },
+        foregroundEnableLocalEcho: !outputMuted,
+        backgroundRequest: {
+          audioRequested: request.audioRequested === true,
+          videoRequested: request.videoRequested === true,
+          requestingWebContentsDestroyed: requesterDestroyed,
+          requestingWebContentsId: requester?.id ?? null,
+          isTrustedBgRecorderMainFrame: trustedBgRecorder,
+          activeTargetWebContentsId: bgTargetId,
+          targetDocumentGeneration:
+            bgRecorderAdapter?.getActiveTargetDocumentGeneration() ?? undefined,
+          targetDestroyed: bgTargetDestroyed,
+          targetMainFrameDestroyed: bgTargetFrameDestroyed
+        },
+        backgroundIntent: bgCaptureIntent
+      });
+      if (!routed.allow) {
         appendLog('display-media-denied', {
           session: label,
-          reason: decision.allow ? 'no-main-frame' : decision.reason,
+          route: routed.route,
+          reason: routed.reason,
           trustedWorkbench,
+          trustedBgRecorder,
           intentMode: reported?.mode ?? null
         });
+        callback(null);
+        return;
+      }
+      if (routed.route === 'background') {
+        if (!bgTargetFrame) {
+          callback(null);
+          return;
+        }
+        const call: DisplayMediaCall = {
+          at: new Date().toISOString(),
+          session: label,
+          enableLocalEcho: false,
+          audioRequested: Boolean(request.audioRequested),
+          videoRequested: Boolean(request.videoRequested),
+          taskId: bgCaptureIntent?.taskId ?? null,
+          captureSessionId: bgCaptureIntent?.captureSessionId ?? null
+        };
+        displayMediaCalls.push(call);
+        appendLog('display-media-request', { ...call, route: 'background' });
+        callback({ video: bgTargetFrame, audio: bgTargetFrame, enableLocalEcho: false });
+        return;
+      }
+      if (!mainFrame) {
         callback(null);
         return;
       }
       const call: DisplayMediaCall = {
         at: new Date().toISOString(),
         session: label,
-        enableLocalEcho: !outputMuted,
+        enableLocalEcho: routed.enableLocalEcho,
         audioRequested: Boolean(request.audioRequested),
         videoRequested: Boolean(request.videoRequested),
         taskId: reported?.taskId ?? null,
         captureSessionId: reported?.captureSessionId ?? null
       };
       displayMediaCalls.push(call);
-      appendLog('display-media-request', call);
-      callback({ video: mainFrame, audio: mainFrame, enableLocalEcho: !outputMuted });
+      appendLog('display-media-request', { ...call, route: 'foreground' });
+      callback({ video: mainFrame, audio: mainFrame, enableLocalEcho: routed.enableLocalEcho });
     },
     { useSystemPicker: false }
   );
@@ -7941,6 +8308,7 @@ function buildNotesApi(): ReceiverNotesApi {
     exportRoot: path.join(userDataDir, 'exports'),
     apiBase: () => receiver?.url ?? 'http://127.0.0.1:47821',
     getTask: (id) => taskStore.getTask(id),
+    getTaskAudioChunks: (id) => taskStore.listAudioChunks(id),
     onNoteWritten: scheduleNotesRefresh,
     onDistillNotePublished: (task, relPath) => {
       try {
@@ -9643,7 +10011,10 @@ export async function flushActiveDistillTailForClose(
     if (typeof pause === 'function') {
       pause.call(deps.service, { tailConfirmed: !timedOut });
     } else {
-      await deps.service.stopWebDistill();
+      await deps.service.stopWebDistill({
+      expectedTaskId: taskId,
+      ...(captureSessionId ? { expectedCaptureSessionId: captureSessionId } : {})
+    });
     }
   } catch (error) {
     log('distill-close-pause-error', {
@@ -9682,7 +10053,10 @@ function safeAutoCaptureState(service: VideoDistillSourceService): {
       captureAudio?: boolean;
       captureSessionId?: string;
     };
-  } catch {
+  } catch (error) {
+    appendLog('auto-capture-state-unavailable', {
+      message: error instanceof Error ? error.message : String(error)
+    });
     return { active: false, taskId: null };
   }
 }
@@ -9697,16 +10071,20 @@ async function stopActiveDistillForReplacement(
   const state = safeAutoCaptureState(service);
   if (!state.active || !state.taskId) return;
   const taskId = state.taskId;
+  const expectedCaptureSessionId = autoCaptureSessionIdOf(state);
   if (state.captureAudio !== false) {
     const flush = await requestRendererAudioFlush(taskId, 'stop', {
-      captureSessionId: autoCaptureSessionIdOf(state),
+      captureSessionId: expectedCaptureSessionId,
       timeoutMs: RENDERER_AUDIO_FLUSH_TIMEOUT_MS
     });
     await waitForDistillSessionDrain(service, taskId, LESSON_DRAIN_TIMEOUT_MS);
     if (!flush.ok) toast('info', DISTILL_TAIL_CONFIRM_TIMEOUT_TEXT);
   }
   try {
-    await service.stopWebDistill();
+    await service.stopWebDistill({
+      expectedTaskId: taskId,
+      ...(expectedCaptureSessionId ? { expectedCaptureSessionId } : {})
+    });
   } catch (error) {
     appendLog('distill-replace-stop-error', {
       taskId,
@@ -9818,6 +10196,7 @@ function createModuleBrowserWindow(moduleId: ModuleId): BrowserWindow {
     moduleRoleByWebContentsId.delete(moduleWebContentsId);
     moduleWindows.delete(moduleWindow);
     vaultModuleWindows.delete(moduleWindow);
+    maybeDestroyBgRecorderIfNoVisibleWindows();
   });
   moduleWindow.webContents.once('destroyed', () => {
     moduleRoleByWebContentsId.delete(moduleWebContentsId);
@@ -10162,7 +10541,11 @@ function createWindow(): void {
       } catch { /* The host window may already have destroyed its views. */ }
     }
     if (windowManager === localWindowManager) windowManager = null;
-    if (isCurrentWindow) runtime = null;
+    if (isCurrentWindow) {
+      runtime = null;
+      prepareQueueScheduler?.notifyForegroundPlatform(null);
+    }
+    maybeDestroyBgRecorderIfNoVisibleWindows();
   });
   win.once('ready-to-show', () => {
     if (!SILENT_E2E) win.show();
@@ -10275,6 +10658,7 @@ export function toDistillAudioChunkPayload(
     typeof record.mediaKey === 'string' && record.mediaKey.trim()
       ? record.mediaKey.trim()
       : undefined;
+  const quarantineEpochValue = optionalFiniteNumber(record.quarantineEpoch);
   return {
     taskId,
     wav,
@@ -10289,6 +10673,7 @@ export function toDistillAudioChunkPayload(
     ...(chunkSeqValue !== undefined ? { chunkSeq: Math.trunc(chunkSeqValue) } : {}),
     ...(courseUrl !== undefined ? { courseUrl } : {}),
     ...(mediaKey !== undefined ? { mediaKey } : {}),
+    ...(quarantineEpochValue !== undefined ? { quarantineEpoch: quarantineEpochValue } : {}),
     ...(captureSessionId !== undefined ? { captureSessionId } : {}),
     ...(flushRequestId !== undefined ? { flushRequestId } : {})
   };
@@ -11949,6 +12334,13 @@ function wireIpc(): void {
       const service = videoDistill?.service;
       if (!service) return { ok: false, error: 'video-distill 插件尚未就绪' };
       const rawInput = (input && typeof input === 'object' ? input : {}) as StartWebDistillInput;
+      if (typeof rawInput.url === 'string' && isDouyinShortUrl(rawInput.url)) {
+        const resolvedShort = await resolveDouyinShortUrl(rawInput.url);
+        if (!resolvedShort.ok) {
+          return { ok: false, error: resolvedShort.error };
+        }
+        rawInput.url = resolvedShort.canonicalUrl;
+      }
       // P1-02: stamp each request BEFORE any probe await. A superseded request
       // may never observe a later page and start/target a task for its own ID.
       const incomingResumeId =
@@ -12003,8 +12395,10 @@ function wireIpc(): void {
             }
           }
           const latestMediaTitle =
-            normalizeMediaTitle(latestMedia?.title) ??
-            normalizeMediaTitle(latestPlayback?.mediaTitle);
+            verifiedMediaTitleOf(latestMedia) ??
+            (latestMedia?.titleVerified === false || latestMedia?.identityConflict === true
+              ? null
+              : normalizeMediaTitle(latestPlayback?.mediaTitle));
           const rawTitle = mergedInput.title?.trim() ?? '';
           const resolvedTitle =
             rawTitle && !isGenericPlatformTitle(rawTitle) ? rawTitle : latestMediaTitle || rawTitle;
@@ -12102,6 +12496,13 @@ function wireIpc(): void {
                   allowViewportFallback || captureOptions?.allowViewportFallback === true
               })
           );
+          if (result.ok && result.task && rawInput.mode === 'auto_capture') {
+            foregroundDistillController?.registerExternalSession(result.task.id, {
+              autoFinalizeOnEnded: true,
+              autoRunOfflineAsr: result.task.asrMode === 'offline',
+              startSeq: requestSeq
+            });
+          }
           broadcastState();
           return result;
         } catch (error) {
@@ -12227,13 +12628,17 @@ function wireIpc(): void {
       const flight = (async (): Promise<{ ok: boolean; stoppedTaskId: string | null }> => {
         try {
           const state = service.getAutoCaptureState();
+          const expectedTaskId = state.active && state.taskId ? state.taskId : undefined;
+          const expectedCaptureSessionId = expectedTaskId
+            ? autoCaptureSessionIdOf(state)
+            : undefined;
           if (state.active && state.taskId) {
             if (state.captureAudio !== false) {
               // Round 1 P0-2: let the renderer flush its ring buffer and wait
               // (bounded) for the tail chunk to be persisted before sealing.
               // R2: confirmed ACK vs 600ms timeout are distinct outcomes.
               const flushOutcome = await requestRendererAudioFlush(state.taskId, 'stop', {
-                captureSessionId: autoCaptureSessionIdOf(state)
+                captureSessionId: expectedCaptureSessionId
               });
               const drain = await waitForDistillSessionDrain(
                 service,
@@ -12253,7 +12658,15 @@ function wireIpc(): void {
               }
             }
           }
-          const result = await service.stopWebDistill();
+          const result = await service.stopWebDistill(
+            expectedTaskId
+              ? {
+                  expectedTaskId,
+                  ...(expectedCaptureSessionId ? { expectedCaptureSessionId } : {})
+                }
+              : undefined
+          );
+          foregroundDistillController?.clearIfTask(result.stoppedTaskId, expectedCaptureSessionId);
           distillFramesPausedForLesson = false;
           distillAudioPausedTaskId = null;
           broadcastState();
@@ -12574,6 +12987,73 @@ function wireIpc(): void {
       }
     }
   );
+  trustedIpc.handle(IPC.PrepareQueueList, (event) => {
+    if (!isTrustedWorkbenchFrameSender(event)) return [];
+    try {
+      return prepareQueueScheduler?.listBatches() ?? [];
+    } catch {
+      return [];
+    }
+  });
+  trustedIpc.handle(IPC.PrepareQueueEnqueue, (event, raw: unknown) => {
+    if (!isTrustedWorkbenchFrameSender(event)) return { ok: false, error: '不可信的请求来源' };
+    if (isQuitting) return { ok: false, error: '应用正在退出，暂不接受新备料批次' };
+    if (!prepareQueueScheduler) return { ok: false, error: '批量备料队列尚未就绪' };
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { ok: false, error: '无效的批量备料请求' };
+    }
+    const record = raw as Record<string, unknown>;
+    if (record.source !== 'desk' && record.source !== 'tasks') {
+      return { ok: false, error: '无效的备料来源' };
+    }
+    const itemIds = normalizeTaskIdList(record.itemIds);
+    if (!itemIds || itemIds.length === 0) {
+      return { ok: false, error: '请选择至少 1 项待备料内容' };
+    }
+    const title = typeof record.title === 'string' ? record.title : undefined;
+    try {
+      return prepareQueueScheduler.enqueue({ source: record.source, itemIds, ...(title ? { title } : {}) });
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+  trustedIpc.handle(IPC.PrepareQueuePause, (event, rawBatchId: unknown) => {
+    if (!isTrustedWorkbenchFrameSender(event)) return { ok: false, error: '不可信的请求来源' };
+    if (!prepareQueueScheduler) return { ok: false, error: '批量备料队列尚未就绪' };
+    const batchId = typeof rawBatchId === 'string' ? rawBatchId.trim() : '';
+    if (!batchId) return { ok: false, error: '缺少批次 ID' };
+    return prepareQueueScheduler.pause(batchId);
+  });
+  trustedIpc.handle(IPC.PrepareQueueResume, (event, rawBatchId: unknown) => {
+    if (!isTrustedWorkbenchFrameSender(event)) return { ok: false, error: '不可信的请求来源' };
+    if (isQuitting) return { ok: false, error: '应用正在退出，暂不恢复备料批次' };
+    if (!prepareQueueScheduler) return { ok: false, error: '批量备料队列尚未就绪' };
+    const batchId = typeof rawBatchId === 'string' ? rawBatchId.trim() : '';
+    if (!batchId) return { ok: false, error: '缺少批次 ID' };
+    return prepareQueueScheduler.resume(batchId);
+  });
+  trustedIpc.handle(IPC.PrepareQueueCancel, (event, rawBatchId: unknown) => {
+    if (!isTrustedWorkbenchFrameSender(event)) return { ok: false, error: '不可信的请求来源' };
+    if (!prepareQueueScheduler) return { ok: false, error: '批量备料队列尚未就绪' };
+    const batchId = typeof rawBatchId === 'string' ? rawBatchId.trim() : '';
+    if (!batchId) return { ok: false, error: '缺少批次 ID' };
+    return prepareQueueScheduler.cancel(batchId);
+  });
+  trustedIpc.handle(IPC.PrepareQueueRetryItem, (event, rawItemId: unknown) => {
+    if (!isTrustedWorkbenchFrameSender(event)) return { ok: false, error: '不可信的请求来源' };
+    if (isQuitting) return { ok: false, error: '应用正在退出，暂不重试备料项' };
+    if (!prepareQueueScheduler) return { ok: false, error: '批量备料队列尚未就绪' };
+    const itemId = typeof rawItemId === 'string' ? rawItemId.trim() : '';
+    if (!itemId) return { ok: false, error: '缺少备料项 ID' };
+    return prepareQueueScheduler.retryItem(itemId);
+  });
+  trustedIpc.handle(IPC.PrepareQueueDismissBatch, (event, rawBatchId: unknown) => {
+    if (!isTrustedWorkbenchFrameSender(event)) return { ok: false, error: '不可信的请求来源' };
+    if (!prepareQueueScheduler) return { ok: false, error: '批量备料队列尚未就绪' };
+    const batchId = typeof rawBatchId === 'string' ? rawBatchId.trim() : '';
+    if (!batchId) return { ok: false, error: '缺少批次 ID' };
+    return prepareQueueScheduler.dismissBatch(batchId);
+  });
   if (pipelineService) {
     registerPipelineIpc(trustedIpc, pipelineService, {
       isQuitting: () => isQuitting,
@@ -13193,7 +13673,56 @@ function wireIpc(): void {
   );
   const deskService = studyDeskHomeService;
   if (deskService) {
-    registerStudyDeskHomeIpc(trustedIpc, deskService, {
+    const expandDouyinInText = async (value: string): Promise<string> => {
+      if (!isDouyinShortUrl(value.trim())) return value;
+      const resolved = await resolveDouyinShortUrl(value.trim());
+      return resolved.ok ? resolved.canonicalUrl : value;
+    };
+    const expandDeskBatchInput = async (raw: unknown): Promise<unknown> => {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+      const record = raw as Record<string, unknown>;
+      const next: Record<string, unknown> = { ...record };
+      if (typeof record.text === 'string' && record.text.includes('v.douyin.com')) {
+        const lines = record.text.split(/\r?\n/);
+        const expandedLines = await Promise.all(lines.map((line) => expandDouyinInText(line)));
+        next.text = expandedLines.join('\n');
+      }
+      if (Array.isArray(record.lines)) {
+        next.lines = await Promise.all(
+          record.lines.map((line) => (typeof line === 'string' ? expandDouyinInText(line) : line))
+        );
+      }
+      if (Array.isArray(record.entries)) {
+        next.entries = await Promise.all(
+          record.entries.map(async (entry) => {
+            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+            const copy = { ...(entry as Record<string, unknown>) };
+            if (typeof copy.url === 'string' && isDouyinShortUrl(copy.url)) {
+              const resolved = await resolveDouyinShortUrl(copy.url);
+              if (resolved.ok) copy.url = resolved.canonicalUrl;
+            } else if (typeof copy.text === 'string' && isDouyinShortUrl(copy.text)) {
+              const resolved = await resolveDouyinShortUrl(copy.text);
+              if (resolved.ok) copy.text = resolved.canonicalUrl;
+            }
+            return copy;
+          })
+        );
+      }
+      return next;
+    };
+    const deskIpcProxy = {
+      handle: (channel: string, listener: Parameters<typeof trustedIpc.handle>[1]) => {
+        if (channel === DESK_IPC_CHANNELS.addBatch) {
+          trustedIpc.handle(channel, async (event, arg, ...rest) => {
+            const expanded = await expandDeskBatchInput(arg);
+            return listener(event, expanded, ...rest);
+          });
+          return;
+        }
+        trustedIpc.handle(channel, listener);
+      }
+    };
+    registerStudyDeskHomeIpc(deskIpcProxy as typeof trustedIpc, deskService, {
       pickLocalVideos: async (options?: { mode?: 'files' | 'directory' }) => {
         const directory = options?.mode === 'directory';
         const result = await desktop.showOpenDialog({
@@ -13354,13 +13883,16 @@ function wireIpc(): void {
           ) => Promise<DistillTaskActionResult>;
           const started = await submitTrusted.call(
             service,
-            {
+            buildLocalVideoSubmitInput({
               filePath: fresh.localPath,
               title: fresh.title,
-              contentProfile: settings.distill.contentProfile,
               hostingMode: settings.distill.localVideoHostingMode,
-              asrMode: settings.asr.mode
-            },
+              asrMode: settings.asr.mode,
+              distill: {
+                ...settings.distill,
+                defaultMaxFrames: settings.distill.defaultMaxFrames ?? 0
+              }
+            }),
             {
               relativeDir: (fresh as DeskStartDistillTarget & { relativeDir?: string | null })
                 .relativeDir,
@@ -13454,6 +13986,8 @@ function courseFrameTitle(
 export interface CaptureCourseFrameOptions {
   allowViewportFallback?: boolean;
   ignoreDistillPause?: boolean;
+  /** Astra Final P1-5: read-only player capture must not mutate global playbackState or observe distill lifecycle. */
+  skipDistillObserve?: boolean;
 }
 
 async function captureCourseFrame(
@@ -13508,6 +14042,7 @@ async function captureCourseFrame(
     let readyState = 0;
     let visibleFraction = 0;
     let media: MediaIdentity | null = null;
+    const skipObserve = options.skipDistillObserve === true;
     if (probe?.found) {
       anchorSeconds = Number(probe.currentTime) || 0;
       durationSeconds =
@@ -13530,32 +14065,38 @@ async function captureCourseFrame(
         media.ended = ended;
         media.visibleFraction = visibleFraction;
       }
-      playbackState = {
-        found: true,
-        currentTime: anchorSeconds,
-        duration: durationSeconds,
-        paused,
-        ended,
-        error: null,
-        playbackRate,
-        seeking,
-        readyState,
-        media,
-        ...(media
-          ? {
-              mediaKey: media.mediaKey,
-              mediaTitle: media.title,
-              mediaAuthor: media.author,
-              singleVideoUrl: media.singleVideoUrl,
-              videoId: media.videoId,
-              isFeedEntry: media.isFeedEntry
-            }
-          : {})
-      };
+      if (!skipObserve) {
+        playbackState = {
+          found: true,
+          currentTime: anchorSeconds,
+          duration: durationSeconds,
+          paused,
+          ended,
+          error: null,
+          playbackRate,
+          seeking,
+          readyState,
+          media,
+          ...(media
+            ? {
+                mediaKey: media.mediaKey,
+                mediaTitle: media.title,
+                mediaAuthor: media.author,
+                singleVideoUrl: media.singleVideoUrl,
+                videoId: media.videoId,
+                isFeedEntry: media.isFeedEntry
+              }
+            : {})
+        };
+      }
     } else {
-      const playback = await readPlaybackNow(800);
+      const playback = skipObserve
+        ? ((await probePlaybackNow(800)) ?? { ...EMPTY_PLAYBACK })
+        : await readPlaybackNow(800);
       if (isCaptureStale()) return null;
-      playbackState = playback;
+      if (!skipObserve) {
+        playbackState = playback;
+      }
       anchorSeconds = playback.found ? playback.currentTime : 0;
       durationSeconds = playback.duration;
       paused = playback.paused;
@@ -13573,8 +14114,61 @@ async function captureCourseFrame(
         visibleFraction = media.visibleFraction ?? 0;
       }
     }
-    void observeMediaProbe(media, playbackState, 'frame');
-    const title = courseFrameTitle(wc, url, media?.title);
+    if (!skipObserve && probe?.found) {
+      const prevMedia = activeMediaState;
+      const frameBoundary = prevMedia
+        ? classifyBoundary(
+            {
+              mediaKey: prevMedia.mediaKey,
+              videoId: prevMedia.videoId,
+              canonicalUrl: prevMedia.pageUrl || url,
+              mediaSrc: prevMedia.src,
+              durationSeconds: prevMedia.durationSeconds,
+              lastAnchorSeconds: prevMedia.anchorSeconds,
+              maxObservedAnchor: prevMedia.anchorSeconds,
+              sawPlayingOrProgress: prevMedia.paused !== true || (prevMedia.anchorSeconds ?? 0) > 0
+            },
+            {
+              found: true,
+              currentTime: anchorSeconds,
+              durationSeconds,
+              paused,
+              ended,
+              seeking,
+              playbackRate,
+              mediaKey: media?.mediaKey ?? null,
+              videoId: media?.videoId ?? null,
+              canonicalUrl: media?.pageUrl || url,
+              mediaSrc: media?.src ?? null,
+              identityConflict: media?.identityConflict === true
+            }
+          )
+        : null;
+      if (frameBoundary?.boundary && frameBoundary.kind === 'confirmed') {
+        foregroundDistillController?.observePlayback(playbackState);
+      }
+    }
+    if (!skipObserve) {
+      if (media?.identityConflict !== true) {
+        void observeMediaProbe(media, playbackState, 'frame');
+      } else {
+        const quarantineBase = activeMediaState ?? media;
+        if (quarantineBase) {
+          bindActiveSessionMedia({
+            ...quarantineBase,
+            title: null,
+            identityConflict: true,
+            titleVerified: false
+          });
+        }
+        if (!lastBroadcastQuarantined) {
+          lastBroadcastQuarantined = true;
+          broadcastState();
+        }
+      }
+    }
+    const safeMediaTitle = verifiedMediaTitleOf(media);
+    const title = courseFrameTitle(wc, url, safeMediaTitle);
     const mediaFields = {
       ended,
       ...(media
@@ -13582,11 +14176,18 @@ async function captureCourseFrame(
             mediaKey: media.mediaKey,
             videoId: media.videoId,
             mediaSrc: media.src,
-            mediaTitle: media.title,
+            mediaTitle: safeMediaTitle,
             mediaAuthor: media.author,
             singleVideoUrl: media.singleVideoUrl,
             visibleFraction,
-            pageUrl: media.pageUrl || url
+            pageUrl: media.pageUrl || url,
+            ...(media.titleVerified !== undefined
+              ? { mediaTitleVerified: media.titleVerified }
+              : {}),
+            ...(media.titleOwnerId ? { mediaTitleOwnerId: media.titleOwnerId } : {}),
+            ...(media.identityConflict !== undefined
+              ? { identityConflict: media.identityConflict }
+              : {})
           }
         : { pageUrl: url })
     };
@@ -13641,6 +14242,51 @@ async function captureCourseFrame(
         try {
           const image = await withTimeout(wc.capturePage(rect), 5000, '媒体视频区域截图');
           if (isCaptureStale()) return null;
+          // P1-03: re-probe actual media identity after async rect capture.
+          // Fail-closed: drop the frame if media identity changed, conflicted, or vanished.
+          let postRectProbe: ProbeResult | null = null;
+          try {
+            const rawPost = await withTimeout(
+              wc.executeJavaScript(PLAYBACK_PROBE, true),
+              1200,
+              '截图后媒体复验'
+            );
+            if (rawPost && typeof rawPost === 'object') postRectProbe = rawPost as ProbeResult;
+          } catch {
+            appendLog('course-video-rect-identity-reprobe-failed', { url });
+            return null;
+          }
+          if (isCaptureStale()) return null;
+          const postRectUrl = wc.getURL() || url;
+          const postRectMedia = normalizeMediaIdentity(postRectProbe?.media, postRectUrl);
+          const rectDrift = detectRectCaptureMediaDrift(
+            {
+              found: true,
+              url: media?.pageUrl || url,
+              mediaKey: media?.mediaKey ?? null,
+              videoId: media?.videoId ?? null,
+              mediaSrc: media?.src ?? null,
+              mediaStable: media?.stable,
+              generation: startGeneration
+            },
+            {
+              found: Boolean(postRectProbe?.found),
+              url: postRectMedia?.pageUrl || postRectUrl,
+              mediaKey: postRectMedia?.mediaKey ?? null,
+              videoId: postRectMedia?.videoId ?? null,
+              mediaSrc: postRectMedia?.src ?? null,
+              mediaStable: postRectMedia?.stable,
+              identityConflict: postRectMedia?.identityConflict === true,
+              generation: courseViewGeneration
+            }
+          );
+          if (rectDrift) {
+            appendLog('course-video-rect-identity-changed', {
+              reason: rectDrift,
+              url: postRectUrl
+            });
+            return null;
+          }
           if (!image.isEmpty()) {
             return {
               png: image.toPNG(),
@@ -13973,6 +14619,148 @@ function buildTranscriberLike(instance: Transcriber): TranscriberLike {
   };
 }
 
+function getForegroundDistillController(): ForegroundDistillController {
+  if (!foregroundDistillController) {
+    foregroundDistillController = new ForegroundDistillController({
+      getService: () =>
+        (videoDistill?.service ?? null) as unknown as ReturnType<
+          ConstructorParameters<typeof ForegroundDistillController>[0]['getService']
+        >,
+      getTaskStore: () => taskStore,
+      isQuitting: () => isQuitting,
+      isCourseViewVisible: () => {
+        try {
+          return Boolean(
+            runtime &&
+              !runtime.win.isDestroyed() &&
+              !runtime.courseView.webContents.isDestroyed() &&
+              runtime.courseView.getVisible()
+          );
+        } catch {
+          return false;
+        }
+      },
+      ensureWorkbench: async (timeoutMs) => {
+        if (!runtime || runtime.win.isDestroyed() || runtime.win.webContents.isDestroyed()) {
+          return { ok: false, reason: 'window_unavailable', error: 'StudyDesk 主窗口尚未就绪' };
+        }
+        try {
+          const budget = Math.max(1, Math.min(6000, Math.trunc(timeoutMs ?? 6000)));
+          const raw = await withTimeout(
+            runtime.win.webContents.executeJavaScript(
+              "typeof window.__studyDeskEnsureWorkbench === 'function' ? window.__studyDeskEnsureWorkbench() : { ok: false, reason: 'helper_unavailable', error: '学习台切换接口尚未就绪' }",
+              true
+            ),
+            budget,
+            '切换到学习台'
+          );
+          if (raw && typeof raw === 'object' && (raw as { ok?: unknown }).ok === true) {
+            return { ok: true };
+          }
+          const record = (raw && typeof raw === 'object' ? raw : {}) as {
+            reason?: unknown;
+            error?: unknown;
+          };
+          return {
+            ok: false,
+            ...(typeof record.reason === 'string' ? { reason: record.reason } : {}),
+            ...(typeof record.error === 'string' ? { error: record.error } : {})
+          };
+        } catch (error) {
+          return {
+            ok: false,
+            reason: 'switch_error',
+            error: error instanceof Error ? error.message : String(error)
+          };
+        }
+      },
+      navigateCourse: async (url, options) => {
+        const expectedCanonical = canonicalizeLessonUrl(url) || null;
+        foregroundExpectedNavCanonical = expectedCanonical;
+        try {
+          return await navigateCourse(url, options);
+        } finally {
+          if (foregroundExpectedNavCanonical === expectedCanonical) {
+            foregroundExpectedNavCanonical = null;
+          }
+        }
+      },
+      getCurrentCourseUrl: () => {
+        try {
+          return runtime?.courseView.webContents.getURL() ?? courseState.url;
+        } catch {
+          return courseState.url;
+        }
+      },
+      claimStartSeq: () => {
+        if (startWebDistillInFlight && activeStartRequest?.resumeTaskId) return null;
+        return ++startWebDistillRequestSeq;
+      },
+      isStartSeqCurrent: (seq) => startWebDistillRequestSeq === seq,
+      probePlayback: (timeoutMs) => probePlaybackNow(timeoutMs),
+      getPlaybackSnapshot: () => playbackState,
+      runWebOp: async (command) => {
+        if (!webCapture) return { ok: false, error: 'web-capture 插件尚未就绪' };
+        if (command.op === 'seek-absolute' || command.op === 'seek-delta') {
+          sharedUserSeekTracker.markSeeking(
+            command.op === 'seek-absolute' ? command.seconds : null
+          );
+        }
+        const result = await webCapture.runWebOp(command);
+        broadcastState();
+        return result;
+      },
+      seekToStart: async (options) => {
+        if (!webCapture) return { ok: false, error: 'web-capture 插件尚未就绪' };
+        sharedUserSeekTracker.markSeeking(0);
+        const result = await webCapture.runWebOp({
+          op: 'seek-absolute',
+          seconds: 0,
+          pauseFirst: true,
+          ...(options?.expectedMediaKey ? { expectedMediaKey: options.expectedMediaKey } : {})
+        });
+        broadcastState();
+        return result.ok
+          ? { ok: true, ...(result.actualTime !== undefined ? { actualTime: result.actualTime } : {}) }
+          : {
+              ok: false,
+              ...(result.code ? { code: result.code } : {}),
+              ...(result.actualTime !== undefined ? { actualTime: result.actualTime } : {}),
+              error: result.error ?? '未能精确定位到视频开头'
+            };
+      },
+      userSeekTracker: sharedUserSeekTracker,
+      setOutputMuted: (muted) => setOutputMuted(muted),
+      getOutputMuted: () => outputMuted,
+      getPlaybackRate: () => webCapture?.getBrowserNavState().playbackRate ?? playbackState.playbackRate ?? 1,
+      captureCourseFrame: (options) => captureCourseFrame(options),
+      requestAudioFlush: (taskId, reason, options) =>
+        requestRendererAudioFlush(taskId, reason, options),
+      waitForDrain: async (taskId, timeoutMs) => {
+        const service = videoDistill?.service;
+        if (!service) return { drained: true, timedOut: false, pendingChunks: 0 };
+        return waitForDistillSessionDrain(service, taskId, timeoutMs ?? LESSON_DRAIN_TIMEOUT_MS);
+      },
+      observeMediaProbe: (media, playback, source) => observeMediaProbe(media, playback, source),
+      notifyManualStop: (payload) => sendToUi(IPC.DistillManualStop, payload),
+      notifyStateChanged: () => broadcastState(),
+      onTasksChanged: (taskId) => {
+        try {
+          events.emit('tasks:changed', { taskId });
+        } catch {
+          /* best effort */
+        }
+      },
+      toast: (tone, text) => toast(tone, text),
+      log: appendLog,
+      sameLessonUrl: isSameLessonUrl,
+      isGenericTitle: isGenericPlatformTitle,
+      normalizeTitle: normalizeMediaTitle
+    });
+  }
+  return foregroundDistillController;
+}
+
 function buildVideoMcpReceiverContext(): VideoMcpContext {
   const deskAdapter = studyDeskHomeService ? createVideoMcpDeskAdapter(studyDeskHomeService) : null;
   const modelDirs = () => [
@@ -13980,10 +14768,172 @@ function buildVideoMcpReceiverContext(): VideoMcpContext {
     path.join(app.getPath('appData'), 'StudyDesk', 'models'),
     path.join(RESOURCES_DIR, 'models')
   ];
+  const studyPlayerController = createStudyPlayerController({
+    openUrl: async (url) => {
+      const nav = await navigateCourse(url);
+      if (!nav.ok) throw new Error(nav.error || '打开课程页面失败');
+    },
+    execOp: async (command) => {
+      if (!webCapture) return { ok: false, code: 'FEATURE_UNAVAILABLE', error: 'web-capture 插件尚未就绪' };
+      if (command.op === 'seek-absolute' || command.op === 'seek-delta') {
+        sharedUserSeekTracker.markSeeking(
+          command.op === 'seek-absolute' ? command.seconds : null
+        );
+      }
+      const result = await webCapture.runWebOp(command);
+      broadcastState();
+      return result;
+    },
+    captureVideoFrame: async () => {
+      const frame = await captureCourseFrame({
+        allowViewportFallback: false,
+        ignoreDistillPause: true,
+        skipDistillObserve: true
+      });
+      if (!frame || !frame.png || frame.png.length === 0) {
+        return { ok: false, code: 'CAPTURE_FAILED', error: '未能从当前播放器捕获有效视频帧' };
+      }
+      if (frame.captureSource === 'viewport') {
+        return { ok: false, code: 'VIEWPORT_FALLBACK_DISALLOWED', error: '禁止整页视口截图降级' };
+      }
+      if (frame.identityConflict === true) {
+        return {
+          ok: false,
+          code: 'MEDIA_MISMATCH',
+          error: '当前视频页面存在媒体身份冲突（URL 与 DOM 视频不一致），已拒绝截图与补帧'
+        };
+      }
+      return {
+        ok: true,
+        buffer: frame.png,
+        mimeType: 'image/png',
+        width: frame.videoWidth ?? 0,
+        height: frame.videoHeight ?? 0,
+        currentTime: frame.anchorSeconds,
+        duration: frame.durationSeconds,
+        paused: frame.paused,
+        readyState: frame.readyState,
+        sourceKind: frame.captureSource,
+        pageUrl: frame.pageUrl ?? frame.url,
+        mediaIdentity: {
+          mediaKey: frame.mediaKey ?? null,
+          title: frame.mediaTitle ?? null,
+          author: frame.mediaAuthor ?? null,
+          singleVideoUrl: frame.singleVideoUrl ?? null,
+          pageUrl: frame.pageUrl ?? frame.url,
+          identityConflict: false
+        }
+      };
+    },
+    readPlayback: async () => {
+      // Astra Final P2-2: use nullable live probe so a timed-out probe is marked
+      // stale and never mixes a cached mediaKey/time with a navigated URL.
+      const snap = await probePlaybackNow(900).catch(() => null);
+      const liveUrl = (() => {
+        try {
+          return runtime?.courseView.webContents.getURL() || null;
+        } catch {
+          return null;
+        }
+      })();
+      if (!snap) {
+        return {
+          available: false,
+          fresh: false,
+          pageUrl: liveUrl,
+          currentTime: null,
+          duration: null,
+          paused: null,
+          ended: null,
+          readyState: null,
+          playbackRate: null,
+          outputMuted,
+          mediaIdentity: null
+        };
+      }
+      return {
+        available: true,
+        fresh: true,
+        pageUrl: snap.media?.pageUrl ?? liveUrl ?? null,
+        currentTime: snap.currentTime ?? null,
+        duration: snap.duration ?? null,
+        paused: snap.paused ?? null,
+        ended: snap.ended ?? null,
+        readyState: snap.readyState ?? null,
+        playbackRate: snap.playbackRate ?? null,
+        outputMuted,
+        mediaIdentity: snap.media
+          ? {
+              mediaKey: snap.media.mediaKey ?? null,
+              title: verifiedMediaTitleOf(snap.media),
+              author: snap.media.author ?? null,
+              singleVideoUrl: snap.media.singleVideoUrl ?? null,
+              pageUrl: snap.media.pageUrl ?? liveUrl ?? null,
+              identityConflict: snap.media.identityConflict === true
+            }
+          : null
+      };
+    },
+    getActiveCapture: () => {
+      const service = videoDistill?.service;
+      if (!service) return { active: false };
+      const state = service.getAutoCaptureState();
+      return {
+        active: state.active === true,
+        taskId: state.taskId ?? null,
+        mediaKey: state.mediaKey ?? null,
+        paused: state.suspendedForLessonSwitch === true
+      };
+    },
+    appendSupplementalFrame: async (input) => {
+      const impl = videoDistill?.service as VideoDistillServiceImpl | undefined;
+      if (!impl) {
+        throw Object.assign(new Error('video-distill 插件尚未就绪'), {
+          code: 'FEATURE_UNAVAILABLE',
+          status: 503
+        });
+      }
+      const res = await impl.appendSupplementalFrame({
+        taskId: input.taskId,
+        jpeg: input.jpeg,
+        anchorSeconds: input.anchorSeconds,
+        mediaIdentity: {
+          mediaKey: input.mediaIdentity.mediaKey ?? undefined,
+          title: input.mediaIdentity.title ?? undefined,
+          author: input.mediaIdentity.author ?? undefined,
+          singleVideoUrl: input.mediaIdentity.singleVideoUrl ?? undefined,
+          pageUrl: input.mediaIdentity.pageUrl ?? undefined,
+          identityConflict: input.mediaIdentity.identityConflict === true
+        }
+      });
+      if (!res.ok || !res.cardId) {
+        const code = res.code ?? 'APPEND_FAILED';
+        const status =
+          code === 'TASK_NOT_FOUND'
+            ? 404
+            : code === 'INVALID_ARGUMENT'
+              ? 400
+              : code === 'INVALID_TASK_KIND'
+                ? 422
+                : code === 'FEATURE_UNAVAILABLE'
+                  ? 503
+                  : 409;
+        throw Object.assign(new Error(res.error || '追加补帧失败'), { code, status });
+      }
+      broadcastState();
+      return {
+        card_id: res.cardId,
+        task_id: res.taskId ?? input.taskId,
+        pack_id: res.packId ?? null,
+        frame_count: res.frameCount
+      };
+    }
+  });
   return createVideoMcpContext({
     appVersion: app.getVersion(),
     platform: process.platform,
     resourcesDir: RESOURCES_DIR,
+    buildInfo: appBuildInfo,
     getKernelHealth: (id) => getPluginHealth(kernel, id),
     context: {
       probes: {
@@ -14052,9 +15002,182 @@ function buildVideoMcpReceiverContext(): VideoMcpContext {
       },
       taskStore: taskStore as unknown as VideoMcpContext['taskStore'],
       service: (videoDistill?.service ?? null) as unknown as VideoMcpContext['service'],
+      foreground: getForegroundDistillController(),
       desk: deskAdapter,
       notesVault,
       notes: buildNotesApi(),
+      readPlayerStatus: async () => {
+        // Astra Final P2-2: capture WebContents/URL/navigation generation around
+        // the live probe so cross-page races report stale=true without blending
+        // old mediaKey/time with a newly navigated URL.
+        const wcBefore =
+          runtime && !runtime.courseView.webContents.isDestroyed()
+            ? runtime.courseView.webContents
+            : null;
+        let urlBefore: string | null = null;
+        try {
+          urlBefore = wcBefore?.getURL() || null;
+        } catch {
+          urlBefore = null;
+        }
+        const probeBefore = {
+          wc: wcBefore,
+          url: urlBefore,
+          navigationGeneration: courseViewGeneration
+        };
+        const rawLive = await probePlaybackNow(900).catch(() => null);
+        const wcAfter =
+          runtime && !runtime.courseView.webContents.isDestroyed()
+            ? runtime.courseView.webContents
+            : null;
+        let urlAfter: string | null = null;
+        try {
+          urlAfter = wcAfter?.getURL() || null;
+        } catch {
+          urlAfter = null;
+        }
+        const probeAfter = {
+          wc: wcAfter,
+          url: urlAfter,
+          navigationGeneration: courseViewGeneration
+        };
+        const live = isPlaybackProbeFresh(probeBefore, probeAfter) ? rawLive : null;
+        const visible = (() => {
+          try {
+            return Boolean(
+              runtime &&
+                !runtime.win.isDestroyed() &&
+                !runtime.courseView.webContents.isDestroyed() &&
+                runtime.courseView.getVisible()
+            );
+          } catch {
+            return false;
+          }
+        })();
+        const rawUrl = urlAfter ?? courseState.url ?? null;
+        const lifecycle =
+          (videoDistill?.service as VideoDistillServiceImpl | undefined)?.getCaptureLifecycle?.() ??
+          null;
+        return {
+          player: {
+            found: Boolean(live?.found),
+            visible,
+            url: sanitizeOutwardUrl(rawUrl),
+            title: live?.media ? (verifiedMediaTitleOf(live.media) ?? null) : null,
+            video_id: live?.videoId ?? live?.media?.videoId ?? null,
+            media_key: live?.mediaKey ?? live?.media?.mediaKey ?? null,
+            paused: live?.paused ?? true,
+            ended: live?.ended === true,
+            current_time_s: live?.found && Number.isFinite(live.currentTime) ? live.currentTime : 0,
+            duration_s: live?.duration ?? null,
+            playback_rate: live?.playbackRate ?? (webCapture?.getBrowserNavState().playbackRate ?? 1),
+            output_muted: outputMuted,
+            element_muted: live?.elementMuted === true,
+            stale: !live
+          },
+          foreground: lifecycle
+        };
+      },
+      controlStudyPlayer: (body) => studyPlayerController.control(body),
+      readPreviewPage: (taskId, options) => readPreviewPage(userDataDir, taskId, options),
+      removeTask: async ({ taskId, deleteVideo }) => {
+        if (!store?.dbPath) {
+          return {
+            status: 503,
+            body: { ok: false, code: 'FEATURE_UNAVAILABLE', error: '数据库尚未就绪' }
+          };
+        }
+        const db = new DatabaseSync(store.dbPath);
+        try {
+          db.exec('PRAGMA busy_timeout = 5000');
+          const result = await removeVideoTask(
+            {
+              db,
+              storeRoot: store.root,
+              thumbCacheDir: path.join(userDataDir, 'cache', 'thumbs'),
+              vaultRoot: () => notesVault.root,
+              agentMutableWindowHours: () => settings.agent.mutableWindowHours,
+              isTaskBusy: (tid) => {
+                const impl = videoDistill?.service as VideoDistillServiceImpl | undefined;
+                if (!impl) return false;
+                if (impl.isRunningTask?.(tid) || impl.isOfflineAsrRunning?.(tid)) return true;
+                const life = impl.getCaptureLifecycle?.(tid);
+                return Boolean(
+                  life &&
+                    (life.kind === 'foreground' || life.kind === 'background') &&
+                    (life.phase === 'starting' ||
+                      life.phase === 'capturing' ||
+                      life.phase === 'paused' ||
+                      life.phase === 'boundary_pending' ||
+                      life.phase === 'draining')
+                );
+              },
+              getActiveNoteRefs: (cardId) =>
+                activeNoteRefsForCard(activeNoteRefsByWebContents, cardId).map((ref) => ref.lessonLabel),
+              trashItem: (absPath) => desktop.trashItem(absPath),
+              onRemoved: () => {
+                cleanupPreviewArtifacts(userDataDir, taskId);
+                try {
+                  events.emit('tasks:changed', { taskId });
+                } catch {
+                  /* best effort */
+                }
+                sendToUi(IPC.StudyDeskChanged, { reason: 'tasks' } satisfies DeskChangedEvent);
+                broadcastState();
+              }
+            },
+            { taskId, actor: 'agent', deleteVideo }
+          );
+          if (!result.ok) {
+            return {
+              status: result.status,
+              body: {
+                ok: false,
+                code: result.code,
+                error: result.error,
+                ...(result.mutable_until !== undefined ? { mutable_until: result.mutable_until } : {})
+              }
+            };
+          }
+          return {
+            status: 200,
+            body: result as unknown as Record<string, unknown>
+          };
+        } finally {
+          try {
+            db.close();
+          } catch {
+            /* ignore */
+          }
+        }
+      },
+      manageVault: async (body) => {
+        if (!vaultWorkspaceService) {
+          return {
+            status: 503,
+            body: { ok: false, code: 'FEATURE_UNAVAILABLE', error: '笔记库工作区服务尚未就绪' }
+          };
+        }
+        return executeManageVault(vaultWorkspaceService, body, {
+          getVaultRoot: () => notesVault.root,
+          getAssetVersion: () => vaultAssetVersion,
+          refreshCache: async () => {
+            refreshNotesCache();
+            if (kbStore) {
+              await kbStore.reindex({
+                store,
+                vaultRoot,
+                embeddingConfig: settings.embedding,
+                vaultOnly: true
+              });
+            }
+          },
+          onChanged: (event) => {
+            sendToUi(IPC.StudyDeskChanged, { reason: 'notes' } satisfies DeskChangedEvent);
+            broadcastVaultWorkspaceChanged(event);
+          }
+        });
+      },
       hasMaterial: (task) => {
         try {
           if (store.listCardsByTaskId(task.id).length > 0) return true;
@@ -14112,6 +15235,8 @@ app.whenReady().then(async () => {
   nativeTheme.themeSource = 'light';
   userDataDir = app.getPath('userData');
   fs.mkdirSync(userDataDir, { recursive: true });
+  const buildInfo = readAppBuildInfo(app.getAppPath());
+  appBuildInfo = buildInfo;
   const configLoad = loadConfigSafe(userDataDir);
   config = configLoad.config;
   configLoadWarning =
@@ -14170,7 +15295,13 @@ app.whenReady().then(async () => {
     baseUrl: () => receiver?.url ?? 'http://127.0.0.1:47821',
     exportRoot: path.join(userDataDir, 'store', 'exports'),
     ocrProvider: localOcrProvider,
-    resolveTaskPackId: (taskId) => taskStore?.getTask(taskId)?.packId ?? null
+    resolveTaskPackId: (taskId) => taskStore?.getTask(taskId)?.packId ?? null,
+    onFrameFeedbackChanged: ({ taskIds }) => {
+      broadcastToUi(IPC.StudyDeskChanged, {
+        reason: 'frame-feedback',
+        taskIds
+      });
+    }
   });
   // Non-silent application startup may lazily verify/cache the OCR helper
   // probe at idle. Silent tests never probe host resources.
@@ -14244,6 +15375,7 @@ app.whenReady().then(async () => {
   reloadCards();
   transcriber = createTranscriber({
     helperPath: HELPER_PATH,
+    appDataDir: userDataDir,
     env: process.env,
     config: {
       transcriber: config.transcriber,
@@ -14327,6 +15459,92 @@ app.whenReady().then(async () => {
     getAutoFinalizeOnLessonSwitch: () => settings.distill.autoFinalizeOnLessonSwitch,
     getDefaultIntervalSeconds: () => settings.distill.defaultIntervalSeconds,
     getDefaultDetectionMode: () => settings.distill.defaultDetectionMode,
+    getDefaultMaxFrames: () => settings.distill.defaultMaxFrames ?? 0,
+    resolveLocalFallbackProvider: () => {
+      const diagOpts = {
+        helperPath: HELPER_PATH,
+        env: process.env,
+        config: {
+          transcriber: config.transcriber,
+          whisperCliPath: config.whisperCliPath,
+          whisperModelPath: config.whisperModelPath
+        },
+        modelDirs: [
+          path.join(userDataDir, 'models'),
+          path.join(app.getPath('appData'), 'StudyDesk', 'models'),
+          path.join(RESOURCES_DIR, 'models')
+        ],
+        resourcesDir: RESOURCES_DIR,
+        extraCliPaths: extraWhisperCliPaths(),
+        getSettings: () => settings
+      };
+      const whisperDiag = resolveAsrEffectiveDiagnostic(diagOpts, 'local-whisper');
+      if (whisperDiag.state === 'configured' && whisperDiag.effectiveProvider === 'local-whisper') {
+        return 'local-whisper';
+      }
+      if (process.platform === 'darwin') {
+        const speechDiag = resolveAsrEffectiveDiagnostic(diagOpts, 'macos-speech');
+        if (speechDiag.state === 'configured' && speechDiag.effectiveProvider === 'macos-speech') {
+          return 'macos-speech';
+        }
+      }
+      return null;
+    },
+    getAsrConfigFingerprint: (provider) => {
+      if (provider === 'openai-api') {
+        return {
+          provider,
+          normalizedBase: settings.asr.openai.baseUrl ?? '',
+          model: settings.asr.openai.model ?? '',
+          language: settings.asr.openai.language ?? 'auto'
+        };
+      }
+      if (provider === 'macos-speech') {
+        return {
+          provider,
+          normalizedBase: '',
+          model: 'macos-speech',
+          language: (process.env.STUDYDESK_SPEECH_LOCALE ?? 'zh-CN').trim() || 'zh-CN'
+        };
+      }
+      // P1-11: resolve the actual auto-discovered Whisper model path instead of leaving model empty.
+      const resolvedModel =
+        resolveEffectiveWhisperModelPath({
+          env: process.env,
+          config: { whisperModelPath: config.whisperModelPath },
+          modelDirs: [
+            path.join(userDataDir, 'models'),
+            path.join(app.getPath('appData'), 'StudyDesk', 'models'),
+            path.join(RESOURCES_DIR, 'models')
+          ]
+        }) ?? '';
+      return {
+        provider,
+        normalizedBase: '',
+        model: resolvedModel,
+        language: (process.env.STUDYDESK_WHISPER_LANG || 'zh').trim() || 'zh'
+      };
+    },
+    userSeekTracker: sharedUserSeekTracker,
+    onConfirmedBoundary: (event) => {
+      if (event.isBackground) return;
+      foregroundDistillController?.handleConfirmedServiceBoundary(event);
+    },
+    onPreSampleBoundary: (event) => {
+      foregroundDistillController?.handlePreSampleBoundary(event);
+    },
+    continueForegroundPreSample: async ({ taskId, task, strategy }) => {
+      const controller = getForegroundDistillController();
+      try {
+        const result = await controller.continuePreSample({ taskId, task, strategy });
+        return { ok: true, task: result.task };
+      } catch (error) {
+        if (error instanceof ForegroundDistillError) {
+          return { ok: false, code: error.code, error: error.message };
+        }
+        throw error;
+      }
+    },
     getActiveCardNoteRefs: (cardId) =>
       activeNoteRefsForCard(activeNoteRefsByWebContents, cardId).map((ref) => ref.lessonLabel),
     generateAiDraft: runAiDraft,
@@ -14391,6 +15609,131 @@ app.whenReady().then(async () => {
   kernel.register(webCapture);
   kernel.register(transcriberPlugin);
   kernel.register(videoDistill);
+  prepareQueueScheduler = new PrepareQueueScheduler({
+    taskStore,
+    deskService: studyDeskHomeService,
+    downloadAndSplit: async (req) => {
+      const impl = videoDistill?.service as VideoDistillServiceImpl | undefined;
+      if (!impl) {
+        return {
+          ok: false,
+          task: null,
+          needsOfflineAsr: false,
+          aborted: false,
+          reasonCode: 'download_failed',
+          reasonText: 'video-distill 插件尚未就绪',
+          rateLimited: false,
+          eligibleForWebFallback: false
+        };
+      }
+      if (req.item.platformKey === 'local') {
+        if (!req.localPath) {
+          return {
+            ok: false,
+            task: null,
+            needsOfflineAsr: false,
+            aborted: false,
+            reasonCode: 'local_file_missing',
+            reasonText: '本地视频路径不可用',
+            rateLimited: false,
+            eligibleForWebFallback: false
+          };
+        }
+        return impl.prepareLocalVideoForQueue(
+          buildLocalVideoSubmitInput({
+            filePath: req.localPath,
+            title: req.item.title,
+            hostingMode: settings.distill.localVideoHostingMode,
+            asrMode: 'offline',
+            asrProvider: settings.asr.provider,
+            distill: {
+              ...settings.distill,
+              defaultMaxFrames: settings.distill.defaultMaxFrames ?? 0
+            }
+          }),
+          req.trustedLocal,
+          { signal: req.signal, abortMode: req.abortMode }
+        );
+      }
+      if (!req.rawSourceUrl) {
+        return {
+          ok: false,
+          task: null,
+          needsOfflineAsr: false,
+          aborted: false,
+          reasonCode: 'source_invalid',
+          reasonText: '来源链接不可用',
+          rateLimited: false,
+          eligibleForWebFallback: false
+        };
+      }
+      return impl.prepareDownloadUrlForQueue(
+        {
+          mode: 'download_url',
+          url: req.rawSourceUrl,
+          title: req.item.title,
+          contentProfile: settings.distill.contentProfile,
+          contentUseAdvanced: settings.distill.contentUseAdvanced,
+          frameMode: settings.distill.defaultDetectionMode,
+          detectionMode: settings.distill.defaultDetectionMode,
+          sensitivity: settings.distill.defaultSensitivity,
+          intervalSeconds: settings.distill.defaultIntervalSeconds,
+          maxFrames:
+            settings.distill.contentProfile === 'audio_only'
+              ? 0
+              : (settings.distill.defaultMaxFrames ?? 0),
+          captureAudio: effectiveCaptureAudio(
+            settings.distill.contentProfile,
+            settings.distill.captureAudio
+          ),
+          asrMode: 'offline',
+          asrProvider: settings.asr.provider
+        },
+        { signal: req.signal, abortMode: req.abortMode }
+      );
+    },
+    runOfflineAsr: async (taskId, options) => {
+      const impl = videoDistill?.service as VideoDistillServiceImpl | undefined;
+      if (!impl) return { ok: false, error: 'video-distill 插件尚未就绪' };
+      return impl.runOfflineAsr(taskId, { signal: options?.signal });
+    },
+    onChanged: (event) => {
+      broadcastToUi(IPC.PrepareQueueChanged, event);
+    },
+    onNotify: (tone, text) => {
+      toast(tone, text);
+    }
+  });
+  prepareQueueScheduler.reconcileOnStartup();
+  const distillImpl = videoDistill?.service as VideoDistillServiceImpl | undefined;
+  if (distillImpl) {
+    bgRecorderAdapter = createElectronBgRecorderAdapter({
+      recorderHtmlFile: BG_RECORDER_HTML,
+      recorderPreloadFile: BG_RECORDER_PRELOAD,
+      intentRegistry: bgCaptureIntentRegistry,
+      installSessionPolicies: (ses, label) => {
+        installPermissionHandlers(ses, label);
+        installDisplayMediaHandler(ses, label);
+      },
+      log: appendLog
+    });
+    bgWebPrepareHost = new BackgroundWebPrepareHost({
+      createWindow: bgRecorderAdapter.createWindow,
+      recorder: bgRecorderAdapter.recorder,
+      service: distillImpl,
+      intentRegistry: bgCaptureIntentRegistry,
+      videoFrameProbeScript: VIDEO_FRAME_PROBE,
+      getAsrProvider: () => settings.asr.provider,
+      getContentProfile: () => settings.distill.contentProfile,
+      getCaptureAudio: () => settings.distill.captureAudio !== false,
+      isForegroundSamePlatform: (platformKey) => {
+        const fg = currentForegroundWebPlatformKey();
+        return Boolean(fg && fg === platformKey.toLowerCase());
+      },
+      log: appendLog
+    });
+    prepareQueueScheduler.setWebRunner(bgWebPrepareHost);
+  }
   kernel.register(vaultMcp);
   kernel.register(pdfPlugin);
   kernel.register(practicePlugin);
@@ -14533,8 +15876,17 @@ function beginGracefulShutdown(): void {
       if (vaultWatcherRetry) clearTimeout(vaultWatcherRetry);
       vaultWatcherRetry = null;
       pipelineService?.dispose();
+      prepareQueueScheduler?.pauseAllForShutdown();
+      prepareQueueScheduler = null;
+      const hostToDispose = bgWebPrepareHost;
+      bgWebPrepareHost = null;
+      bgRecorderAdapter = null;
+      bgCaptureIntent = null;
+      bgActiveTargetWebContents = null;
+      if (hostToDispose) void hostToDispose.dispose().catch(() => undefined);
       stopWebDistillInFlight = null;
       startWebDistillInFlight = null;
+      foregroundDistillController = null;
       resetSelectionState('before-quit', { focusMain: false });
       windowManager?.dispose();
       windowManager = null;
